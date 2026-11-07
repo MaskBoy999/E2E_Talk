@@ -16,6 +16,36 @@ use crate::auth;
 use crate::AppState;
 
 // --- Rate Limiting ---
+/// Hard ceiling on the LIVE keys one limiter keeps. Every key is
+/// attacker-chosen (a username, a hashed IP, a user id), and the map used to
+/// grow forever: a flood of distinct keys turns a security control into an OOM.
+pub(crate) const RATE_LIMITER_KEY_CAP: usize = 4096;
+/// Trim once the map is a full slack over the cap, so a flood pays for one
+/// O(n) trim per slack inserts instead of on every request; the map peaks at
+/// `TRIM_AT + one request` and settles back to `CAP`.
+pub(crate) const RATE_LIMITER_TRIM_AT: usize = RATE_LIMITER_KEY_CAP * 2;
+
+/// Keep a limiter's map bounded. First drop keys whose window has passed; then
+/// — only when a flood of FRESH keys is itself over the cap — the oldest
+/// buckets. Dropping oldest-first is safe: those buckets expire first anyway,
+/// and a limiter is a best-effort throttle, not a ledger.
+pub(crate) fn evict_stale_keys(map: &mut HashMap<String, (u32, Instant)>, window: Duration, now: Instant) {
+    if map.len() <= RATE_LIMITER_TRIM_AT {
+        return;
+    }
+    map.retain(|_, &mut (_, first)| now.duration_since(first) <= window);
+    if map.len() <= RATE_LIMITER_TRIM_AT {
+        return;
+    }
+    // Keep the newest CAP buckets. `select_nth_unstable` is O(n) — a full sort
+    // here would turn the flood this guards against into a CPU sink.
+    let mut starts: Vec<Instant> = map.values().map(|&(_, first)| first).collect();
+    let keep_from = starts.len() - RATE_LIMITER_KEY_CAP;
+    let (_, cutoff, _) = starts.select_nth_unstable(keep_from);
+    let cutoff = *cutoff;
+    map.retain(|_, &mut (_, first)| first >= cutoff);
+}
+
 struct RateLimiter {
     attempts: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -24,6 +54,7 @@ impl RateLimiter {
     fn check_and_increment(&self, key: &str, max_attempts: u32, window: Duration) -> bool {
         let mut map = self.attempts.lock().unwrap();
         let now = Instant::now();
+        evict_stale_keys(&mut map, window, now);
         if let Some(&(count, first_attempt)) = map.get(key) {
             if now.duration_since(first_attempt) > window {
                 map.insert(key.to_string(), (1, now));
@@ -45,6 +76,7 @@ impl RateLimiter {
     fn is_blocked(&self, key: &str, max_attempts: u32, window: Duration) -> bool {
         let mut map = self.attempts.lock().unwrap();
         let now = Instant::now();
+        evict_stale_keys(&mut map, window, now);
         if let Some(&(count, first_attempt)) = map.get(key) {
             if now.duration_since(first_attempt) > window {
                 map.remove(key);
@@ -60,6 +92,7 @@ impl RateLimiter {
     fn increment(&self, key: &str, window: Duration) {
         let mut map = self.attempts.lock().unwrap();
         let now = Instant::now();
+        evict_stale_keys(&mut map, window, now);
         if let Some(&(count, first_attempt)) = map.get(key) {
             if now.duration_since(first_attempt) > window {
                 map.insert(key.to_string(), (1, now));
@@ -83,6 +116,62 @@ impl RateLimiter {
             out.push((k.clone(), count, window.as_secs().saturating_sub(elapsed)));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_eviction_tests {
+    use super::*;
+
+    fn new_limiter() -> RateLimiter {
+        RateLimiter { attempts: Mutex::new(HashMap::new()) }
+    }
+
+    /// A flood of distinct keys used to grow a limiter without bound after
+    /// every legitimate bucket had expired. The map must stay under the trim
+    /// threshold no matter how many distinct keys arrive, and the OLDEST
+    /// buckets — the ones about to expire anyway — are the ones sacrificed.
+    #[test]
+    fn a_flood_of_fresh_keys_is_capped() {
+        let rl = new_limiter();
+        let window = Duration::from_secs(60);
+        let flood = RATE_LIMITER_TRIM_AT + 500;
+        for i in 0..flood {
+            rl.increment(&format!("key-{}", i), window);
+        }
+        rl.check_and_increment("newest", 5, window);
+        let map = rl.attempts.lock().unwrap();
+        // Timestamps can tie at the cutoff, so allow a small overshoot — the
+        // point is that the flood cannot grow the map past the cap.
+        assert!(map.len() <= RATE_LIMITER_TRIM_AT + 64, "limiter kept {} keys", map.len());
+        assert!(map.len() >= RATE_LIMITER_KEY_CAP, "eviction must not empty a live limiter");
+        assert!(!map.contains_key("key-0"), "the oldest bucket must be the one dropped");
+        assert!(map.contains_key("newest"), "the fresh bucket must be kept");
+    }
+
+    /// Expired keys are dropped whenever a trim runs, so a short-window
+    /// limiter cannot leak one entry per distinct key for the process life.
+    #[test]
+    fn expired_keys_are_dropped() {
+        let base = Instant::now();
+        let mut map: HashMap<String, (u32, Instant)> = HashMap::new();
+        for i in 0..(RATE_LIMITER_TRIM_AT + 10) {
+            map.insert(format!("old-{}", i), (1, base - Duration::from_millis(10)));
+        }
+        evict_stale_keys(&mut map, Duration::from_millis(1), Instant::now());
+        assert!(map.is_empty(), "expired buckets were kept: {} keys", map.len());
+    }
+
+    #[test]
+    fn small_maps_are_left_alone() {
+        let rl = new_limiter();
+        let window = Duration::from_secs(60);
+        for i in 0..10 {
+            rl.increment(&format!("key-{}", i), window);
+        }
+        assert_eq!(rl.attempts.lock().unwrap().len(), 10);
+        assert!(rl.check_and_increment("key-3", 5, window));
+        assert_eq!(rl.attempts.lock().unwrap().len(), 10);
     }
 }
 
@@ -249,25 +338,29 @@ pub(crate) fn check_mutation_rate_limit(
 
     // Limits come from the runtime-tunable admin config (DB → env → default),
     // so a host can adjust them live from the admin panel without a restart.
-    let (user_max, ip_max) = {
+    let (user_max, ip_max, window_secs) = {
         let tuning = state.runtime_tuning.read().unwrap();
-        (tuning.mutation_user_max, tuning.mutation_ip_max)
+        (
+            tuning.mutation_user_max,
+            tuning.mutation_ip_max,
+            tuning.mutation_window_secs,
+        )
     };
+    let window = Duration::from_secs(window_secs);
     let key = format!("mut_user:{}", user_id);
-    if user_max > 0
-        && !MUTATION_USER_RATE_LIMITER.check_and_increment(&key, user_max, Duration::from_secs(10))
+    if user_max > 0 && !MUTATION_USER_RATE_LIMITER.check_and_increment(&key, user_max, window)
     {
-        record_mutation_429(Some(&user_id), &get_client_ip(headers));
+        record_mutation_429(Some(&user_id), &client_ip_hash(headers, state));
         return Some((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Slow down."})),
         ));
     }
 
-    let ip = get_client_ip(headers);
+    let ip = client_ip_hash(headers, state);
     let ip_key = format!("mut_ip:{}", ip);
     if ip_max > 0
-        && !MUTATION_IP_RATE_LIMITER.check_and_increment(&ip_key, ip_max, Duration::from_secs(10))
+        && !MUTATION_IP_RATE_LIMITER.check_and_increment(&ip_key, ip_max, window)
     {
         record_mutation_429(Some(&user_id), &ip);
         return Some((
@@ -279,39 +372,58 @@ pub(crate) fn check_mutation_rate_limit(
     None
 }
 
-/// H3: verify a client-computed credential (HMAC for new accounts, raw
-/// password for legacy) against the stored verifier, and self-heal legacy
-/// bare-credential rows by replacing them with a server-side Argon2id verifier
-/// on the first successful login. The stored value is never a replayable
-/// password-equivalent (see auth::verify_user_verifier).
-fn verify_user_password_and_upgrade(
-    state: &AppState,
-    user_id: &str,
-    stored: &str,
-    credential: &str,
-) -> Result<bool, String> {
-    let valid = auth::verify_user_verifier(credential, stored)?;
-    if valid && auth::verifier_needs_upgrade(stored) {
-        let upgraded = auth::hash_user_verifier(credential)?;
-        let _ = state.db.update_password_hash(user_id, &upgraded);
-    }
-    Ok(valid)
+/// H3: verify a client-computed credential (HMAC-SHA256(hash_key, password))
+/// against the account's stored `$e2e$Argon2id` verifier. Only that format is
+/// accepted — pre-hash and bare-credential rows cannot authenticate.
+fn verify_user_credential(stored: &str, credential: &str) -> Result<bool, String> {
+    auth::verify_user_verifier(credential, stored)
 }
 
 fn get_admin_tokens() -> std::sync::MutexGuard<'static, Option<HashMap<String, Instant>>> {
     ADMIN_TOKENS.lock().unwrap()
 }
 
+/// Expired admin tokens are only consulted during validation, so a long-lived
+/// process used to keep one dead entry per admin login (24 h each) forever.
+/// Prune on insert: the map then holds at most the tokens that can still
+/// authenticate, and validation keeps its fast path unchanged.
+fn prune_expired_admin_tokens(map: &mut HashMap<String, Instant>) {
+    let now = Instant::now();
+    map.retain(|_, expiry| *expiry > now);
+}
+
 fn store_admin_token(token: String) {
     let mut guard = get_admin_tokens();
     let map = guard.get_or_insert_with(HashMap::new);
+    prune_expired_admin_tokens(map);
     map.insert(token, Instant::now() + Duration::from_secs(24 * 3600));
 }
 
 fn store_admin_pre_token(token: String) {
     let mut guard = get_admin_tokens();
     let map = guard.get_or_insert_with(HashMap::new);
+    prune_expired_admin_tokens(map);
     map.insert(token, Instant::now() + Duration::from_secs(300)); // 5 min TTL
+}
+
+#[cfg(test)]
+mod admin_token_prune_tests {
+    use super::prune_expired_admin_tokens;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// The admin-token map used to keep one dead entry per login for the life
+    /// of the server process. Pruning on insert removes exactly the expired.
+    #[test]
+    fn expired_tokens_are_pruned_and_live_ones_kept() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        map.insert("dead".to_string(), now - Duration::from_secs(1));
+        map.insert("live".to_string(), now + Duration::from_secs(60));
+        prune_expired_admin_tokens(&mut map);
+        assert!(!map.contains_key("dead"), "an expired token must not be kept");
+        assert!(map.contains_key("live"), "a live token must survive");
+    }
 }
 
 fn remove_admin_token(token: &str) {
@@ -340,7 +452,10 @@ pub(crate) fn extract_user(headers: &HeaderMap, state: &AppState) -> Result<Stri
                     cookie_str.split(';')
                         .find_map(|part| {
                             let trimmed = part.trim();
-                            trimmed.strip_prefix("token=").map(|v| v.to_string())
+                            trimmed
+                                .strip_prefix("__Host-e2e_token=")
+                                .or_else(|| trimmed.strip_prefix("token="))
+                                .map(|v| v.to_string())
                         })
                 })
         })
@@ -385,8 +500,18 @@ pub(crate) fn extract_user(headers: &HeaderMap, state: &AppState) -> Result<Stri
 
 pub async fn logout(
     headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    // Housekeeping mode: the login page calls this on every load to evict a
+    // stale HttpOnly cookie. It must NOT carry `Clear-Site-Data: "storage"`,
+    // because that wipes the origin's localStorage — including the prefs the
+    // page deliberately preserves across a forced re-login (session duration,
+    // media caches) and any storage the running page still needs. A real
+    // sign-out (no flag) evicts everything; see `clearStaleCookies()` in
+    // static/auth.js.
+    let cookie_only = params.get("cookie_only").map(|v| v == "1").unwrap_or(false);
+
     // Validate the token if present (optional)
     let _ = extract_user(&headers, &state);
 
@@ -406,12 +531,25 @@ pub async fn logout(
 
     // Clear all known cookies by overwriting with blank expired values
     let mut resp_headers = HeaderMap::new();
-    for cookie_name in &["token", "session", "connect.sid", "xsrf-token"] {
+    // Includes both the current `__Host-` cookie and the legacy `token` name so
+    // a pre-rename cookie can never survive a sign-out.
+    for cookie_name in &["__Host-e2e_token", "token", "session", "connect.sid", "xsrf-token"] {
         resp_headers.append(
             "set-cookie",
             HeaderValue::from_str(
-                &format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
+                &format!("{}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
             ).unwrap(),
+        );
+    }
+    // Belt-and-braces for the client's own wipe: a sign-out evicts cookies,
+    // cached responses and origin storage even if the page's JS never got to
+    // run its cleanup (closed tab, crashed renderer). The client stores the
+    // session token and key material under this origin, so storage is exactly
+    // what a shared machine must not keep after logout.
+    if !cookie_only {
+        resp_headers.insert(
+            "clear-site-data",
+            HeaderValue::from_static("\"cache\", \"cookies\", \"storage\""),
         );
     }
 
@@ -423,14 +561,18 @@ pub async fn logout_get(
     State(_state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mut resp_headers = HeaderMap::new();
-    for cookie_name in &["token", "session", "connect.sid", "xsrf-token"] {
+    for cookie_name in &["__Host-e2e_token", "token", "session", "connect.sid", "xsrf-token"] {
         resp_headers.append(
             "set-cookie",
             HeaderValue::from_str(
-                &format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
+                &format!("{}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
             ).unwrap(),
         );
     }
+    resp_headers.insert(
+        "clear-site-data",
+        HeaderValue::from_static("\"cache\", \"cookies\", \"storage\""),
+    );
     resp_headers.insert(
         "location",
         HeaderValue::from_str("/login.html").unwrap(),
@@ -539,7 +681,7 @@ pub async fn kick_auth_session(
                 .into_response();
         }
     };
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.current_password) {
+    let valid = match verify_user_credential(&stored_hash, &req.current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -611,7 +753,7 @@ pub async fn kick_all_auth_sessions(
                 .into_response();
         }
     };
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.current_password) {
+    let valid = match verify_user_credential(&stored_hash, &req.current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -717,18 +859,27 @@ fn extract_claims(
     Ok(claims)
 }
 
+/// The client address, as resolved by `client_ip_mw` (main.rs) and stamped on
+/// the request under `CLIENT_IP_HEADER`.
+///
+/// Deliberately does NOT read `x-forwarded-for` / `x-real-ip`: those are claims
+/// made by whoever opened the TCP connection, and trusting them made every
+/// per-IP rate limit attacker-controlled (a fresh `X-Forwarded-For` per request
+/// minted a fresh bucket; naming a victim's address burned theirs). The peer
+/// address and the trusted-proxy policy are decided once, server-side.
 fn get_client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-forwarded-for")
+        .get(crate::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim().to_string()))
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
+        .map(|s| s.to_string())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Rate-limit bucket for this request's IP: `hash_client_ip(server_master, ip)`.
+/// See `crate::hash_client_ip` for the guarantees (server-computed, 128-bit
+/// HMAC, `h1_` prefix). Every per-IP limiter must use this — never the raw IP.
+fn client_ip_hash(headers: &HeaderMap, state: &AppState) -> String {
+    crate::hash_client_ip(&state.config.hmac_key, &get_client_ip(headers))
 }
 
 fn extract_admin_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -767,6 +918,11 @@ pub struct RegisterRequest {
     pub username: String,
     pub password: String,  // Client-computed hash: HMAC-SHA256(hash_key, raw_password)
     pub identity_public_key: Option<String>,
+    /// ML-KEM-768 identity public key (1184 bytes, base64) for the hybrid
+    /// notification escrow. Optional here: a client that cannot derive one yet
+    /// can publish later via POST /api/identity/pq-key.
+    #[serde(default)]
+    pub identity_pq_public_key: Option<String>,
     pub friend_code: Option<String>,
     pub encrypted_friend_code: Option<String>,
     pub friend_code_salt: Option<String>,
@@ -779,6 +935,11 @@ pub struct RegisterRequest {
     pub encrypted_hash_key: Option<String>,
     pub hash_key_salt: Option<String>,
     pub hash_key_nonce: Option<String>,
+    // F3 — replay-resistant login: base64 Ed25519 public key the client derives
+    // from the same secret as the login credential. Required: an account
+    // without one could never sign in.
+    #[serde(default)]
+    pub login_public_key: Option<String>,
     // Optional custom session lifetime in seconds (Settings → Security, max 30 days).
     #[serde(default)]
     pub duration_seconds: Option<u64>,
@@ -792,7 +953,18 @@ pub struct RegisterRequest {
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub username: String,
-    pub password: String,
+    // F3 — signed login: the single-use nonce from /api/auth-params plus the
+    // Ed25519 signature over "e2e-login-v1|username|nonce". There is no
+    // credential field: nothing replayable is accepted.
+    #[serde(default)]
+    pub login_nonce: Option<String>,
+    #[serde(default)]
+    pub login_signature: Option<String>,
+    // PQ Phase 2 — ML-DSA-65 signature over the same nonce-bound message.
+    // Required when the stored key set is hybrid (v2); ignored for legacy
+    // Ed25519-only accounts.
+    #[serde(default)]
+    pub login_pq_signature: Option<String>,
     // Optional custom session lifetime in seconds (Settings → Security, max 30 days).
     #[serde(default)]
     pub duration_seconds: Option<u64>,
@@ -810,10 +982,19 @@ pub struct LoginRequest {
 // Session lifetime clamp shared by register/login/reauth. Clients may request a
 // custom duration; the server floors it at 1 minute and caps it at 30 days so a
 // malformed request can never mint an over-long token.
-const MAX_SESSION_SECS: u64 = 30 * 24 * 60 * 60; // 30 days
+// Default session cap (30 days) lives in RuntimeTuning::max_session_secs.
 const MIN_SESSION_SECS: u64 = 60; // 1 minute
-fn session_duration_secs(dur: Option<u64>) -> u64 {
-    dur.unwrap_or(MAX_SESSION_SECS).clamp(MIN_SESSION_SECS, MAX_SESSION_SECS)
+fn session_duration_secs(dur: Option<u64>, state: &AppState) -> u64 {
+    // Cap is admin-tunable (Runtime Limits → max_session_secs), floored at
+    // MIN_SESSION_SECS so a bad value can never make `clamp` panic or mint
+    // a one-second session.
+    let max = state
+        .runtime_tuning
+        .read()
+        .unwrap()
+        .max_session_secs
+        .max(MIN_SESSION_SECS);
+    dur.unwrap_or(max).clamp(MIN_SESSION_SECS, max)
 }
 
 /// Mint a session row + JWT for a (user, device) sign-in. Every login,
@@ -859,7 +1040,17 @@ pub async fn register(
     Json(req): Json<RegisterRequest>,
 ) -> impl IntoResponse {
     let rate_key = format!("reg:{}", req.username);
-    if !LOGIN_RATE_LIMITER.check_and_increment(&rate_key, 10, Duration::from_secs(300)) {
+    let (reg_user_max, login_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.register_user_max, tuning.login_window_secs)
+    };
+    if reg_user_max > 0
+        && !LOGIN_RATE_LIMITER.check_and_increment(
+            &rate_key,
+            reg_user_max,
+            Duration::from_secs(login_window),
+        )
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many registration attempts. Try again in 5 minutes."})),
@@ -870,11 +1061,14 @@ pub async fn register(
     // F2 — Per-IP account-spam budget (default 5 accounts / 10 min per IP).
     // Automated suites that register many users from one IP can raise or
     // disable it with REGISTER_IP_MAX (same pattern as LOGIN_IP_MAX).
-    let reg_ip = get_client_ip(&headers);
+    let reg_ip = client_ip_hash(&headers, &state);
     let reg_ip_key = format!("register_ip:{}", reg_ip);
-    let reg_ip_max: u32 = std::env::var("REGISTER_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let (reg_ip_max, reg_ip_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.register_ip_max, tuning.register_ip_window_secs)
+    };
     if reg_ip_max > 0
-        && !REGISTER_IP_RATE_LIMITER.check_and_increment(&reg_ip_key, reg_ip_max, Duration::from_secs(600))
+        && !REGISTER_IP_RATE_LIMITER.check_and_increment(&reg_ip_key, reg_ip_max, Duration::from_secs(reg_ip_window))
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -899,6 +1093,27 @@ pub async fn register(
             .into_response();
     }
 
+    // F3/PQ — the replay-resistant login key is required, and since the hybrid
+    // rollout a NEW registration must carry both halves (Ed25519 + ML-DSA-65).
+    // There is no credential fallback, so an account without one could never
+    // sign in; a malformed or Ed25519-only key would leave a new account on the
+    // weaker path forever.
+    let login_public_key = match req.login_public_key.as_deref().map(str::trim) {
+        Some(pk)
+            if !pk.is_empty()
+                && crate::decode_login_key_set(pk).map_or(false, |s| s.ml_dsa_65.is_some()) =>
+        {
+            pk.to_string()
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "A login public key is required"})),
+            )
+                .into_response();
+        }
+    };
+
     // H3: the client sends a deterministic credential (HMAC of the password);
     // store a server-side Argon2id verifier of it, never the credential itself,
     // so a DB dump is not a replayable password-equivalent.
@@ -911,18 +1126,66 @@ pub async fn register(
         base64::engine::general_purpose::STANDARD.decode(k).ok()
     });
 
+    // PQ identity key (optional at register time, but when present it must be
+    // exactly an ML-KEM-768 encapsulation key).
+    let identity_pq_bytes = req
+        .identity_pq_public_key
+        .as_ref()
+        .and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok());
+    if let Some(pq) = identity_pq_bytes.as_ref() {
+        if pq.len() != 1184 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "identity_pq_public_key must be an ML-KEM-768 public key (1184 bytes)"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    // PQ hardening — a classical-only identity key is refused. An account that
+    // has an envelope key at all must be hybrid-addressable: without the
+    // ML-KEM half every sender silently falls back to v1 (X25519-only) for it,
+    // which is exactly the harvest-now-decrypt-later exposure the hybrid layer
+    // exists to close. Registering with NO identity key yet stays allowed —
+    // the client publishes one (with its PQ half) before it can receive
+    // anything. The shipped client always sends both; this closes the API
+    // path that could create a permanently classically-addressed account.
+    if let Some(k) = identity_key_bytes.as_ref() {
+        if k.len() != 32 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "identity_public_key must be a 32-byte X25519 public key"
+                })),
+            )
+                .into_response();
+        }
+        if identity_pq_bytes.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "identity_pq_public_key is required when identity_public_key is provided (hybrid X25519 + ML-KEM-768)"
+                })),
+            )
+                .into_response();
+        }
+    }
+
     // Compute salted friend code hash if raw friend code provided
     let (friend_code_hash, friend_code_hash_salt) = if let Some(fc) = &req.friend_code {
         use rand::Rng;
         let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
         let code_upper = fc.trim().to_uppercase();
+        // Friend-code hashing stays on the master key (never published).
         let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
         (Some(hash), Some(salt))
     } else {
         (None, None)
     };
 
-    let user = match state.db.create_user(&req.username, &password_hash, identity_key_bytes.as_deref(), friend_code_hash.as_deref(), friend_code_hash_salt.as_deref(), req.encrypted_friend_code.as_deref(), req.friend_code_salt.as_deref(), req.friend_code_nonce.as_deref(), req.encrypted_hash_key.as_deref(), req.hash_key_salt.as_deref(), req.hash_key_nonce.as_deref()) {
+    let user = match state.db.create_user(&req.username, &password_hash, identity_key_bytes.as_deref(), identity_pq_bytes.as_deref(), friend_code_hash.as_deref(), friend_code_hash_salt.as_deref(), req.encrypted_friend_code.as_deref(), req.friend_code_salt.as_deref(), req.friend_code_nonce.as_deref(), req.encrypted_hash_key.as_deref(), req.hash_key_salt.as_deref(), req.hash_key_nonce.as_deref(), Some(login_public_key.as_str())) {
         Ok(u) => u,
         Err(e) => {
             return (
@@ -954,7 +1217,7 @@ pub async fn register(
         }
     }
 
-    let session_secs = session_duration_secs(req.duration_seconds);
+    let session_secs = session_duration_secs(req.duration_seconds, &state);
     let token = match mint_session_token(
         &state,
         &user.id,
@@ -1007,10 +1270,17 @@ pub async fn login(
     // Env-overridable so automated test suites (which log in dozens of users
     // from one IP) can raise/disable the budget: set LOGIN_IP_MAX=0 to
     // disable, or a number to raise it (same pattern as FRIEND_REQUEST_IP_MAX).
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("login_ip:{}", ip);
-    let ip_max: u32 = std::env::var("LOGIN_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if ip_max > 0 && !LOGIN_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(300)) {
+    let (ip_max, user_max, login_window): (u32, u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (
+            tuning.login_ip_max,
+            tuning.login_user_max,
+            tuning.login_window_secs,
+        )
+    };
+    if ip_max > 0 && !LOGIN_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(login_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many login attempts. Try again in 5 minutes."})),
@@ -1020,8 +1290,7 @@ pub async fn login(
 
     // Per-username rate limiting (already existed). Env-overridable for tests.
     let rate_key = format!("login:{}", req.username);
-    let user_max: u32 = std::env::var("LOGIN_USER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if user_max > 0 && !LOGIN_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(300)) {
+    if user_max > 0 && !LOGIN_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(login_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many login attempts. Try again in 5 minutes."})),
@@ -1035,8 +1304,11 @@ pub async fn login(
     // passwords so legitimate users are unaffected. Checked before the
     // expensive Argon2 verification; bumped after a confirmed failure.
     let fail_rate_key = format!("login_fail:{}", req.username);
-    let user_fail_max: u32 = std::env::var("LOGIN_USER_FAIL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-    if user_fail_max > 0 && LOGIN_USER_FAIL_RATE_LIMITER.is_blocked(&fail_rate_key, user_fail_max, Duration::from_secs(900)) {
+    let (user_fail_max, user_fail_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.login_user_fail_max, tuning.login_user_fail_window_secs)
+    };
+    if user_fail_max > 0 && LOGIN_USER_FAIL_RATE_LIMITER.is_blocked(&fail_rate_key, user_fail_max, Duration::from_secs(user_fail_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many failed attempts for this account. Try again in 15 minutes."})),
@@ -1051,8 +1323,11 @@ pub async fn login(
     // throttle never reveals whether an account has a kill switch.
     if req.kill_switch_proof.is_some() {
         let ks_ip_key = format!("login_ks_ip:{}", ip);
-        let ks_ip_max: u32 = std::env::var("KILL_SWITCH_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        if ks_ip_max > 0 && !KILL_SWITCH_IP_RATE_LIMITER.check_and_increment(&ks_ip_key, ks_ip_max, Duration::from_secs(300)) {
+        let (ks_ip_max, ks_window): (u32, u64) = {
+            let tuning = state.runtime_tuning.read().unwrap();
+            (tuning.kill_switch_ip_max, tuning.kill_switch_window_secs)
+        };
+        if ks_ip_max > 0 && !KILL_SWITCH_IP_RATE_LIMITER.check_and_increment(&ks_ip_key, ks_ip_max, Duration::from_secs(ks_window)) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error": "Too many login attempts. Try again in 5 minutes."})),
@@ -1066,8 +1341,11 @@ pub async fn login(
         // has a kill switch — the throttle looks exactly like the general
         // login rate limit.
         let ks_user_key = format!("login_ks_user:{}", req.username);
-        let ks_user_max: u32 = std::env::var("KILL_SWITCH_USER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        if ks_user_max > 0 && !KILL_SWITCH_USER_RATE_LIMITER.check_and_increment(&ks_user_key, ks_user_max, Duration::from_secs(300)) {
+        let (ks_user_max, ks_window): (u32, u64) = {
+            let tuning = state.runtime_tuning.read().unwrap();
+            (tuning.kill_switch_user_max, tuning.kill_switch_window_secs)
+        };
+        if ks_user_max > 0 && !KILL_SWITCH_USER_RATE_LIMITER.check_and_increment(&ks_user_key, ks_user_max, Duration::from_secs(ks_window)) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error": "Too many login attempts. Try again in 5 minutes."})),
@@ -1076,28 +1354,40 @@ pub async fn login(
         }
     }
 
-    let password_hash = match state.db.get_password_hash(&req.username) {
-        Ok(h) => h,
-        Err(_) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Wrong username or password"})),
-            )
-                .into_response();
-        }
-    };
+    // An unknown username is a plain 401 before any verification. Besides
+    // skipping the work, this keeps bogus spellings out of the per-account
+    // failure counter, so they can't consume a real account's budget or
+    // pre-trip the S8 limiter ahead of the kill-switch throttle.
+    if state.db.get_password_hash(&req.username).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Wrong username or password"})),
+        )
+            .into_response();
+    }
 
-    // H3: verify against the server-side verifier (Argon2id of the client
-    // credential — the stored value is never a replayable password-equivalent)
-    // and self-heal legacy bare rows on the first successful login.
-    let user_for_verify = state.db.get_user_by_username(&req.username).ok();
-    let valid = match &user_for_verify {
-        Some(u) => match verify_user_password_and_upgrade(&state, &u.id, &password_hash, &req.password) {
-            Ok(v) => v,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
-        },
-        None => false,
-    };
+    // F3: the only way in is a nonce-bound Ed25519 signature from the key the
+    // account registered. There is no credential fallback: a request without a
+    // signature, or an account with no stored key (which no current client can
+    // create), is simply a failed login. The kill-switch path below still runs
+    // on `!valid`, so the second password keeps deleting accounts too.
+    let stored_login_key = state.db.get_login_public_key(&req.username).ok().flatten();
+    let mut valid = false;
+    if let Some(stored_key) = stored_login_key.as_deref() {
+        if let (Some(nonce), Some(signature)) =
+            (req.login_nonce.as_deref(), req.login_signature.as_deref())
+        {
+            // Verify first, consume second: a garbage request must not burn a
+            // legitimate user's live nonce.
+            valid = crate::verify_login_signature(
+                stored_key,
+                &req.username,
+                nonce,
+                signature,
+                req.login_pq_signature.as_deref(),
+            ) && state.consume_login_nonce(&req.username, nonce);
+        }
+    }
 
     // Kill Switch: entering the kill-switch password instead of the real one
     // deletes the account on the spot (shows as a generic server error so the
@@ -1115,7 +1405,7 @@ pub async fn login(
                     // happens on the verified code step. Otherwise delete now.
                     if let Ok(user) = state.db.get_user_by_username(&req.username) {
                         if state.db.totp_enabled(&user.id).unwrap_or(false) {
-                            let session_secs = session_duration_secs(req.duration_seconds);
+                            let session_secs = session_duration_secs(req.duration_seconds, &state);
                             return match auth::create_pending_2fa_token(
                                 &user.id,
                                 &user.username,
@@ -1156,19 +1446,26 @@ pub async fn login(
         // password, never on success or kill-switch paths, so legitimate
         // users and kill-switch attempts are unaffected).
         if user_fail_max > 0 {
-            LOGIN_USER_FAIL_RATE_LIMITER.increment(&fail_rate_key, Duration::from_secs(900));
+            LOGIN_USER_FAIL_RATE_LIMITER.increment(
+                &fail_rate_key,
+                Duration::from_secs(state.runtime_tuning.read().unwrap().login_user_fail_window_secs),
+            );
         }
 
         // S3: Login attempt notification — when the per-username failure count
         // hits the threshold, send an encrypted alert to the account owner via
         // WS (or queue for offline delivery). This lets users know someone is
         // trying to brute-force their password.
-        let notify_max: u32 = std::env::var("LOGIN_FAIL_NOTIFY_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let (notify_max, notify_window): (u32, u64) = {
+            let tuning = state.runtime_tuning.read().unwrap();
+            (tuning.login_fail_notify_max, tuning.login_fail_notify_window_secs)
+        };
         if notify_max > 0 {
             let notify_key = format!("login_notify:{}", req.username);
-            LOGIN_FAIL_NOTIFY_RATE_LIMITER.increment(&notify_key, Duration::from_secs(600));
+            let notify_window = Duration::from_secs(notify_window);
+            LOGIN_FAIL_NOTIFY_RATE_LIMITER.increment(&notify_key, notify_window);
             // Snapshot: check if we just hit the threshold (count == notify_max)
-            let snapshot = LOGIN_FAIL_NOTIFY_RATE_LIMITER.snapshot(Duration::from_secs(600));
+            let snapshot = LOGIN_FAIL_NOTIFY_RATE_LIMITER.snapshot(notify_window);
             if let Some(&(_, count, _)) = snapshot.iter().find(|(k, _, _)| k == &notify_key) {
                 if count == notify_max {
                     // Only notify for existing users (password hash lookup succeeded above)
@@ -1218,7 +1515,7 @@ pub async fn login(
     // 2FA (TOTP): the password stage only earns a short-lived pending token;
     // the real session is minted by /api/login/2fa after a valid code.
     if state.db.totp_enabled(&user.id).unwrap_or(false) {
-        let session_secs = session_duration_secs(req.duration_seconds);
+        let session_secs = session_duration_secs(req.duration_seconds, &state);
         return match auth::create_pending_2fa_token(
             &user.id,
             &user.username,
@@ -1243,7 +1540,7 @@ pub async fn login(
         };
     }
 
-    let session_secs = session_duration_secs(req.duration_seconds);
+    let session_secs = session_duration_secs(req.duration_seconds, &state);
     let token = match mint_session_token(
         &state,
         &user.id,
@@ -1266,7 +1563,7 @@ pub async fn login(
     headers.insert(
         "set-cookie",
         HeaderValue::from_str(
-            &format!("token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, session_secs)
+            &format!("__Host-e2e_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, session_secs)
         ).unwrap(),
     );
 
@@ -1306,10 +1603,16 @@ pub async fn login_2fa(
 ) -> impl IntoResponse {
     // 6-digit codes need brute-force protection: per-IP budget (env-overridable
     // for tests, same pattern as LOGIN_IP_MAX).
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("login2fa_ip:{}", ip);
-    let ip_max: u32 = std::env::var("LOGIN_2FA_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if ip_max > 0 && !LOGIN_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(300)) {
+    // Read through RuntimeTuning (admin_config → env → default) like every
+    // other limit: reading the env var directly here meant the admin panel's
+    // value was ignored for this one endpoint.
+    let (ip_max, login_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.login_2fa_ip_max, tuning.login_window_secs)
+    };
+    if ip_max > 0 && !LOGIN_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(login_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many attempts. Try again in 5 minutes."})),
@@ -1343,8 +1646,11 @@ pub async fn login_2fa(
     // with the same 429 as the general 2FA rate limit so nothing is revealed.
     if is_kill_switch {
         let ks_user_key = format!("login_ks_user2fa:{}", claims.sub);
-        let ks_user_max: u32 = std::env::var("KILL_SWITCH_USER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        if ks_user_max > 0 && !KILL_SWITCH_USER_RATE_LIMITER.check_and_increment(&ks_user_key, ks_user_max, Duration::from_secs(300)) {
+        let (ks_user_max, ks_window): (u32, u64) = {
+            let tuning = state.runtime_tuning.read().unwrap();
+            (tuning.kill_switch_user_max, tuning.kill_switch_window_secs)
+        };
+        if ks_user_max > 0 && !KILL_SWITCH_USER_RATE_LIMITER.check_and_increment(&ks_user_key, ks_user_max, Duration::from_secs(ks_window)) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error": "Too many attempts. Try again in 5 minutes."})),
@@ -1447,7 +1753,7 @@ pub async fn login_2fa(
                 .into_response();
         }
     };
-    let session_secs = session_duration_secs(claims.duration_secs);
+    let session_secs = session_duration_secs(claims.duration_secs, &state);
     let token = match mint_session_token(&state, &user.id, &user.username, None, None, session_secs) {
         Ok(t) => t,
         Err(e) => {
@@ -1463,7 +1769,7 @@ pub async fn login_2fa(
     headers_out.insert(
         "set-cookie",
         HeaderValue::from_str(
-            &format!("token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, session_secs)
+            &format!("__Host-e2e_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, session_secs)
         )
         .unwrap(),
     );
@@ -1527,7 +1833,7 @@ pub async fn enroll_2fa(
                 .into_response();
         }
     };
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.password) {
+    let valid = match verify_user_credential(&stored_hash, &req.password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -1739,10 +2045,13 @@ pub async fn get_auth_params(
     // Per-IP rate limiting: 10 requests per minute.
     // Env-overridable for test suites (same pattern as LOGIN_IP_MAX): set
     // AUTH_PARAMS_IP_MAX=0 to disable, or a number to raise it.
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("auth_params_ip:{}", ip);
-    let ip_max: u32 = std::env::var("AUTH_PARAMS_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if ip_max > 0 && !AUTH_PARAMS_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(60)) {
+    let (ip_max, ap_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.auth_params_ip_max, tuning.auth_params_window_secs)
+    };
+    if ip_max > 0 && !AUTH_PARAMS_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(ap_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Try again in 1 minute."})),
@@ -1753,6 +2062,13 @@ pub async fn get_auth_params(
     match state.db.get_auth_params(&username) {
         Ok((encrypted_hash_key, hash_key_salt, hash_key_nonce, ks_ver, ks_wrap_salt, ks_wrap_nonce, ks_salt, ks_check)) => {
             let has_kill_switch = ks_check.is_some();
+            // F3 — signed-login handshake material. Every account carries a
+            // key; the nonce is single-use, 2-minute, and public (it is signed,
+            // not secret).
+            let login_public_key = state.db.get_login_public_key(&username).ok().flatten();
+            let login_nonce = login_public_key
+                .as_ref()
+                .map(|_| state.issue_login_nonce(&username));
             (StatusCode::OK, Json(serde_json::json!({
                 "encrypted_hash_key": encrypted_hash_key,
                 "hash_key_salt": hash_key_salt,
@@ -1762,6 +2078,8 @@ pub async fn get_auth_params(
                 "kill_switch_wrap_salt": ks_wrap_salt,
                 "kill_switch_wrap_nonce": ks_wrap_nonce,
                 "kill_switch_salt": ks_salt,
+                "login_public_key": login_public_key,
+                "login_nonce": login_nonce,
             }))).into_response()
         }
         Err(_) => {
@@ -1778,6 +2096,11 @@ pub struct ChangePasswordRequest {
     pub old_password: String,
     /// Client-computed hash of the NEW password: HMAC-SHA256(hash_key, raw).
     pub new_password: String,
+    /// F3 — new Ed25519 login public key derived from the NEW password (the
+    /// signing key is a function of (hash_key, password), so it rotates with
+    /// it). Required: there is no credential fallback, so a change that didn't
+    /// rotate the key would lock the account out.
+    pub login_public_key: String,
     // hash_key re-encrypted with the NEW password (required — login depends on it).
     pub encrypted_hash_key: String,
     pub hash_key_salt: String,
@@ -1842,9 +2165,9 @@ pub async fn change_password(
         }
     };
 
-    // H3: verify against the server-side verifier (Argon2id of the client
-    // credential) and self-heal legacy bare rows on success.
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &password_hash, &req.old_password) {
+    // H3: verify the client credential against the server-side `$e2e$`
+    // Argon2id verifier. Only that format is accepted.
+    let valid = match verify_user_credential(&password_hash, &req.old_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -1880,7 +2203,7 @@ pub async fn change_password(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
 
-    if let Err(e) = state.db.change_password_credentials(
+    let blob_rev = match state.db.change_password_credentials(
         &user_id,
         &current_sid,
         &new_verifier,
@@ -1897,18 +2220,40 @@ pub async fn change_password(
         req.blob_salt.as_deref(),
         req.blob_nonce.as_deref(),
     ) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e})),
+            )
+                .into_response();
+        }
+    };
+
+    // F3/PQ — rotate the signed-login public key together with the password
+    // (the signing key is derived from hash_key + password, so it changes). The
+    // key is required and must be hybrid (v2): a change is how an Ed25519-only
+    // account upgrades, and leaving a changed account on the weaker path is
+    // not allowed. There is no credential fallback, so an account whose key
+    // didn't rotate could not sign in again.
+    let new_login_key = req.login_public_key.trim();
+    if crate::decode_login_key_set(new_login_key).map_or(true, |s| s.ml_dsa_65.is_none()) {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e})),
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Invalid login public key"})),
         )
             .into_response();
     }
+    let _ = state.db.set_login_public_key(&user_id, new_login_key);
 
     // Every other session was revoked in the same transaction — tell those
     // devices now so they sign out immediately instead of at their next call.
     live_kick_other_devices(&state, &user_id, &current_sid, "password_changed").await;
 
-    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+    // `rev` is the key blob's post-change revision — the client uses it as the
+    // base for its next mirror save so the change and the device that made it
+    // stay on the same revision line instead of provoking a 409.
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "rev": blob_rev}))).into_response()
 }
 
 // --- Re-authenticate ---
@@ -2106,10 +2451,17 @@ pub async fn reauth(
     // Env-overridable so automated test suites (which re-auth dozens of users
     // from one IP) can raise/disable the budget: REAUTH_IP_MAX=0 disables,
     // or a number raises it (same pattern as LOGIN_IP_MAX/LOGIN_USER_MAX).
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("reauth_ip:{}", ip);
-    let ip_max: u32 = std::env::var("REAUTH_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if ip_max > 0 && !REAUTH_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(300)) {
+    let (ip_max, user_max, reauth_window): (u32, u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (
+            tuning.reauth_ip_max,
+            tuning.reauth_user_max,
+            tuning.reauth_window_secs,
+        )
+    };
+    if ip_max > 0 && !REAUTH_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(reauth_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many reauth attempts. Try again in 5 minutes."})),
@@ -2119,8 +2471,7 @@ pub async fn reauth(
 
     // Per-user rate limiting: 10 attempts per 5 minutes (env-overridable).
     let rate_key = format!("reauth:{}", user_id);
-    let user_max: u32 = std::env::var("REAUTH_USER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    if user_max > 0 && !REAUTH_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(300)) {
+    if user_max > 0 && !REAUTH_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(reauth_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many reauth attempts. Try again in 5 minutes."})),
@@ -2150,9 +2501,9 @@ pub async fn reauth(
         }
     };
 
-    // H3: verify against the server-side verifier (Argon2id of the client
-    // credential) and self-heal legacy bare rows on success.
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &password_hash, &req.password) {
+    // H3: verify the client credential against the server-side `$e2e$`
+    // Argon2id verifier. Only that format is accepted.
+    let valid = match verify_user_credential(&password_hash, &req.password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -2167,7 +2518,7 @@ pub async fn reauth(
 
     // Custom session duration chosen by the user in settings (clamped to
     // [1 minute, 30 days]). Missing/invalid falls back to 30 days.
-    let duration_secs = session_duration_secs(req.duration_seconds);
+    let duration_secs = session_duration_secs(req.duration_seconds, &state);
 
     let token = match mint_session_token(
         &state,
@@ -2191,7 +2542,7 @@ pub async fn reauth(
     headers.insert(
         "set-cookie",
         HeaderValue::from_str(
-            &format!("token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, duration_secs)
+            &format!("__Host-e2e_token={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}", token, duration_secs)
         ).unwrap(),
     );
 
@@ -2647,9 +2998,12 @@ pub async fn create_server(
     // (0 disables) so suites that reuse one long-lived account and create
     // dozens of servers in a run don't 429 part-way through — same pattern as
     // LOGIN_IP_MAX / REGISTER_IP_MAX / MUTATION_USER_MAX.
-    let cs_max: u32 = std::env::var("CREATE_SERVER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let (cs_max, cs_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.create_server_max, tuning.create_server_window_secs)
+    };
     let rate_key = format!("create_server:{}", user_id);
-    if cs_max > 0 && !CREATE_SERVER_RATE_LIMITER.check_and_increment(&rate_key, cs_max, Duration::from_secs(3600)) {
+    if cs_max > 0 && !CREATE_SERVER_RATE_LIMITER.check_and_increment(&rate_key, cs_max, Duration::from_secs(cs_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many servers created. Try again in 1 hour."})),
@@ -2661,6 +3015,7 @@ pub async fn create_server(
     use rand::Rng;
     let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
     let code_upper = req.invite_code.trim().to_uppercase();
+    // Invite-code hashing stays on the master key (never published).
     let invite_code_hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
 
     let encrypted_name_bytes = req.encrypted_name.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
@@ -2720,7 +3075,7 @@ pub async fn list_servers(
                 "id": s.id,
                 "encrypted_name": s.encrypted_name.as_ref().map(|v| base64::engine::general_purpose::STANDARD.encode(v)),
                 "name_nonce": s.name_nonce.as_ref().map(|v| base64::engine::general_purpose::STANDARD.encode(v)),
-                "owner_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &s.owner_id),
+                "owner_id": state.client_hmac_hex(&s.owner_id),
                 "is_owner": is_owner,
                 "joins_disabled": s.joins_disabled,
                 "server_picture_file_id": s.server_picture_file_id,
@@ -2918,6 +3273,7 @@ pub async fn regenerate_invite(
     use rand::Rng;
     let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
     let code_upper = req.invite_code.trim().to_uppercase();
+    // Invite-code hashing stays on the master key (never published).
     let invite_code_hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
 
     match state.db.regenerate_invite(&server_id, &user_id, &invite_code_hash, &salt) {
@@ -2956,9 +3312,15 @@ pub async fn join_server(
         Err(e) => return e.into_response(),
     };
 
-    // Rate limit: 10 attempts per 10 minutes
+    // Rate limit: per-account join budget (admin-tunable).
+    let (join_max, join_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.join_server_user_max, tuning.join_server_window_secs)
+    };
     let rate_key = format!("join_server:{}", user_id);
-    if !JOIN_SERVER_RATE_LIMITER.check_and_increment(&rate_key, 10, Duration::from_secs(600)) {
+    if join_max > 0
+        && !JOIN_SERVER_RATE_LIMITER.check_and_increment(&rate_key, join_max, Duration::from_secs(join_window))
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many server join attempts. Try again in 10 minutes."})),
@@ -2996,7 +3358,7 @@ pub async fn join_server(
     let join_msg = serde_json::json!({
         "type": "member_joined",
         "server_id": server.id,
-        "user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &user_id),
+        "user_id": state.client_hmac_hex(&user_id),
         "raw_user_id": user_id,
     });
     if let Ok(members) = state.db.get_server_members(&server.id) {
@@ -3068,7 +3430,7 @@ pub async fn kick_member(
             let kick_msg = serde_json::json!({
                 "type": "member_kicked",
                 "server_id": server_id,
-                "user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &req.user_id),
+                "user_id": state.client_hmac_hex(&req.user_id),
                 "raw_user_id": req.user_id,
             });
             if let Ok(members) = state.db.get_server_members(&server_id) {
@@ -3126,7 +3488,7 @@ pub async fn leave_server(
                 let leave_msg = serde_json::json!({
                 "type": "member_left",
                 "server_id": server_id,
-                "user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &user_id),
+                "user_id": state.client_hmac_hex(&user_id),
                 "raw_user_id": user_id,
                 });
                 if let Ok(members) = state.db.get_server_members(&server_id) {
@@ -3200,7 +3562,7 @@ pub async fn ban_member(
             let ban_msg = serde_json::json!({
                 "type": "member_banned",
                 "server_id": server_id,
-                "user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &req.user_id),
+                "user_id": state.client_hmac_hex(&req.user_id),
                 "raw_user_id": req.user_id,
             });
             if let Ok(members) = state.db.get_server_members(&server_id) {
@@ -3909,7 +4271,7 @@ pub async fn list_messages(
         .map(|m| {
             serde_json::json!({
                 "id": m.id,
-                "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                "sender_id": state.client_hmac_hex(&m.sender_id),
                 "sender_user_id": m.sender_id,
                 "sender_id_hash": m.sender_id_hash,
                 "encrypted_sender_username": m.encrypted_sender_username,
@@ -3993,7 +4355,7 @@ pub async fn list_thread_messages(
     let message_infos: Vec<serde_json::Value> = messages.iter().map(|m| {
         serde_json::json!({
             "id": m.id,
-            "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+            "sender_id": state.client_hmac_hex(&m.sender_id),
             "sender_user_id": m.sender_id,
             "sender_id_hash": m.sender_id_hash,
             "encrypted_sender_username": m.encrypted_sender_username,
@@ -4252,7 +4614,7 @@ pub async fn list_channel_pins(
             serde_json::json!({
 
                 "id": m.id,
-                "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                "sender_id": state.client_hmac_hex(&m.sender_id),
                 "sender_user_id": m.sender_id,
                 "sender_id_hash": m.sender_id_hash,
                 "encrypted_sender_username": m.encrypted_sender_username,
@@ -4409,7 +4771,7 @@ pub async fn list_messages_around(
         .map(|m| {
             serde_json::json!({
                 "id": m.id,
-                "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                "sender_id": state.client_hmac_hex(&m.sender_id),
                 "sender_user_id": m.sender_id,
                 "sender_id_hash": m.sender_id_hash,
                 "encrypted_sender_username": m.encrypted_sender_username,
@@ -4488,11 +4850,21 @@ pub async fn get_user_id(
 /// clients so WebRTC calls can traverse strict NATs (STUN-only fails there).
 /// Returns `{ "urls": [...], "username": ..., "credential": ... }` — or
 /// `{ "urls": [] }` when no TURN is configured (client stays STUN-only).
+///
+/// Two credential modes (7.1, FEATURE_PLAN.md):
+/// * `TURN_SECRET` set → **TURN REST** (coturn `use-auth-secret`): a
+///   per-request credential `username = <expiry>:<user-id>`,
+///   `credential = base64(HMAC-SHA1(secret, username))`. It stops working on
+///   its own at the expiry — no rotation, and one leaked credential carries
+///   only the short window it was minted for, instead of the whole relay
+///   until the shared password is changed.
+/// * Only `TURN_USERNAME`/`TURN_PASSWORD` → the legacy static pair, unchanged
+///   (fine for a home lab).
 pub async fn get_turn_config(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let _user_id = match extract_user(&headers, &state) {
+    let user_id = match extract_user(&headers, &state) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
@@ -4500,13 +4872,67 @@ pub async fn get_turn_config(
     let mut body = serde_json::json!({
         "urls": state.config.turn_urls,
     });
-    if let Some(u) = &state.config.turn_username {
-        body["username"] = serde_json::Value::String(u.clone());
-    }
-    if let Some(p) = &state.config.turn_password {
-        body["credential"] = serde_json::Value::String(p.clone());
+    if let Some(secret) = &state.config.turn_secret {
+        let expiry = chrono::Utc::now().timestamp() + state.config.turn_ttl_secs as i64;
+        let username = format!("{expiry}:{user_id}");
+        let credential = turn_rest_credential(secret, &username);
+        body["username"] = serde_json::Value::String(username);
+        body["credential"] = serde_json::Value::String(credential);
+    } else {
+        if let Some(u) = &state.config.turn_username {
+            body["username"] = serde_json::Value::String(u.clone());
+        }
+        if let Some(p) = &state.config.turn_password {
+            body["credential"] = serde_json::Value::String(p.clone());
+        }
     }
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// coturn `use-auth-secret` (TURN REST) credential: base64(HMAC-SHA1(secret,
+/// username)). coturn recomputes exactly this over the `username` our client
+/// presents in its Allocate, so any deviation here means every call behind a
+/// strict NAT silently fails to connect.
+pub(crate) fn turn_rest_credential(secret: &str, username: &str) -> String {
+    use hmac::{Hmac, Mac};
+    type HmacSha1 = Hmac<sha1::Sha1>;
+    // HMAC accepts any key length, so `new_from_slice` cannot fail.
+    let mut mac = HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC key length");
+    mac.update(username.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+#[cfg(test)]
+mod turn_credential_tests {
+    use super::turn_rest_credential;
+
+    /// RFC 2202 test case 2 (HMAC-SHA1, key = "Jefe", data = "what do ya
+    /// want for nothing?") — pins the exact MAC coturn recomputes on every
+    /// Allocate; a wrong algorithm here silently breaks every relayed call.
+    #[test]
+    fn matches_rfc2202_vector() {
+        let c = turn_rest_credential("Jefe", "what do ya want for nothing?");
+        // base64(0xeffcdf6ae5eb2fa2d27416d5f184df9c259a7c79) — the RFC 2202
+        // case-2 digest; cross-checked against `openssl dgst -sha1 -hmac Jefe`.
+        assert_eq!(c, "7/zfauXrL6LSdBbV8YTfnCWafHk=");
+    }
+
+    /// The username the endpoint mints is `<expiry-unix>:<user-id>` — the
+    /// shape coturn's `use-auth-secret` mode understands (expiry embedded in
+    /// the username itself, so validity needs no server-side state).
+    #[test]
+    fn credential_tracks_username_and_secret() {
+        let user = "1760000000:4f7a-uuid";
+        let a = turn_rest_credential("secret-a", user);
+        let b = turn_rest_credential("secret-b", user);
+        let c = turn_rest_credential("secret-a", "1760000999:4f7a-uuid");
+        assert_ne!(a, b, "different secrets must differ");
+        assert_ne!(a, c, "different expiries must differ");
+        // Standard base64 of a 20-byte HMAC-SHA1 = 28 chars (one '=' pad).
+        assert_eq!(a.len(), 28);
+        assert!(a.ends_with('='));
+        assert!(a.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '='));
+    }
 }
 
 // --- Server Keys (E2EE) ---
@@ -4537,16 +4963,74 @@ pub async fn get_identity_key(
             .into_response();
     }
 
+    // Published ML-KEM-768 identity key, when the account has one (null
+    // otherwise; senders then stay on v1 envelopes for that recipient).
+    let pq_key = state
+        .db
+        .get_identity_pq_public_key(&user_id)
+        .ok()
+        .flatten()
+        .map(|k| base64::engine::general_purpose::STANDARD.encode(&k));
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "user_id": user_id,
             "identity_public_key": all_keys[0],
             "identity_public_keys": all_keys,
+            "identity_pq_public_key": pq_key,
         })),
     )
         .into_response()
-}// --- Per-Device Key Escrow ---
+}
+
+/// POST /api/identity/pq-key — publish (or refresh) the account's ML-KEM-768
+/// identity public key for the hybrid notification escrow. The key is bound to
+/// the authenticated caller (never to a body-supplied user id), and clients
+/// derive it deterministically, so every device publishes the same bytes.
+#[derive(Deserialize)]
+pub struct PublishPqKeyRequest {
+    pub identity_pq_public_key: String,
+}
+
+pub async fn publish_identity_pq_key(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PublishPqKeyRequest>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let key = match base64::engine::general_purpose::STANDARD.decode(req.identity_pq_public_key.trim()) {
+        Ok(k) => k,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "identity_pq_public_key must be base64"})),
+            )
+                .into_response()
+        }
+    };
+    if key.len() != 1184 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "identity_pq_public_key must be an ML-KEM-768 public key (1184 bytes)"
+            })),
+        )
+            .into_response();
+    }
+    match state.db.set_identity_pq_public_key(&user_id, &key) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e})))
+                .into_response()
+        }
+    }
+}
+
+// --- Per-Device Key Escrow ---
 
 
 
@@ -4887,18 +5371,14 @@ pub async fn admin_login(
 ) -> impl IntoResponse {
     // Per-IP rate limiting: 10 attempts per 5 minutes. Env-overridable for test
     // suites (ADMIN_LOGIN_IP_MAX / ADMIN_LOGIN_IP_WINDOW_SECS), same pattern as
-    // the login/friend-request limiters.
-    let ip = get_client_ip(&headers);
+    // the login/friend-request limiters; ADMIN_LOGIN_IP_MAX=0 disables it.
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("admin_login_ip:{}", ip);
-    let admin_ip_max: u32 = std::env::var("ADMIN_LOGIN_IP_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let admin_ip_window: u64 = std::env::var("ADMIN_LOGIN_IP_WINDOW_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
-    if !ADMIN_LOGIN_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, admin_ip_max, Duration::from_secs(admin_ip_window)) {
+    let (admin_ip_max, admin_ip_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.admin_login_ip_max, tuning.admin_login_window_secs)
+    };
+    if admin_ip_max > 0 && !ADMIN_LOGIN_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, admin_ip_max, Duration::from_secs(admin_ip_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many admin login attempts. Try again in 5 minutes."})),
@@ -5725,17 +6205,9 @@ pub async fn admin_list_admin_config(
     (StatusCode::OK, Json(serde_json::json!(result))).into_response()
 }
 
-/// Effective G2 runtime limits + where each value came from ("db"|"env"|"default").
-pub async fn admin_get_runtime_config(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    if let Err(e) = extract_admin_token(&headers) {
-        return e.into_response();
-    }
-    let tuning = state.runtime_tuning.read().unwrap();
-    // F5 — include the live IP-redaction toggle (env or admin_config).
-    let redact = std::env::var("ADMIN_AUDIT_REDACT_IPS")
+/// The live IP-redaction toggle (env or admin_config), for the admin UI.
+fn admin_audit_redact_ips(state: &AppState) -> bool {
+    std::env::var("ADMIN_AUDIT_REDACT_IPS")
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -5745,24 +6217,89 @@ pub async fn admin_get_runtime_config(
             .ok()
             .flatten()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "mutation_user_max": tuning.mutation_user_max,
-            "mutation_ip_max": tuning.mutation_ip_max,
-            "file_storage_quota_bytes": tuning.file_storage_quota_bytes,
-            "max_file_size_mb": tuning.max_file_size_mb,
-            "admin_audit_redact_ips": redact,
-            "sources": {
-                "mutation_user_max": tuning.sources[0],
-                "mutation_ip_max": tuning.sources[1],
-                "file_storage_quota_bytes": tuning.sources[2],
-                "max_file_size_mb": tuning.sources[3],
-            },
-        })),
-    )
-        .into_response()
+            .unwrap_or(false)
+}
+
+/// Every runtime-tunable value + where it came from ("db"|"env"|"default")
+/// + the effective value of the audit IP-redaction toggle. Shared by the GET
+/// and PUT responses so the admin panel always sees the same shape.
+fn runtime_tuning_json(tuning: &crate::RuntimeTuning, redact: bool) -> serde_json::Value {
+    serde_json::json!({
+        "mutation_user_max": tuning.mutation_user_max,
+        "mutation_ip_max": tuning.mutation_ip_max,
+        "file_storage_quota_bytes": tuning.file_storage_quota_bytes,
+        "max_file_size_mb": tuning.max_file_size_mb,
+        "ws_max_message_bytes": tuning.ws_max_message_bytes,
+        "ws_max_frame_bytes": tuning.ws_max_frame_bytes,
+        "ws_socket_budget_bytes": tuning.ws_socket_budget_bytes,
+        "ws_socket_budget_window_secs": tuning.ws_socket_budget_window_secs,
+        "ws_auth_max": tuning.ws_auth_max,
+        "body_limit_default_bytes": tuning.body_limit_default_bytes,
+        "body_limit_import_bytes": tuning.body_limit_import_bytes,
+        "body_limit_vault_bytes": tuning.body_limit_vault_bytes,
+        "request_timeout_secs": tuning.request_timeout_secs,
+        "login_ip_max": tuning.login_ip_max,
+        "login_user_max": tuning.login_user_max,
+        "login_user_fail_max": tuning.login_user_fail_max,
+        "register_ip_max": tuning.register_ip_max,
+        "kill_switch_ip_max": tuning.kill_switch_ip_max,
+        "kill_switch_user_max": tuning.kill_switch_user_max,
+        "login_2fa_ip_max": tuning.login_2fa_ip_max,
+        "login_fail_notify_max": tuning.login_fail_notify_max,
+        "auth_params_ip_max": tuning.auth_params_ip_max,
+        "reauth_ip_max": tuning.reauth_ip_max,
+        "reauth_user_max": tuning.reauth_user_max,
+        "create_server_max": tuning.create_server_max,
+        "admin_login_ip_max": tuning.admin_login_ip_max,
+        "hmac_key_ip_max": tuning.hmac_key_ip_max,
+        "client_config_ip_max": tuning.client_config_ip_max,
+        "search_ip_max": tuning.search_ip_max,
+        "friend_request_ip_max": tuning.friend_request_ip_max,
+        "friend_request_user_max": tuning.friend_request_user_max,
+        "register_user_max": tuning.register_user_max,
+        "join_server_user_max": tuning.join_server_user_max,
+        "voice_media_max": tuning.voice_media_max,
+        "voice_signal_max": tuning.voice_signal_max,
+        "icon_slot_max_bytes": tuning.icon_slot_max_bytes,
+        "upload_chunk_max_bytes": tuning.upload_chunk_max_bytes,
+        "mutation_window_secs": tuning.mutation_window_secs,
+        "login_window_secs": tuning.login_window_secs,
+        "kill_switch_window_secs": tuning.kill_switch_window_secs,
+        "reauth_window_secs": tuning.reauth_window_secs,
+        "auth_params_window_secs": tuning.auth_params_window_secs,
+        "register_ip_window_secs": tuning.register_ip_window_secs,
+        "join_server_window_secs": tuning.join_server_window_secs,
+        "friend_request_window_secs": tuning.friend_request_window_secs,
+        "hmac_key_window_secs": tuning.hmac_key_window_secs,
+        "client_config_window_secs": tuning.client_config_window_secs,
+        "search_window_secs": tuning.search_window_secs,
+        "ws_auth_window_secs": tuning.ws_auth_window_secs,
+        "voice_media_window_secs": tuning.voice_media_window_secs,
+        "voice_signal_window_secs": tuning.voice_signal_window_secs,
+        "create_server_window_secs": tuning.create_server_window_secs,
+        "admin_login_window_secs": tuning.admin_login_window_secs,
+        "login_fail_notify_window_secs": tuning.login_fail_notify_window_secs,
+        "login_user_fail_window_secs": tuning.login_user_fail_window_secs,
+        "login_nonce_ttl_secs": tuning.login_nonce_ttl_secs,
+        "login_nonce_max_per_user": tuning.login_nonce_max_per_user,
+        "max_session_secs": tuning.max_session_secs,
+        "admin_audit_redact_ips": redact,
+        "sources": tuning.sources,
+    })
+}
+
+/// Effective runtime limits (finding 7: every formerly hardcoded rate/size
+/// limit) + where each value came from ("db"|"env"|"default").
+pub async fn admin_get_runtime_config(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if let Err(e) = extract_admin_token(&headers) {
+        return e.into_response();
+    }
+    let redact = admin_audit_redact_ips(&state);
+    let tuning = state.runtime_tuning.read().unwrap();
+    (StatusCode::OK, Json(runtime_tuning_json(&tuning, redact))).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -5776,6 +6313,129 @@ pub struct AdminSetRuntimeConfigRequest {
     /// Max single-file upload size in MB (0 = unlimited, default 1024).
     #[serde(default)]
     pub max_file_size_mb: Option<i64>,
+    // Finding 7 — WebSocket protection (bytes / counts).
+    #[serde(default)]
+    pub ws_max_message_bytes: Option<u64>,
+    #[serde(default)]
+    pub ws_max_frame_bytes: Option<u64>,
+    #[serde(default)]
+    pub ws_socket_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub ws_socket_budget_window_secs: Option<u64>,
+    #[serde(default)]
+    pub ws_auth_max: Option<u64>,
+    // Finding 7 — request body caps (bytes).
+    #[serde(default)]
+    pub body_limit_default_bytes: Option<u64>,
+    #[serde(default)]
+    pub body_limit_import_bytes: Option<u64>,
+    #[serde(default)]
+    pub body_limit_vault_bytes: Option<u64>,
+    // Finding 7 — timeouts (seconds).
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
+    // Finding 7 — auth & API rate limits (attempts per window, 0 = disabled).
+    #[serde(default)]
+    pub login_ip_max: Option<u64>,
+    #[serde(default)]
+    pub login_user_max: Option<u64>,
+    #[serde(default)]
+    pub login_user_fail_max: Option<u64>,
+    #[serde(default)]
+    pub register_ip_max: Option<u64>,
+    #[serde(default)]
+    pub kill_switch_ip_max: Option<u64>,
+    #[serde(default)]
+    pub kill_switch_user_max: Option<u64>,
+    #[serde(default)]
+    pub login_2fa_ip_max: Option<u64>,
+    #[serde(default)]
+    pub login_fail_notify_max: Option<u64>,
+    #[serde(default)]
+    pub auth_params_ip_max: Option<u64>,
+    #[serde(default)]
+    pub reauth_ip_max: Option<u64>,
+    #[serde(default)]
+    pub reauth_user_max: Option<u64>,
+    #[serde(default)]
+    pub create_server_max: Option<u64>,
+    #[serde(default)]
+    pub admin_login_ip_max: Option<u64>,
+    #[serde(default)]
+    pub hmac_key_ip_max: Option<u64>,
+    #[serde(default)]
+    pub client_config_ip_max: Option<u64>,
+    #[serde(default)]
+    pub search_ip_max: Option<u64>,
+    #[serde(default)]
+    pub friend_request_ip_max: Option<u64>,
+    #[serde(default)]
+    pub friend_request_user_max: Option<u64>,
+    #[serde(default)]
+    pub register_user_max: Option<u64>,
+    #[serde(default)]
+    pub join_server_user_max: Option<u64>,
+    #[serde(default)]
+    pub voice_media_max: Option<u64>,
+    /// Voice signaling frames (ICE/SDP) per account.
+    #[serde(default)]
+    pub voice_signal_max: Option<u64>,
+    /// Largest accepted ciphertext for one icon slot, in bytes.
+    #[serde(default)]
+    pub icon_slot_max_bytes: Option<u64>,
+    /// Largest accepted size for one file-upload chunk, in bytes.
+    #[serde(default)]
+    pub upload_chunk_max_bytes: Option<u64>,
+    // Finding 7 — rate-limit windows in seconds (a limit is not tunable while
+    // its window is not). 0 is rejected: a zero-second window denies everything.
+    #[serde(default)]
+    pub mutation_window_secs: Option<u64>,
+    #[serde(default)]
+    pub login_window_secs: Option<u64>,
+    #[serde(default)]
+    pub kill_switch_window_secs: Option<u64>,
+    #[serde(default)]
+    pub reauth_window_secs: Option<u64>,
+    #[serde(default)]
+    pub auth_params_window_secs: Option<u64>,
+    #[serde(default)]
+    pub register_ip_window_secs: Option<u64>,
+    #[serde(default)]
+    pub join_server_window_secs: Option<u64>,
+    #[serde(default)]
+    pub friend_request_window_secs: Option<u64>,
+    #[serde(default)]
+    pub hmac_key_window_secs: Option<u64>,
+    #[serde(default)]
+    pub client_config_window_secs: Option<u64>,
+    #[serde(default)]
+    pub search_window_secs: Option<u64>,
+    #[serde(default)]
+    pub ws_auth_window_secs: Option<u64>,
+    #[serde(default)]
+    pub voice_media_window_secs: Option<u64>,
+    /// Voice signaling budget window in seconds.
+    #[serde(default)]
+    pub voice_signal_window_secs: Option<u64>,
+    #[serde(default)]
+    pub create_server_window_secs: Option<u64>,
+    #[serde(default)]
+    pub admin_login_window_secs: Option<u64>,
+    #[serde(default)]
+    pub login_fail_notify_window_secs: Option<u64>,
+    /// Failed-password window in seconds (default 900).
+    #[serde(default)]
+    pub login_user_fail_window_secs: Option<u64>,
+    /// Login-nonce lifetime in seconds (default 120).
+    #[serde(default)]
+    pub login_nonce_ttl_secs: Option<u64>,
+    /// Live login nonces per account (default 8).
+    #[serde(default)]
+    pub login_nonce_max_per_user: Option<u64>,
+    /// Hard cap on a requested session lifetime, in seconds (default 30 days;
+    /// values below 60 are raised to 60 at use time).
+    #[serde(default)]
+    pub max_session_secs: Option<u64>,
     /// F5 — when true, admin audit entries store a redacted placeholder
     /// instead of the raw client IP (privacy toggle, live-applied).
     #[serde(default)]
@@ -5798,6 +6458,60 @@ pub async fn admin_set_runtime_config(
         && req.mutation_ip_max.is_none()
         && req.file_storage_quota_bytes.is_none()
         && req.max_file_size_mb.is_none()
+        && req.ws_max_message_bytes.is_none()
+        && req.ws_max_frame_bytes.is_none()
+        && req.ws_socket_budget_bytes.is_none()
+        && req.ws_socket_budget_window_secs.is_none()
+        && req.ws_auth_max.is_none()
+        && req.body_limit_default_bytes.is_none()
+        && req.body_limit_import_bytes.is_none()
+        && req.body_limit_vault_bytes.is_none()
+        && req.request_timeout_secs.is_none()
+        && req.login_ip_max.is_none()
+        && req.login_user_max.is_none()
+        && req.login_user_fail_max.is_none()
+        && req.register_ip_max.is_none()
+        && req.kill_switch_ip_max.is_none()
+        && req.kill_switch_user_max.is_none()
+        && req.login_2fa_ip_max.is_none()
+        && req.login_fail_notify_max.is_none()
+        && req.auth_params_ip_max.is_none()
+        && req.reauth_ip_max.is_none()
+        && req.reauth_user_max.is_none()
+        && req.create_server_max.is_none()
+        && req.admin_login_ip_max.is_none()
+        && req.hmac_key_ip_max.is_none()
+        && req.client_config_ip_max.is_none()
+        && req.search_ip_max.is_none()
+        && req.friend_request_ip_max.is_none()
+        && req.friend_request_user_max.is_none()
+        && req.register_user_max.is_none()
+        && req.join_server_user_max.is_none()
+        && req.voice_media_max.is_none()
+        && req.voice_signal_max.is_none()
+        && req.icon_slot_max_bytes.is_none()
+        && req.upload_chunk_max_bytes.is_none()
+        && req.mutation_window_secs.is_none()
+        && req.login_window_secs.is_none()
+        && req.kill_switch_window_secs.is_none()
+        && req.reauth_window_secs.is_none()
+        && req.auth_params_window_secs.is_none()
+        && req.register_ip_window_secs.is_none()
+        && req.join_server_window_secs.is_none()
+        && req.friend_request_window_secs.is_none()
+        && req.hmac_key_window_secs.is_none()
+        && req.client_config_window_secs.is_none()
+        && req.search_window_secs.is_none()
+        && req.ws_auth_window_secs.is_none()
+        && req.voice_media_window_secs.is_none()
+        && req.voice_signal_window_secs.is_none()
+        && req.create_server_window_secs.is_none()
+        && req.admin_login_window_secs.is_none()
+        && req.login_fail_notify_window_secs.is_none()
+        && req.login_user_fail_window_secs.is_none()
+        && req.login_nonce_ttl_secs.is_none()
+        && req.login_nonce_max_per_user.is_none()
+        && req.max_session_secs.is_none()
         && req.admin_audit_redact_ips.is_none()
     {
         return (
@@ -5807,90 +6521,160 @@ pub async fn admin_set_runtime_config(
             .into_response();
     }
 
-    if let Some(v) = req.mutation_user_max {
-        if u32::try_from(v).is_err() {
+    let mut summary = Vec::new();
+    macro_rules! bad {
+        ($msg:expr) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "mutation_user_max must fit in u32 (0 = unlimited)"})),
+                Json(serde_json::json!({"error": $msg})),
             )
-                .into_response();
-        }
+                .into_response()
+        };
     }
-    if let Some(v) = req.mutation_ip_max {
-        if u32::try_from(v).is_err() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "mutation_ip_max must fit in u32 (0 = unlimited)"})),
-            )
-                .into_response();
-        }
+    // Count limits are u32 (0 = disabled); sizes/timeouts are u64 (0 = unlimited).
+    macro_rules! set_u32 {
+        ($field:ident) => {
+            if let Some(v) = req.$field {
+                if u32::try_from(v).is_err() {
+                    bad!(concat!(
+                        stringify!($field),
+                        " must fit in u32 (0 = unlimited)"
+                    ));
+                }
+                {
+                    let mut tuning = state.runtime_tuning.write().unwrap();
+                    tuning.$field = v as u32;
+                    tuning.sources.insert(stringify!($field), "db");
+                }
+                let _ = state.db.set_config_value(stringify!($field), &v.to_string());
+                summary.push(format!("{}={}", stringify!($field), v));
+            }
+        };
     }
-    if let Some(v) = req.file_storage_quota_bytes {
-        if v < 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "file_storage_quota_bytes must be >= 0 (0 = unlimited)"})),
-            )
-                .into_response();
-        }
+    macro_rules! set_u64 {
+        ($field:ident) => {
+            if let Some(v) = req.$field {
+                {
+                    let mut tuning = state.runtime_tuning.write().unwrap();
+                    tuning.$field = v;
+                    tuning.sources.insert(stringify!($field), "db");
+                }
+                let _ = state.db.set_config_value(stringify!($field), &v.to_string());
+                summary.push(format!("{}={}", stringify!($field), v));
+            }
+        };
     }
-    if let Some(v) = req.max_file_size_mb {
-        if v < 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "max_file_size_mb must be >= 0 (0 = unlimited)"})),
-            )
-                .into_response();
-        }
+    // Windows must be >= 1s: a zero-length window would make its limiter deny
+    // every request (the bucket can never expire).
+    macro_rules! set_win {
+        ($field:ident) => {
+            if let Some(v) = req.$field {
+                if v == 0 {
+                    bad!(concat!(
+                        stringify!($field),
+                        " must be at least 1 second"
+                    ));
+                }
+                {
+                    let mut tuning = state.runtime_tuning.write().unwrap();
+                    tuning.$field = v;
+                    tuning.sources.insert(stringify!($field), "db");
+                }
+                let _ = state.db.set_config_value(stringify!($field), &v.to_string());
+                summary.push(format!("{}={}", stringify!($field), v));
+            }
+        };
+    }
+    macro_rules! set_i64 {
+        ($field:ident) => {
+            if let Some(v) = req.$field {
+                if v < 0 {
+                    bad!(concat!(
+                        stringify!($field),
+                        " must be >= 0 (0 = unlimited)"
+                    ));
+                }
+                {
+                    let mut tuning = state.runtime_tuning.write().unwrap();
+                    tuning.$field = v;
+                    tuning.sources.insert(stringify!($field), "db");
+                }
+                let _ = state.db.set_config_value(stringify!($field), &v.to_string());
+                summary.push(format!("{}={}", stringify!($field), v));
+            }
+        };
     }
 
-    let mut summary = Vec::new();
-    {
-        let mut tuning = state.runtime_tuning.write().unwrap();
-        if let Some(v) = req.mutation_user_max {
-            tuning.mutation_user_max = v as u32;
-            tuning.sources[0] = "db";
-            let _ = state.db.set_config_value("mutation_user_max", &v.to_string());
-            summary.push(format!("mutation_user_max={}", v));
-        }
-        if let Some(v) = req.mutation_ip_max {
-            tuning.mutation_ip_max = v as u32;
-            tuning.sources[1] = "db";
-            let _ = state.db.set_config_value("mutation_ip_max", &v.to_string());
-            summary.push(format!("mutation_ip_max={}", v));
-        }
-        if let Some(v) = req.file_storage_quota_bytes {
-            tuning.file_storage_quota_bytes = v;
-            tuning.sources[2] = "db";
-            let _ = state.db.set_config_value("file_storage_quota_bytes", &v.to_string());
-            summary.push(format!("file_storage_quota_bytes={}", v));
-        }
-        if let Some(v) = req.max_file_size_mb {
-            tuning.max_file_size_mb = v;
-            tuning.sources[3] = "db";
-            let _ = state.db.set_config_value("max_file_size_mb", &v.to_string());
-            summary.push(format!("max_file_size_mb={}", v));
-        }
-        // F5 — IP redaction toggle (live-applied; read on every audit write).
-        if let Some(v) = req.admin_audit_redact_ips {
-            let _ = state.db.set_config_value("admin_audit_redact_ips", if v { "1" } else { "0" });
-            summary.push(format!("admin_audit_redact_ips={}", v));
-        }
+    set_u32!(mutation_user_max);
+    set_u32!(mutation_ip_max);
+    set_i64!(file_storage_quota_bytes);
+    set_i64!(max_file_size_mb);
+    set_u64!(ws_max_message_bytes);
+    set_u64!(ws_max_frame_bytes);
+    set_u64!(ws_socket_budget_bytes);
+    set_u64!(ws_socket_budget_window_secs);
+    set_u32!(ws_auth_max);
+    set_u64!(body_limit_default_bytes);
+    set_u64!(body_limit_import_bytes);
+    set_u64!(body_limit_vault_bytes);
+    set_u64!(request_timeout_secs);
+    set_u32!(login_ip_max);
+    set_u32!(login_user_max);
+    set_u32!(login_user_fail_max);
+    set_u32!(register_ip_max);
+    set_u32!(kill_switch_ip_max);
+    set_u32!(kill_switch_user_max);
+    set_u32!(login_2fa_ip_max);
+    set_u32!(login_fail_notify_max);
+    set_u32!(auth_params_ip_max);
+    set_u32!(reauth_ip_max);
+    set_u32!(reauth_user_max);
+    set_u32!(create_server_max);
+    set_u32!(admin_login_ip_max);
+    set_u32!(hmac_key_ip_max);
+    set_u32!(client_config_ip_max);
+    set_u32!(search_ip_max);
+    set_u32!(friend_request_ip_max);
+    set_u32!(friend_request_user_max);
+    set_u32!(register_user_max);
+    set_u32!(join_server_user_max);
+    set_u32!(voice_media_max);
+    set_u32!(voice_signal_max);
+    set_u32!(login_nonce_max_per_user);
+    set_u64!(icon_slot_max_bytes);
+    set_u64!(upload_chunk_max_bytes);
+    set_win!(mutation_window_secs);
+    set_win!(login_window_secs);
+    set_win!(kill_switch_window_secs);
+    set_win!(reauth_window_secs);
+    set_win!(auth_params_window_secs);
+    set_win!(register_ip_window_secs);
+    set_win!(join_server_window_secs);
+    set_win!(friend_request_window_secs);
+    set_win!(hmac_key_window_secs);
+    set_win!(client_config_window_secs);
+    set_win!(search_window_secs);
+    set_win!(ws_auth_window_secs);
+    set_win!(voice_media_window_secs);
+    set_win!(voice_signal_window_secs);
+    set_win!(login_user_fail_window_secs);
+    set_win!(login_nonce_ttl_secs);
+    set_win!(max_session_secs);
+    set_win!(create_server_window_secs);
+    set_win!(admin_login_window_secs);
+    set_win!(login_fail_notify_window_secs);
+    // F5 — IP redaction toggle (live-applied; read on every audit write).
+    if let Some(v) = req.admin_audit_redact_ips {
+        let _ = state.db.set_config_value("admin_audit_redact_ips", if v { "1" } else { "0" });
+        summary.push(format!("admin_audit_redact_ips={}", v));
     }
     log_admin_action(&state, "admin_set_runtime_config", Some(&summary.join(", ")), &headers);
 
+    let redact = admin_audit_redact_ips(&state);
     let tuning = state.runtime_tuning.read().unwrap();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "mutation_user_max": tuning.mutation_user_max,
-            "mutation_ip_max": tuning.mutation_ip_max,
-            "file_storage_quota_bytes": tuning.file_storage_quota_bytes,
-            "max_file_size_mb": tuning.max_file_size_mb,
-        })),
-    )
-        .into_response()
+    let mut resp = runtime_tuning_json(&tuning, redact);
+    resp["ok"] = serde_json::json!(true);
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 /// Live mutation-limit usage for the admin panel: top per-user + per-IP buckets
@@ -5904,10 +6688,13 @@ pub async fn admin_get_rate_limit_usage(
         return e.into_response();
     }
 
-    let window = Duration::from_secs(10);
-    let (user_limit, ip_limit) = {
+    let (user_limit, ip_limit, window) = {
         let tuning = state.runtime_tuning.read().unwrap();
-        (tuning.mutation_user_max, tuning.mutation_ip_max)
+        (
+            tuning.mutation_user_max,
+            tuning.mutation_ip_max,
+            Duration::from_secs(tuning.mutation_window_secs),
+        )
     };
 
     let mut users: Vec<(String, u32, u64)> = MUTATION_USER_RATE_LIMITER
@@ -5969,7 +6756,7 @@ pub async fn admin_get_rate_limit_usage(
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "window_seconds": 10,
+            "window_seconds": window.as_secs(),
             "users": user_rows,
             "ips": ip_rows,
             "recent_429s": hits,
@@ -6074,8 +6861,17 @@ fn log_admin_action(state: &AppState, action: &str, target: Option<&str>, header
             .flatten()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-    let stored_ip = if redact { "*.*.*.*" } else { ip.as_str() };
-    if let Err(e) = state.db.log_admin_action("admin", action, target, stored_ip) {
+    // The audit row keeps a PSEUDONYM, never the raw address: "never store or
+    // serve raw IPs" applies to this table exactly as it does to the rate-limit
+    // views, and a stable `h1_…` is just as good for correlating "the same
+    // client did these". `admin_audit_redact_ips` remains the coarser option
+    // for hosts that want the entry to identify nothing at all.
+    let stored_ip = if redact {
+        "*.*.*.*".to_string()
+    } else {
+        crate::hash_client_ip(&state.config.hmac_key, &ip)
+    };
+    if let Err(e) = state.db.log_admin_action("admin", action, target, &stored_ip) {
         tracing::warn!("Failed to write admin audit entry ({}): {}", action, e);
     }
 }
@@ -6945,9 +7741,10 @@ pub async fn upload_file_chunk(
     }
 
     // H1: a single chunk must stay small (the client splits plaintext into
-    // 64 KB chunks, so an encrypted chunk is ≤ 65624 bytes; 1 MiB is a generous
-    // bound that still stops one oversized write).
-    if body.len() > 1024 * 1024 {
+    // 64 KB chunks, so an encrypted chunk is ≤ 65624 bytes; the default bound
+    // is 1 MiB — admin-tunable, since a future client may use bigger chunks).
+    let chunk_max = state.runtime_tuning.read().unwrap().upload_chunk_max_bytes as usize;
+    if chunk_max > 0 && body.len() > chunk_max {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({"error": "Chunk too large"})),
@@ -7066,6 +7863,42 @@ pub async fn complete_file_upload(
             Json(serde_json::json!({"error": e})),
         )
             .into_response(),
+    }
+}
+
+/// DELETE /api/files/{file_id} — abort a cancelled upload.
+///
+/// The client's Cancel button used to be cosmetic: it flipped a flag the
+/// chunk loop checked, so the in-flight request still finished, the record
+/// still existed, and every already-written chunk stayed on disk with nothing
+/// referencing it. This is the missing half — owner-only, refuses files a
+/// message already points at, and removes the chunks directory wholesale
+/// (which also collects partial chunks the row never counted).
+pub async fn cancel_file_upload(
+    Path(file_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+
+    match state.db.cancel_file_upload(&file_id, &user_id) {
+        Ok(_info) => {
+            let dir = format!("{}/{}", state.config.upload_dir, file_id);
+            let _ = std::fs::remove_dir_all(&dir);
+            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
+        Err(e) if e == "Not your file" => {
+            (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": e}))).into_response()
+        }
+        Err(e) if e == "File is attached to a message" => {
+            (StatusCode::CONFLICT, Json(serde_json::json!({"error": e}))).into_response()
+        }
+        Err(_) => {
+            (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "File not found"}))).into_response()
+        }
     }
 }
 
@@ -7347,6 +8180,12 @@ pub struct UpdateProfileRequest {
     // Encrypted file keys (AES-GCM with identity key) — no plaintext keys accepted
     pub encrypted_pic_key: Option<String>,
     pub pic_key_nonce: Option<String>,
+    // 360x360 preview of the same picture, uploaded as its own encrypted file
+    // and encrypted with its own key. Optional: accounts that never upload one
+    // keep serving the full-resolution picture to every avatar.
+    pub profile_picture_thumb_file_id: Option<String>,
+    pub encrypted_pic_thumb_key: Option<String>,
+    pub pic_thumb_key_nonce: Option<String>,
     pub profile_banner_file_id: Option<String>,
     pub encrypted_banner_key: Option<String>,
     pub banner_key_nonce: Option<String>,
@@ -7379,6 +8218,11 @@ pub async fn get_profile(
     match state.db.get_user_profile(&requested_id) {
         Ok((id, username, profile_picture_file_id, _pph, banner_id, _banner_hash, enc_pic_key, pic_key_nonce, enc_banner_key, banner_key_nonce)) => {
             let encrypted = state.db.get_encrypted_profile(&requested_id).ok().flatten();
+            // 360x360 thumbnail of the same picture, if this account uploaded one.
+            let (thumb_id, thumb_hash, enc_thumb_key, thumb_nonce) = state
+                .db
+                .get_profile_thumb(&requested_id)
+                .unwrap_or((None, None, None, None));
             (StatusCode::OK, Json(serde_json::json!({
                 "id": id,
                 "username": username,
@@ -7386,6 +8230,10 @@ pub async fn get_profile(
                 // Return encrypted file keys (AES-GCM with user's identity key)
                 "encrypted_pic_key": enc_pic_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
                 "pic_key_nonce": pic_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                "profile_picture_thumb_file_id": thumb_id,
+                "profile_picture_thumb_file_id_hash": thumb_hash,
+                "encrypted_pic_thumb_key": enc_thumb_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                "pic_thumb_key_nonce": thumb_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
                 "profile_banner_file_id": banner_id,
                 "encrypted_banner_key": enc_banner_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
                 "banner_key_nonce": banner_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
@@ -7445,10 +8293,35 @@ pub async fn update_profile(
         Ok(())
     };
 
+    // The 360x360 thumbnail is a file of its own, so it is deleted separately:
+    // a new picture never inherits the previous picture's thumbnail.
+    let delete_current_thumb = |keep_thumb_id: Option<&str>| {
+        let old_thumb_id = state.db.get_profile_thumb(&user_id).ok().and_then(|t| t.0);
+        if let Some(old_id) = old_thumb_id {
+            if let Some(k) = keep_thumb_id {
+                if k == old_id {
+                    return;
+                }
+            }
+            if let Ok(old_info) = state.db.delete_file_record(&old_id) {
+                for i in 0..old_info.chunk_count {
+                    let chunk_path = format!("{}/{}/{}.enc", state.config.upload_dir, old_id, i);
+                    let _ = std::fs::remove_file(&chunk_path);
+                }
+                let dir = format!("{}/{}", state.config.upload_dir, old_id);
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    };
+
     // Handle profile picture removal
     if req.remove_picture.unwrap_or(false) {
         let _ = delete_current_pic(None);
+        delete_current_thumb(None);
         if let Err(e) = state.db.update_profile_picture(&user_id, None, None, None) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+        }
+        if let Err(e) = state.db.update_profile_thumb(&user_id, None, None, None) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
         }
     }
@@ -7473,10 +8346,39 @@ pub async fn update_profile(
         // Delete old profile pic before setting new one — but only when it's a
         // DIFFERENT file than the one being set (re-sent unchanged ids must not
         // delete the file record we're about to re-assign → FK violation).
+        let new_thumb = req.profile_picture_thumb_file_id.as_deref();
         let _ = delete_current_pic(Some(file_id));
+        delete_current_thumb(new_thumb);
         let enc_key = req.encrypted_pic_key.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
         let key_nonce = req.pic_key_nonce.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
         if let Err(e) = state.db.update_profile_picture(&user_id, Some(file_id), enc_key.as_deref(), key_nonce.as_deref()) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+        }
+        // A picture set without a thumbnail (older client, or the thumb upload
+        // failed) must not keep the previous picture's thumbnail around: it no
+        // longer depicts this user. Clients fall back to the full-size file.
+        if new_thumb.is_none() {
+            let _ = state.db.update_profile_thumb(&user_id, None, None, None);
+        }
+    }
+
+    // Handle the 360x360 profile-picture thumbnail. Same rules as the full-size
+    // picture: it must exist, be complete, and belong to the caller.
+    if let Some(ref thumb_id) = req.profile_picture_thumb_file_id {
+        let file_info = match state.db.get_file_info(thumb_id) {
+            Ok(f) => f,
+            Err(_) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Thumbnail file not found"}))).into_response(),
+        };
+        if !file_info.upload_complete {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Thumbnail upload not complete"}))).into_response();
+        }
+        if file_info.uploader_id != user_id {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Not your file"}))).into_response();
+        }
+        delete_current_thumb(Some(thumb_id));
+        let enc_thumb_key = req.encrypted_pic_thumb_key.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+        let thumb_nonce = req.pic_thumb_key_nonce.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+        if let Err(e) = state.db.update_profile_thumb(&user_id, Some(thumb_id), enc_thumb_key.as_deref(), thumb_nonce.as_deref()) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
         }
     }
@@ -7528,6 +8430,10 @@ pub async fn update_profile(
         let (_id, username, profile_picture_file_id, _pph, banner_id, _banner_hash, enc_pic_key, pic_key_nonce, enc_banner_key, banner_key_nonce) = profile;
         let encrypted = state.db.get_encrypted_profile(&user_id).ok().flatten();
         let profile_updated_at = state.db.get_profile_updated_at(&user_id).ok();
+        let (thumb_id, thumb_hash, enc_thumb_key, thumb_nonce) = state
+            .db
+            .get_profile_thumb(&user_id)
+            .unwrap_or((None, None, None, None));
         let profile_msg = serde_json::json!({
             "type": "profile_updated",
             "user_id": user_id,
@@ -7536,6 +8442,10 @@ pub async fn update_profile(
             "profile_picture_file_id_hash": _pph,
             "encrypted_pic_key": enc_pic_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
             "pic_key_nonce": pic_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+            "profile_picture_thumb_file_id": thumb_id,
+            "profile_picture_thumb_file_id_hash": thumb_hash,
+            "encrypted_pic_thumb_key": enc_thumb_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+            "pic_thumb_key_nonce": thumb_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
             "profile_banner_file_id": banner_id,
             "profile_banner_file_id_hash": _banner_hash,
             "encrypted_banner_key": enc_banner_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
@@ -7832,7 +8742,7 @@ pub async fn delete_me(
     };
     // Deleting is permanent — require the password so a stolen session can't
     // nuke the account (same rule as 2FA, password change, and kill switch).
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.current_password) {
+    let valid = match verify_user_credential(&stored_hash, &req.current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -7906,7 +8816,7 @@ pub async fn set_kill_switch(
         }
     };
     // Re-verify the password so a stolen session can't arm/change the kill switch.
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.current_password) {
+    let valid = match verify_user_credential(&stored_hash, &req.current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -7986,7 +8896,7 @@ pub async fn clear_kill_switch(
                 .into_response();
         }
     };
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, &req.current_password) {
+    let valid = match verify_user_credential(&stored_hash, &req.current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -8016,18 +8926,26 @@ pub async fn get_hmac_key(
     // Rate limited per-IP to prevent offline brute-force of friend codes.
     // Env-overridable for test suites (same pattern as LOGIN_IP_MAX): set
     // HMAC_KEY_IP_MAX=0 to disable, or a number to raise it.
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let rate_key = format!("hmac_key:{}", ip);
-    let ip_max: u32 = std::env::var("HMAC_KEY_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-    if ip_max > 0 && !HMAC_KEY_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(60)) {
+    let (ip_max, hk_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.hmac_key_ip_max, tuning.hmac_key_window_secs)
+    };
+    if ip_max > 0 && !HMAC_KEY_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(hk_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Try again later."})),
         )
             .into_response();
     }
+    // The MASTER key never leaves the server — friend/invite code hashes are
+    // computed with it, and publishing it let anyone compute code hashes
+    // offline. Clients receive a purpose-limited key derived from it, which is
+    // all the pseudonyms (sender/reaction/user ids, blocked-friend-requests)
+    // they actually need. The field name is unchanged for compatibility.
     (StatusCode::OK, Json(serde_json::json!({
-        "hmac_key": state.config.hmac_key,
+        "hmac_key": state.config.client_key,
     }))).into_response()
 }
 
@@ -8038,10 +8956,13 @@ pub async fn client_config(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let rate_key = format!("client_config_ip:{}", ip);
-    let ip_max: u32 = std::env::var("CLIENT_CONFIG_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
-    if ip_max > 0 && !CLIENT_CONFIG_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(60)) {
+    let (ip_max, cc_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.client_config_ip_max, tuning.client_config_window_secs)
+    };
+    if ip_max > 0 && !CLIENT_CONFIG_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(cc_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Try again later."})),
@@ -8050,9 +8971,18 @@ pub async fn client_config(
     }
     let tuning = state.runtime_tuning.read().unwrap();
     let max_mb = tuning.max_file_size_mb;
+    let icon_slot_max_bytes = tuning.icon_slot_max_bytes;
     (StatusCode::OK, Json(serde_json::json!({
         "max_file_size_mb": max_mb,
         "max_file_size_bytes": max_mb * 1024 * 1024,
+        // The page caps its icon packs at the same number the server accepts,
+        // so a raised limit in the admin panel does not need a client release.
+        "icon_slot_max_bytes": icon_slot_max_bytes,
+        // Capability advertisement: a peer that sees this (and an
+        // identity_pq_public_key on /api/identity/{id}) can be addressed with
+        // hybrid v2 envelopes. v1-only peers keep working unchanged.
+        "pq_envelope": true,
+        "pq_kem": "ML-KEM-768",
     }))).into_response()
 }
 
@@ -8071,7 +9001,7 @@ fn channel_search_json(
         "channel_id": m.channel_id,
         "server_id": server_id,
         "dm_channel_id": null,
-        "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+        "sender_id": state.client_hmac_hex(&m.sender_id),
         "sender_user_id": m.sender_id,
         "sender_id_hash": m.sender_id_hash,
         "encrypted_sender_username": m.encrypted_sender_username,
@@ -8099,7 +9029,7 @@ fn reactions_json(state: &Arc<AppState>, rows: Option<&Vec<crate::db::ReactionRo
             .iter()
             .map(|r| {
                 serde_json::json!({
-                    "reactor_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &r.reactor_id),
+                    "reactor_id": state.client_hmac_hex(&r.reactor_id),
                     "reactor_user_id": r.reactor_id,
                     "emoji_token": r.emoji_token,
                     "encrypted_emoji": r.encrypted_emoji,
@@ -8122,7 +9052,7 @@ fn poll_votes_json(state: &Arc<AppState>, rows: Option<&Vec<crate::db::PollVoteR
             .iter()
             .map(|r| {
                 serde_json::json!({
-                    "voter_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &r.voter_id),
+                    "voter_id": state.client_hmac_hex(&r.voter_id),
                     "voter_user_id": r.voter_id,
                     "option_token": r.option_token,
                     "created_at": r.created_at,
@@ -8145,7 +9075,7 @@ fn acks_json(state: &Arc<AppState>, rows: Option<&Vec<crate::db::AckRow>>, reque
             .filter(|r| r.acker_id == requester_id || sender_id == requester_id)
             .map(|r| {
                 serde_json::json!({
-                    "acker_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &r.acker_id),
+                    "acker_id": state.client_hmac_hex(&r.acker_id),
                     "acker_user_id": r.acker_id,
                     "status": r.status,
                     "created_at": r.created_at,
@@ -8171,10 +9101,13 @@ pub async fn search_messages_handler(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let rate_key = format!("search_ip:{}", ip);
-    let ip_max: u32 = std::env::var("SEARCH_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    if ip_max > 0 && !SEARCH_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(60)) {
+    let (ip_max, search_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.search_ip_max, tuning.search_window_secs)
+    };
+    if ip_max > 0 && !SEARCH_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(search_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Try again later."})),
@@ -8240,7 +9173,7 @@ pub async fn search_messages_handler(
                     "dm_channel_id": m.dm_channel_id,
                     "channel_id": null,
                     "server_id": null,
-                    "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                    "sender_id": state.client_hmac_hex(&m.sender_id),
                     "sender_user_id": m.sender_id,
                     "sender_id_hash": m.sender_id_hash,
                     "encrypted_sender_username": m.encrypted_sender_username,
@@ -8276,7 +9209,7 @@ pub async fn search_messages_handler(
             "dm_channel_id": m.dm_channel_id,
             "channel_id": null,
             "server_id": null,
-            "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+            "sender_id": state.client_hmac_hex(&m.sender_id),
             "sender_user_id": m.sender_id,
             "sender_id_hash": m.sender_id_hash,
             "encrypted_sender_username": m.encrypted_sender_username,
@@ -8325,10 +9258,13 @@ pub async fn index_search_tokens(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let ip = get_client_ip(&headers);
+    let ip = client_ip_hash(&headers, &state);
     let rate_key = format!("search_index_ip:{}", ip);
-    let ip_max: u32 = std::env::var("SEARCH_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    if ip_max > 0 && !SEARCH_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(60)) {
+    let (ip_max, search_window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.search_ip_max, tuning.search_window_secs)
+    };
+    if ip_max > 0 && !SEARCH_IP_RATE_LIMITER.check_and_increment(&rate_key, ip_max, Duration::from_secs(search_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many requests. Try again later."})),
@@ -8408,6 +9344,7 @@ pub async fn store_encrypted_friend_code(
     use rand::Rng;
     let hash_salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
     let code_upper = req.friend_code.trim().to_uppercase();
+    // Friend-code hashing stays on the master key (never published).
     let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", hash_salt, code_upper));
 
     match state.db.update_encrypted_friend_code(&user_id, &hash, &hash_salt, &req.encrypted_friend_code, &req.salt, &req.nonce) {
@@ -8437,6 +9374,7 @@ pub async fn server_regenerate_friend_code(
         .collect();
 
     let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
+    // Friend-code hashing stays on the master key (never published).
     let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code));
     match state.db.update_friend_code_hash(&user_id, &hash, &salt) {
         Ok(()) => {
@@ -8468,7 +9406,7 @@ pub async fn regen_friend_code_with_password(
         Err(_) => return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "User not found"}))).into_response(),
     };
 
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_password_hash, &req.password) {
+    let valid = match verify_user_credential(&stored_password_hash, &req.password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -8484,6 +9422,7 @@ pub async fn regen_friend_code_with_password(
 
     use rand::Rng;
     let hash_salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
+    // Friend-code hashing stays on the master key (never published).
     let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", hash_salt, code));
 
     match state.db.update_encrypted_friend_code(&user_id, &hash, &hash_salt, &req.encrypted_friend_code, &req.salt, &req.nonce) {
@@ -8564,8 +9503,11 @@ pub async fn get_friend_requests_disabled(
     // Fetch the hash and derive the boolean from it
     match state.db.get_friend_requests_disabled_hash(&user_id) {
         Ok(Some(h)) if !h.is_empty() => {
-            let disabled_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
-            let disabled = h == disabled_variant;
+            // The published client key is what current clients hash with; rows
+            // written before the key split used the master key, so accept both.
+            let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", user_id));
+            let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
+            let disabled = h == disabled_variant || h == legacy_variant;
             (StatusCode::OK, Json(serde_json::json!({"friend_requests_disabled": disabled}))).into_response()
         }
         _ => {
@@ -8588,9 +9530,12 @@ pub async fn set_friend_requests_disabled(
         Err(e) => return e.into_response(),
     };
 
-    // Derive the boolean from the hash by computing both HMAC variants
-    let disabled_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
-    let is_disabled = req.disabled_hash == disabled_variant;
+    // Derive the boolean from the hash by computing both HMAC variants (the
+    // published client key for current clients, the master key for values
+    // written before the split).
+    let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", user_id));
+    let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
+    let is_disabled = req.disabled_hash == disabled_variant || req.disabled_hash == legacy_variant;
 
     match state.db.set_friend_requests_disabled(&user_id, &req.disabled_hash, is_disabled) {
         Ok(()) => (
@@ -8625,10 +9570,17 @@ pub async fn send_friend_request(
     // Env-overridable so automated test suites (which hit localhost from one
     // IP for dozens of users) can raise/disable the budget: set
     // FRIEND_REQUEST_IP_MAX=0 to disable, or a number to raise it.
-    let ip_max: u32 = std::env::var("FRIEND_REQUEST_IP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-    let ip = get_client_ip(&headers);
+    let (ip_max, user_max, fr_window): (u32, u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (
+            tuning.friend_request_ip_max,
+            tuning.friend_request_user_max,
+            tuning.friend_request_window_secs,
+        )
+    };
+    let ip = client_ip_hash(&headers, &state);
     let ip_rate_key = format!("friend_request_ip:{}", ip);
-    if ip_max > 0 && !FRIEND_REQUEST_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(600)) {
+    if ip_max > 0 && !FRIEND_REQUEST_IP_RATE_LIMITER.check_and_increment(&ip_rate_key, ip_max, Duration::from_secs(fr_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many friend request attempts. Try again in 10 minutes."})),
@@ -8637,9 +9589,8 @@ pub async fn send_friend_request(
     }
 
     // Per-user rate limiting (already existed). Env-overridable for tests.
-    let user_max: u32 = std::env::var("FRIEND_REQUEST_USER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
     let rate_key = format!("friend_request:{}", user_id);
-    if user_max > 0 && !FRIEND_REQUEST_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(600)) {
+    if user_max > 0 && !FRIEND_REQUEST_RATE_LIMITER.check_and_increment(&rate_key, user_max, Duration::from_secs(fr_window)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({"error": "Too many friend request attempts. Try again in 10 minutes."})),
@@ -8660,8 +9611,9 @@ pub async fn send_friend_request(
     };
     let recipient_disabled = match state.db.get_friend_requests_disabled_hash(&target_user.id) {
         Ok(Some(h)) if !h.is_empty() => {
-            let disabled_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", target_user.id));
-            h == disabled_variant
+            let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", target_user.id));
+            let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", target_user.id));
+            h == disabled_variant || h == legacy_variant
         }
         _ => false,
     };
@@ -8671,7 +9623,7 @@ pub async fn send_friend_request(
             // Notify the recipient in real time (best-effort). No username included — client resolves from user_id.
             let notify = serde_json::json!({
                 "type": "friend_request_received",
-                "from_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &user_id),
+                "from_user_id": state.client_hmac_hex(&user_id),
             });
             let _ = state
                 .ws_manager
@@ -8679,13 +9631,13 @@ pub async fn send_friend_request(
                 .await;
             // Save for offline recipient
             if !state.ws_manager.is_user_connected(&target.id).await {
-                let _ = state.db.save_pending_notification(&target.id, "friend_request_received", &notify.to_string(), state.config.hmac_key.as_bytes());
+                let _ = state.db.save_pending_notification(&target.id, "friend_request_received", &notify.to_string(), state.config.client_key.as_bytes());
             }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
-                    "to": { "id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &target.id), "username": target.username },
+                    "to": { "id": state.client_hmac_hex(&target.id), "username": target.username },
                 })),
             )
                 .into_response()
@@ -8721,8 +9673,8 @@ pub async fn accept_friend_request(
             // Notify both users that they are now friends.
             let notify = serde_json::json!({
                 "type": "friend_request_accepted",
-                "by_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &user_id),
-                "from_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &from_id),
+                "by_user_id": state.client_hmac_hex(&user_id),
+                "from_user_id": state.client_hmac_hex(&from_id),
             });
             let _ = state
                 .ws_manager
@@ -8730,7 +9682,7 @@ pub async fn accept_friend_request(
                 .await;
             // Save for offline users
             if !state.ws_manager.is_user_connected(&from_id).await {
-                let _ = state.db.save_pending_notification(&from_id, "friend_request_accepted", &notify.to_string(), state.config.hmac_key.as_bytes());
+                let _ = state.db.save_pending_notification(&from_id, "friend_request_accepted", &notify.to_string(), state.config.client_key.as_bytes());
             }
             (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
         }
@@ -8772,7 +9724,7 @@ pub async fn list_incoming_friend_requests(
                 .map(|r| {
                     serde_json::json!({
                         "id": r.id,
-                        "from_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &r.from_user_id),
+                        "from_user_id": state.client_hmac_hex(&r.from_user_id),
                         "from_username": r.from_username,
                         "status": r.status,
                         "created_at": r.created_at,
@@ -8804,7 +9756,7 @@ pub async fn list_outgoing_friend_requests(
                 .map(|r| {
                     serde_json::json!({
                         "id": r.id,
-                        "to_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &r.to_user_id),
+                        "to_user_id": state.client_hmac_hex(&r.to_user_id),
                         "status": r.status,
                         "created_at": r.created_at,
                     })
@@ -8832,7 +9784,7 @@ pub async fn list_friends(
         Ok(friends) => {
             let result: Vec<serde_json::Value> = friends
                 .iter()
-                .map(|f| serde_json::json!({ "id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &f.user_id), "username": f.username }))
+                .map(|f| serde_json::json!({ "id": state.client_hmac_hex(&f.user_id), "username": f.username }))
                 .collect();
             (StatusCode::OK, Json(serde_json::json!(result))).into_response()
         }
@@ -8876,7 +9828,7 @@ pub async fn remove_friend(
             // Include both the caller and the other user for multi-tab consistency
             let notify = serde_json::json!({
                 "type": "friend_removed",
-                "by_user_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &user_id),
+                "by_user_id": state.client_hmac_hex(&user_id),
                 "raw_by_user_id": user_id,
             });
             let _ = state
@@ -9060,7 +10012,7 @@ pub async fn list_dm_messages(
                     serde_json::json!({
                         "id": m.id,
                         "dm_channel_id": m.dm_channel_id,
-                        "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                        "sender_id": state.client_hmac_hex(&m.sender_id),
                         "sender_user_id": m.sender_id,
                         "encrypted_content": base64::engine::general_purpose::STANDARD.encode(&m.encrypted_content),
                         "nonce": base64::engine::general_purpose::STANDARD.encode(&m.nonce),
@@ -9119,7 +10071,7 @@ pub async fn list_dm_pins(
             serde_json::json!({
                 "id": m.id,
                 "dm_channel_id": m.dm_channel_id,
-                "sender_id": crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &m.sender_id),
+                "sender_id": state.client_hmac_hex(&m.sender_id),
                 "sender_user_id": m.sender_id,
                 "encrypted_content": base64::engine::general_purpose::STANDARD.encode(&m.encrypted_content),
                 "nonce": base64::engine::general_purpose::STANDARD.encode(&m.nonce),
@@ -9291,6 +10243,130 @@ pub async fn save_css_slot(
     let encrypted_css = body["encrypted_css"].as_str().unwrap_or("").to_string();
     let nonce = body["nonce"].as_str().unwrap_or("").to_string();
     match state.db.save_css_slot(&user_id, slot_num, &encrypted_css, &nonce) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+// ── F15: Custom UI icon slots ─────────────────────────────────────────────
+// Two encrypted icon packs per user, exactly like the CSS slots: the client
+// encrypts a JSON map of icon id -> SVG markup with its identity key and the
+// server only ever stores the ciphertext. Every icon in the app is drawn from
+// the page's sprite, so a slot is a set of overrides for those symbols.
+
+/// Largest accepted ciphertext for one icon slot.
+///
+/// This was 512 KiB, and that number was wrong for half the feature. A slot is
+/// not only SVG shapes any more: a **picture** icon (the only way to get an
+/// animated icon — the crop is expressed as an SVG `viewBox` over the original
+/// bytes, so a GIF is stored as a `data:` URL inside the map) is a whole image,
+/// base64-inflated twice on the way here (once inside the map's data URL, once
+/// again by the AEAD envelope). A 300 KB GIF is already ~630 KB of ciphertext,
+/// so every animated icon over a couple of hundred kilobytes was being rejected
+/// — silently, because the page never checked this response (see
+/// `saveSlot()` in static/icon-packs.js). The cap is now sized for an actual
+/// picture (~2 MB of original image) and the client measures the *same* number
+/// in the *same* units (the ciphertext length), so the two cannot disagree
+/// again.
+/// The DEFAULT cap only: the effective value is RuntimeTuning::icon_slot_max_bytes
+/// (admin panel → Runtime Limits, env ICON_SLOT_MAX_BYTES). Used as the default
+/// here and the value is served to clients through /api/client-config, so the
+/// page and the server always measure the same number.
+pub const MAX_ICON_SLOT_B64: usize = 4 * 1024 * 1024;
+
+/// GET /api/user-icons/slots — both slots + the active choice for the caller.
+pub async fn get_icon_slots(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    match state.db.get_icon_slots(&user_id) {
+        Ok((s1, s1n, s2, s2n, active)) => (StatusCode::OK, Json(serde_json::json!({
+            "slot1": { "encrypted_icons": s1, "nonce": s1n },
+            "slot2": { "encrypted_icons": s2, "nonce": s2n },
+            "active_slot": active,
+        })))
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+/// PUT /api/user-icons/slot/:slot — store one encrypted icon pack.
+pub async fn save_icon_slot(
+    Path(slot_num): Path<i64>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if slot_num != 1 && slot_num != 2 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "slot must be 1 or 2"}))).into_response();
+    }
+    let encrypted_icons = body["encrypted_icons"].as_str().unwrap_or("");
+    let nonce = body["nonce"].as_str().unwrap_or("");
+    let max_icon_bytes =
+        state.runtime_tuning.read().unwrap().icon_slot_max_bytes as usize;
+    if encrypted_icons.len() > max_icon_bytes {
+        // Say what the limit is: the page shows this verbatim, and "too large"
+        // alone leaves the user guessing which picture to shrink.
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "icon pack too large ({} KiB; the limit is {} KiB)",
+                    encrypted_icons.len() / 1024,
+                    max_icon_bytes / 1024
+                )
+            })),
+        )
+            .into_response();
+    }
+    match state.db.save_icon_slot(&user_id, slot_num, encrypted_icons, nonce) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+/// DELETE /api/user-icons/slot/:slot — clear an icon slot.
+pub async fn delete_icon_slot(
+    Path(slot_num): Path<i64>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if slot_num != 1 && slot_num != 2 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "slot must be 1 or 2"}))).into_response();
+    }
+    match state.db.delete_icon_slot(&user_id, slot_num) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+/// PUT /api/user-icons/active — which slot the caller is using (0/1/2).
+pub async fn set_icon_active_slot(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let active = body["active_slot"].as_i64().unwrap_or(0);
+    if !(0..=2).contains(&active) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "active_slot must be 0, 1 or 2"}))).into_response();
+    }
+    match state.db.set_icon_active_slot(&user_id, active) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     }
@@ -9694,7 +10770,7 @@ pub async fn set_self_destruct(
         Ok(h) => h,
         Err(_) => return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "User not found"}))).into_response(),
     };
-    let valid = match verify_user_password_and_upgrade(&state, &user_id, &stored_hash, current_password) {
+    let valid = match verify_user_credential(&stored_hash, current_password) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     };
@@ -9709,6 +10785,74 @@ pub async fn set_self_destruct(
     }
 }
 // === Soundboard Handlers ===
+
+/// A soundboard clip is seconds of audio, so one relayed temp-play entry has
+/// no business being tens of megabytes — without this the 64 MiB default body
+/// limit alone decided it, and decoded bytes go straight into server memory.
+const MAX_SB_TEMP_PLAY_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// Overall ceiling for the in-memory temp-play map. Entries live 15 minutes,
+/// so "an authenticated client at 64 MiB per upload, uncapped" was a remote
+/// OOM; oldest-first eviction under this ceiling is invisible to a real call
+/// (a handful of concurrent clips).
+const MAX_SB_TEMP_PLAY_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Same per-item ceiling for the DB-stored soundboard clips (encrypted at
+/// rest by this server): a self-hosted box should not accept a 64 MiB "clip".
+const MAX_SB_CLIP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Insert a temp-play entry, keeping the map within `max_total` bytes by
+/// dropping the OLDEST entries (each removal takes its bytes with it); an
+/// entry past its TTL is dropped before anything else is considered.
+fn sb_temp_play_insert(
+    map: &mut HashMap<String, (Vec<u8>, Instant)>,
+    token: String,
+    bytes: Vec<u8>,
+    max_total: usize,
+    ttl: Duration,
+) {
+    map.retain(|_, (_, created)| created.elapsed() < ttl);
+    map.insert(token, (bytes, Instant::now()));
+    let mut total: usize = map.values().map(|(b, _)| b.len()).sum();
+    while total > max_total {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (_, created))| *created)
+            .map(|(t, _)| t.clone());
+        match oldest.and_then(|t| map.remove(&t)) {
+            Some((removed, _)) => total = total.saturating_sub(removed.len()),
+            None => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod soundboard_temp_play_tests {
+    use super::*;
+
+    /// The live map is bounded by TOTAL bytes, oldest-first: a flood of fresh
+    /// entries can never grow it without limit (the old code only had a TTL,
+    /// which an uploader could refresh faster than it expired).
+    #[test]
+    fn the_map_is_capped_by_total_bytes_oldest_first() {
+        let mut map: HashMap<String, (Vec<u8>, Instant)> = HashMap::new();
+        let ttl = Duration::from_secs(900);
+        sb_temp_play_insert(&mut map, "oldest".into(), vec![1; 40], 100, ttl);
+        sb_temp_play_insert(&mut map, "middle".into(), vec![2; 40], 100, ttl);
+        sb_temp_play_insert(&mut map, "newest".into(), vec![3; 40], 100, ttl);
+        assert!(map.contains_key("newest"), "the fresh entry must survive");
+        assert!(!map.contains_key("oldest"), "the oldest entry is evicted first");
+        let total: usize = map.values().map(|(b, _)| b.len()).sum();
+        assert!(total <= 100, "total {} exceeded the cap", total);
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_before_the_cap_is_applied() {
+        let mut map: HashMap<String, (Vec<u8>, Instant)> = HashMap::new();
+        map.insert("stale".into(), (vec![0u8; 90], Instant::now() - Duration::from_secs(3600)));
+        sb_temp_play_insert(&mut map, "fresh".into(), vec![0u8; 40], 100, Duration::from_secs(900));
+        assert!(!map.contains_key("stale"), "a stale entry must not push out a fresh one");
+        assert!(map.contains_key("fresh"));
+    }
+}
 
 /// POST /api/soundboard/temp-play — upload decrypted audio bytes for fast relay.
 /// Returns { "token": "..." } that receivers can GET to fetch the audio.
@@ -9729,19 +10873,29 @@ pub async fn upload_sb_temp_play(
         Ok(b) => b,
         Err(_) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid base64"}))).into_response(),
     };
-    // 60-char random hex token
+    // A relayed clip is seconds of audio; anything larger is a memory-exhaustion
+    // attempt, not playback (the 64 MiB default body limit is shared by every
+    // JSON route and cannot express this).
+    if audio_bytes.len() > MAX_SB_TEMP_PLAY_ENTRY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"error": "Soundboard clip too large (max 8 MiB)"})),
+        )
+            .into_response();
+    }
+    // 60-char random hex token. Insert through the bounded helper: TTL backstop
+    // for finished playback plus the total-bytes ceiling, so 15 minutes of
+    // uploads can never park more than MAX_SB_TEMP_PLAY_TOTAL_BYTES in memory.
     let token = rand_hex_token(30);
-    state
-        .sb_temp_play
-        .write()
-        .unwrap()
-        .insert(token.clone(), (audio_bytes, std::time::Instant::now()));
-    // Cleanup entries older than 15 min (backstop — normal cleanup happens
-    // when playback stops or the player leaves voice). Entries must survive
-    // the whole playback so late joiners can still fetch the audio.
     {
         let mut map = state.sb_temp_play.write().unwrap();
-        map.retain(|_, (_, created)| created.elapsed() < std::time::Duration::from_secs(900));
+        sb_temp_play_insert(
+            &mut map,
+            token.clone(),
+            audio_bytes,
+            MAX_SB_TEMP_PLAY_TOTAL_BYTES,
+            Duration::from_secs(900),
+        );
     }
     (StatusCode::OK, Json(serde_json::json!({ "token": token }))).into_response()
 }
@@ -9815,6 +10969,13 @@ pub async fn upload_soundboard_clip(
         Some(a) => base64::engine::general_purpose::STANDARD.decode(a).unwrap_or_default(),
         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "encrypted_audio required"}))).into_response(),
     };
+    if encrypted_audio.len() > MAX_SB_CLIP_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"error": "Soundboard clip too large (max 8 MiB)"})),
+        )
+            .into_response();
+    }
     let audio_nonce = match body["audio_nonce"].as_str() {
         Some(n) => base64::engine::general_purpose::STANDARD.decode(n).unwrap_or_default(),
         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "audio_nonce required"}))).into_response(),

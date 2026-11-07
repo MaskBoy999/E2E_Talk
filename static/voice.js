@@ -74,6 +74,16 @@
             micVolume: 100,
             speakerVolume: 100,
             noiseSuppressionMode: 'rnnoise', // 'off' | 'browser' | 'rnnoise'
+            // 1.6 (FEATURE_PLAN.md) — voice activation. `speakOnly` forces the
+            // energy gate in the RNNoise chain so the mic transmits silence
+            // (not your room) below the speech threshold; `holdToTalk` keeps the
+            // outgoing track disabled until the mic button is held.
+            speakOnly: false,
+            holdToTalk: false,
+            // 4.1: the desktop global hotkey's accelerator. Blank means the
+            // shell's documented default (Ctrl+Shift+Space).
+            pttShortcut: '',
+            audioOutputId: '',   // 1.3: '' = system default (setSinkId / setCommunicationDevice)
             echoCancellation: false,          // Chrome's AEC on the mic (default OFF)
             // Audio quality (Settings → Voice → Audio Quality). Send = the
             // capture sample rate / Opus bitrate for the mic; receive = the
@@ -83,6 +93,20 @@
             recvAudioQuality: 'medium',       // default 16 kHz playback
             sendScreenAudioQuality: 'medium', // screen share audio quality (relay)
             recvScreenAudioQuality: 'medium', // screen share audio quality (mesh P2P only)
+            // "Share app audio" in the pre-share sheet (mobile/native capture):
+            // mirror the device's playback into the stream. The sheet rewrites
+            // it on every share, so this default only decides the FIRST one.
+            shareScreenAudio: true,
+            // 1.4 (FEATURE_PLAN.md): whether a call takes transient audio
+            // focus — which is what pauses whatever else is playing on the phone
+            // — is the user's setting, not the app's decision. ON by default,
+            // because that is what the app has always done; it is a toggle
+            // because it is not always what the user wants: a call used as
+            // background (a watch-along, a long open room) should not stop the
+            // music. Android-only — a desktop browser has no audio-focus
+            // equivalent to hand playback back from, and nothing pauses there
+            // either way.
+            pauseOtherAudio: true,
             // Haptic cues (mobile). hapticIncoming: vibrate when a NEW
             // incoming ring starts (notice a call on silent mode).
             // hapticWaiting: vibrate when the ring flips to the waiting state
@@ -122,7 +146,13 @@
             sendScreenRes: 480,
             recvCameraRes: 360,
             recvScreenRes: 480,
-            relayVideoFps: 15,
+            // The ONE send frame rate (Settings → Voice → Video Quality →
+            // "Send — frame rate"). It is read by every capture and every
+            // sender: the camera constraint, the browser's screen capture, the
+            // native Android capture, each mesh encoder's maxFramerate and the
+            // relay loop. The key keeps its old relay-flavoured name so stored
+            // settings keep working.
+            relayVideoFps: 30,
             relayVideoQuality: 0.6,
             // When ON, remote camera/screen feeds are NOT auto-loaded: each
             // feed shows a "Load" button (per user AND per kind) and is
@@ -192,6 +222,9 @@
         toggleDeafen: toggleDeafen,
         toggleCamera: toggleCamera,
         toggleScreen: toggleScreen,
+        openScreenShareSheet: openScreenShareSheet,
+        closeScreenShareSheet: closeScreenShareSheet,
+        confirmScreenShare: confirmScreenShare,
         flipCamera: flipCamera,
         toggleCameraFlash: toggleCameraFlash,
         setCameraFlashOn: setCameraFlashOn,
@@ -219,7 +252,13 @@
         resolveCameraMode: resolveCameraMode,
         resolveScreenMode: resolveScreenMode,
         setVideoWatchdogSecs: setVideoWatchdogSecs,
+        getScreenDiag: getScreenDiag,
         getPeerDiag: function () { return collectPeerDiag(); },
+        // 6.5: pure same-LAN verdict from local facts only (see sameLanAsBox) —
+        // exposed for the diagnostics panel's network line and for tests.
+        sameLanAsBox: function (boxHost, localIp) { return sameLanAsBox(boxHost, localIp); },
+        listAudioOutputs: function () { return listAudioOutputs(); },
+        setAudioOutput: function (id) { return setAudioOutput(id); },
         getVoiceState: function () { return { inVoice: S.connected, channelId: S.channelId, dmChannelId: S.dmChannelId, serverId: S.serverId, roomType: S.roomType }; },
         refreshVoiceDiag: renderVoiceDiag,
         healAndRejoin: healAndRejoin,
@@ -250,6 +289,49 @@
         },
         // Battery-friendly haptics (exposed for tests).
         hapticRepeatsSuppressed: hapticRepeatsSuppressed,
+        // Android ringer-mode / DND awareness (exposed for tests): what the phone
+        // will let the app do out loud — see _boxReadAudioProfile.
+        readAudioProfile: _boxReadAudioProfile,
+        // Native call-service label plumbing (exposed for the F1 privacy test:
+        // the notification label must never carry a channel name).
+        boxCallService: _boxCallService,
+        // Call comfort plumbing (exposed for tests, 6.1/6.2).
+        boxKeepScreenOn: _boxKeepScreenOn,
+        boxBatteryPrompt: _boxBatteryPrompt,
+        boxCallState: _boxCallState,
+        // Voice activation (1.6) — exposed so the privacy/behaviour tests can
+        // assert the gate and the NS-mode choice without a live call.
+        pttGateOpen: pttGateOpen,
+        // Tray parity (4.6) — the three booleans the desktop tray needs, read
+        // cheaply (getState() deep-copies the whole state and this is called on
+        // every badge update).
+        trayCallState: function () {
+            return { inCall: !!S.connected, muted: !!S.muted, deafened: !!S.deafened };
+        },
+        setPttOpen: setPttOpen,
+        effectiveNsMode: effectiveNsMode,
+        setSpeakOnly: setSpeakOnly,
+        setHoldToTalk: setHoldToTalk,
+        soundAllowed: _soundAllowed,
+        hapticAllowed: _hapticAllowed,
+        // DND-aware notification chime (2.6) — async because it re-reads the
+        // phone's ringer state before answering.
+        notificationSoundAllowed: notificationSoundAllowed,
+        ringHapticPatternForNotification: _ringHapticPatternForNotification,
+        setAudioProfile: function (p) {
+            // Test hook: the ringer state without a native bridge.
+            S.audioProfile = p ? { mode: p.mode || 'normal', dnd: !!p.dnd } : null;
+        },
+        // Declining from the notification shade (exposed for tests).
+        declineIncomingFromNotification: function (dmChannelId) {
+            return window.__e2eDeclineIncomingCall(dmChannelId);
+        },
+        // Native (Android) picture-in-picture (exposed for tests).
+        isAndroidPip: _isAndroidPip,
+        pipAspectFor: pipAspectFor,
+        startAndroidPiP: startAndroidPiP,
+        teardownAndroidPiP: _teardownAndroidPiP,
+        isAndroidPipActive: function () { return !!_androidPipWrap; },
         getBackgroundedMinutes: getBackgroundedMinutes,
         getBatteryLevel: getBatteryLevel,
         refreshBatteryCache: refreshBatteryCache,
@@ -456,6 +538,9 @@
                 });
                 return true;
             },
+            // Last screen-share attempt (tests + the diagnostics panel): which
+            // capture path ran, whether the picker appeared, and frame counts.
+            getScreenDiag: getScreenDiag,
             // Live getStats diagnostics for every peer (tests): frames
             // encoded/decoded, packet loss, E2EE transform presence.
             getPeerDiag: function () { return collectPeerDiag(); },
@@ -517,6 +602,23 @@
         bindPopupControls();
         bindDmPanelControls();
         bindMiniBarControls();
+        bindTalkHold();
+        // 4.1: the global hotkey's press/release listener, and the setting it
+        // obeys (a saved "hold to talk + key" is registered on every launch).
+        _boxPttListen();
+        // 4.2: the mini window's buttons.
+        _boxMiniControlListen();
+        // 4.2: the voice-bar toggle (desktop shell — on a phone the emit simply
+        // has no Rust listener, so nothing happens).
+        var _miniBtn = el('voice-bar-mini');
+        if (_miniBtn) _miniBtn.addEventListener('click', function () {
+            var t = window.__TAURI__;
+            if (!t || !t.event || typeof t.event.emit !== 'function') return;
+            t.event.emit('box:mini-window', { open: true });
+        });
+        // 1.3: populate the output-device picker (async).
+        refreshAudioOutputSelect();
+        _boxPttShortcut();
         bindVolumeMenu();
         bindCamOptMenu();
         bindIncomingCallControls();
@@ -632,6 +734,12 @@
         if (ns) ns.value = S.settings.noiseSuppressionMode || 'rnnoise';
         var ec = document.getElementById('voice-echo-cancellation');
         if (ec) ec.checked = !!S.settings.echoCancellation;
+        var vso = document.getElementById('voice-speak-only');
+        if (vso) vso.checked = !!S.settings.speakOnly;
+        var vht = document.getElementById('voice-hold-to-talk');
+        if (vht) vht.checked = !!S.settings.holdToTalk;
+        var vps = document.getElementById('voice-ptt-shortcut');
+        if (vps) vps.value = S.settings.pttShortcut || '';
         var saq = document.getElementById('voice-send-audio-quality');
         if (saq) saq.value = S.settings.sendAudioQuality || 'medium';
         var raq = document.getElementById('voice-recv-audio-quality');
@@ -641,6 +749,8 @@
         var rsaq = document.getElementById('voice-recv-screen-audio-quality');
         if (rsaq) rsaq.value = S.settings.recvScreenAudioQuality || 'medium';
         // hear-self is now a button, not a checkbox — no sync needed
+        var vpoa = document.getElementById('voice-pause-other-audio');
+        if (vpoa) vpoa.checked = S.settings.pauseOtherAudio !== false;
         var hi = document.getElementById('voice-haptic-incoming');
         if (hi) hi.checked = S.settings.hapticIncoming !== false;
         var hw = document.getElementById('voice-haptic-waiting');
@@ -690,7 +800,7 @@
         var rs = document.getElementById('voice-recv-screen-res');
         if (rs) rs.value = S.settings.recvScreenRes || 480;
         var rf = document.getElementById('voice-relay-video-fps');
-        if (rf) rf.value = S.settings.relayVideoFps || 15;
+        if (rf) rf.value = S.settings.relayVideoFps || 30;
         var jq = document.getElementById('voice-relay-jpeg-quality');
         if (jq) jq.value = S.settings.relayVideoQuality || 0.6;
         var ml = document.getElementById('voice-manual-video-load');
@@ -945,6 +1055,24 @@
     function getWs() {
         try { return typeof ws !== 'undefined' ? ws : null; } catch (_) { return null; }
     }
+    // 1.7 (2026-09 rewrite): there is no caption PUBLISH path any more. Captions
+    // are transcribed locally from each participant's decrypted audio
+    // (captions.js), so no transcript is ever sent to another device and the
+    // `voice_signal` envelope carries only SDP/ICE.
+
+    /**
+     * Hand every remote audio stream the call currently has to the caption
+     * engine. captions.js calls this when captions start mid-call; the streams
+     * themselves are already decrypted here, and captions never transmit.\n     */
+    window.__voiceForEachRemoteAudio = function (cb) {
+        try {
+            Object.keys(S.remoteStreams || {}).forEach(function (uid) {
+                var s = S.remoteStreams[uid];
+                if (s && s.audio) cb(uid, s.audio);
+            });
+        } catch (_) {}
+    };
+
     function send(obj) {
         var w = getWs();
         if (w && w.readyState === WebSocket.OPEN) {
@@ -1052,12 +1180,221 @@
     // a plain browser `window.__TAURI__` is absent, so both are no-ops.
     function _boxCallService(action, channelName) {
         var tauri = window.__TAURI__;
-        if (!tauri || !tauri.core || !tauri.core.invoke) return;
-        if (!/Android/i.test(navigator.userAgent || '')) return;
-        var args = action === 'start' ? { channelName: channelName || 'Voice call' } : {};
-        tauri.core.invoke('plugin:call-service|' + action, args).catch(function (e) {
+        if (!tauri || !tauri.core || !tauri.core.invoke) return Promise.resolve();
+        if (!/Android/i.test(navigator.userAgent || '')) return Promise.resolve();
+        var args = {};
+        if (action === 'start' || action === 'updateMedia') {
+            // F1 (FEATURE_PLAN.md): the label handed to native is derived ONLY
+            // from the room type — never from `channelName`, which callers pass
+            // as a DECRYPTED E2EE channel name. The Android shade and the OS
+            // notification history sit outside the encryption boundary (the
+            // FBI/Signal-preview case), so no E2EE string may ever reach them.
+            // The parameter stays in the signature for older callers and is
+            // deliberately ignored here.
+            args = {
+                channelName: S.roomType === 'dm' ? 'Direct call' : 'Voice call',
+                mediaTypes: _boxCallMediaTypes(),
+                // 1.4: whether the call may pause the user's music. Sent with
+                // every start and media update, so turning the toggle off during
+                // a call releases the audio session immediately.
+                pauseOtherAudio: S.settings.pauseOtherAudio !== false
+            };
+        }
+        return tauri.core.invoke('plugin:call-service|' + action, args).catch(function (e) {
             console.warn('[box] call-service ' + action + ' failed:', e);
         });
+    }
+
+    // Which media this call is carrying right now — the Android side turns this
+    // into the foreground-service types it declares. Android 14+ revokes mic and
+    // camera capture from a backgrounded app unless the running service claims
+    // the matching type, which is why a call used to go silent about ten seconds
+    // after the screen went off. `audio` is always present: every call captures
+    // the mic. No-op outside the box (the native plugin is Android-only).
+    function _boxCallMediaTypes() {
+        var types = ['audio'];
+        if (S.cameraOn) types.push('camera');
+        if (S.screenOn) types.push('screen');
+        return types;
+    }
+
+    // 1.1 (FEATURE_PLAN.md) — keep the ongoing notification's action labels
+    // in sync with reality: Kotlin shows "Mute"/"Unmute" and "Deafen"/
+    // "Undeafen" from the state sent here. Called on every local state
+    // change, on the server-forced sync paths, and on join. Ids and booleans
+    // only — no names, so nothing E2EE crosses the notification surface.
+    // No-op outside the box (the native plugin is Android-only).
+    // 4.6 (FEATURE_PLAN.md): the desktop tray mirrors the call half of its
+    // state from here; chat.js owns the unread half, because that is where
+    // unread lives. Cheap and idempotent — Rust just rewrites the same two
+    // strings, and there is no tray at all on a phone.
+    // 4.1 (FEATURE_PLAN.md): the desktop shell's global push-to-talk hotkey.
+    // Two halves — the page tells the shell which key to hold (setting-driven),
+    // and the shell tells the page when that key goes down/up. Both are
+    // desktop-only: a phone has no global keys, and its own hold button is
+    // already thumb-reachable. Only an accelerator string and a boolean cross.
+    function _boxPttShortcut() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.event || typeof tauri.event.emit !== 'function') return;
+        if (/Android/i.test(navigator.userAgent || '')) return;
+        try {
+            tauri.event.emit('box:ptt-shortcut', {
+                enabled: !!S.settings.holdToTalk,
+                accelerator: S.settings.pttShortcut || '',
+            });
+        } catch (_) {}
+    }
+
+    // The hotkey's own leg: the shell says the key went down or up, and it runs
+    // the same gate as the in-app hold button — holding the key and holding the
+    // button are literally the same path, including the server-mute rule.
+    function _boxPttListen() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.event || typeof tauri.event.listen !== 'function') return;
+        try {
+            tauri.event.listen('box:ptt', function (e) {
+                setPttOpen(!!(e && e.payload && e.payload.down));
+            });
+        } catch (_) {}
+    }
+
+    function _boxTrayState() {
+        if (typeof updateBoxTrayState === 'function') {
+            try { updateBoxTrayState(); } catch (_) {}
+        }
+    }
+
+    function _boxCallState() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.core || !tauri.core.invoke) return Promise.resolve();
+        if (!/Android/i.test(navigator.userAgent || '')) return Promise.resolve();
+        return tauri.core.invoke('plugin:call-service|updateCallState', {
+            muted: !!S.muted,
+            deafened: !!S.deafened,
+            mediaTypes: _boxCallMediaTypes(),
+            // 1.4: the audio-focus setting rides along with the state, so the
+            // service can abandon focus the moment it is switched off mid-call
+            // (and take it when it is switched back on).
+            pauseOtherAudio: S.settings.pauseOtherAudio !== false
+        }).catch(function (e) {
+            console.warn('[box] call-service updateCallState failed:', e);
+        });
+    }
+
+    // 6.2 (FEATURE_PLAN.md) — keep the screen on for the length of a call.
+    // FLAG_KEEP_SCREEN_ON via the box-shell plugin: the OS owns the flag, so
+    // there is no WakeLock for the app to leak, and it dies with the window.
+    // A call with the screen off in a pocket is exactly when a phone locks,
+    // dims and (with Doze, see _boxBatteryPrompt) goes quiet mid-conversation.
+    function _boxKeepScreenOn(active) {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.core || !tauri.core.invoke) return;
+        if (!/Android/i.test(navigator.userAgent || '')) return;
+        tauri.core.invoke('plugin:box-shell|keepScreenOn', { active: !!active })
+            .catch(function (e) { console.warn('[box] keepScreenOn failed:', e); });
+    }
+
+    // 6.1 (FEATURE_PLAN.md) — Doze is the #1 way an Android voice app dies in
+    // the background, and it reads exactly like a bug ("the call went quiet").
+    // Ask the system for the battery-optimization exemption at most once per
+    // 30 days per install: the OS owns the dialog and the user owns the
+    // choice — the app never flips the setting itself. `batteryStatus` first,
+    // so a phone that already exempts us (or has no optimizer at all) never
+    // sees a pointless prompt.
+    function _boxBatteryPrompt() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.core || !tauri.core.invoke) return;
+        if (!/Android/i.test(navigator.userAgent || '')) return;
+        try {
+            var last = parseInt(localStorage.getItem('batteryAskedAt') || '0', 10) || 0;
+            if (Date.now() - last < 30 * 24 * 60 * 60 * 1000) return;
+            localStorage.setItem('batteryAskedAt', String(Date.now()));
+        } catch (_) { return; }
+        tauri.core.invoke('plugin:box-shell|batteryStatus')
+            .then(function (s) {
+                if (s && s.ignoring) return null;
+                return tauri.core.invoke('plugin:box-shell|batteryRequest');
+            })
+            .catch(function (e) { console.warn('[box] battery prompt failed:', e); });
+    }
+
+    // Call after anything that changes camera/screen state mid-call: the set of
+    // foreground-service types has to follow the media, or sharing the screen
+    // (or turning the camera on) would work only while the app stayed open —
+    // and, worse, the *microphone* type would be dropped with it.
+    //
+    // Returns a promise so a caller that *needs* the types applied first can
+    // await it. That matters for screen capture specifically: Android 14+
+    // refuses to create a projection unless a `mediaProjection`-typed
+    // foreground service is already running, and the system picker can be
+    // answered in well under the time an IPC round trip takes — so firing the
+    // update and the picker together is a race the picker can win.
+    function _boxSyncCallServiceTypes() {
+        if (!S.connected) return Promise.resolve();
+        // F1: the label is sanitized inside _boxCallService — S.channelName is
+        // decrypted E2EE data and must never reach the Android notification.
+        return _boxCallService('updateMedia') || Promise.resolve();
+    }
+
+    // Re-acquire the microphone after the app was backgrounded.
+    //
+    // Android revokes capture from a backgrounded app unless a foreground
+    // service claims the `microphone` type (see `CallForegroundService`), and the
+    // revocation is not always clean: the track can come back `muted` (the OS is
+    // feeding it nothing) or outright `ended`, while the WebRTC sender stays
+    // open and happily sends silence. Nothing used to notice — `S.localStreams.mic`
+    // was still set, so `startMic()` early-returned and the call stayed one-way
+    // until the user rejoined. That is the "we stop sending audio after ~10 s with
+    // the screen off, and never recover" report.
+    //
+    // So: on every return to the foreground, if the call is still up and we are
+    // not deliberately muted, check the track is actually alive and rebuild the
+    // mic (and the RNNoise pipeline with it) when it is not. `stopMic()` first is
+    // what makes `startMic()` do anything: it clears the stream and gates the
+    // senders, and `startMic()` re-acquires and re-adds the fresh track — the
+    // same path a manual unmute takes, so no renegotiation and no new transceiver.
+    function _boxRecoverMic() {
+        if (!S.connected || S.muted || S.deafened) return;
+        var stream = S.localStreams && S.localStreams.mic;
+        var tracks = stream ? stream.getAudioTracks() : [];
+        var alive = tracks.some(function (t) {
+            return t.readyState === 'live' && !t.muted;
+        });
+        if (alive) return;
+        console.info('[box] microphone went silent while backgrounded — re-acquiring it');
+        stopMic();
+        startMic().then(function () {
+            // The OS may still be winding down; if the fresh track is already
+            // dead, one more attempt keeps a long background stint from needing
+            // a rejoin. Bounded to a single retry per wake.
+            if (S._micRecoverRetry) return;
+            S._micRecoverRetry = true;
+            setTimeout(function () {
+                S._micRecoverRetry = false;
+                if (!S.connected || S.muted || S.deafened) return;
+                var s2 = S.localStreams && S.localStreams.mic;
+                var t2 = s2 && s2.getAudioTracks()[0];
+                if (!t2 || t2.readyState !== 'live' || t2.muted) _boxRecoverMic();
+            }, 1500);
+        }).catch(function (e) {
+            console.warn('[box] could not re-acquire the microphone:', e);
+        });
+    }
+
+    // Every return to the foreground: re-apply the foreground-service types (a
+    // camera/screen share may have been toggled while the WebView was frozen) and
+    // make sure the mic is still really capturing. Delayed a beat so the platform
+    // has finished resuming before the new capture is requested.
+    if (typeof document !== 'undefined') {
+        var _boxWake = function () {
+            if (document.hidden) return;
+            setTimeout(function () {
+                _boxSyncCallServiceTypes();
+                _boxRecoverMic();
+            }, 600);
+        };
+        document.addEventListener('visibilitychange', _boxWake);
+        window.addEventListener('focus', _boxWake);
     }
 
     // Full-screen incoming call (Android). While the WebView is backgrounded
@@ -1068,16 +1405,173 @@
         var tauri = window.__TAURI__;
         if (!tauri || !tauri.core || !tauri.core.invoke) return;
         if (!/Android/i.test(navigator.userAgent || '')) return;
-        var args = action === 'incomingCall'
-            ? {
-                callerName: (call && call.callerUsername) || 'Someone',
-                dmChannelId: (call && call.dmChannelId) || ''
-            }
-            : {};
+        var args = {};
+        if (action === 'incomingCall') {
+            args = {
+                // F2 (FEATURE_PLAN.md), now unconditional: no caller name and
+                // no hide-identity flag are sent at all. Kotlin posts a
+                // name-free card at lock-screen visibility PRIVATE, so the
+                // caller's identity never reaches the lock screen or Android's
+                // notification history — and there is nothing left for a
+                // cached page or a modified client to override it with.
+                dmChannelId: (call && call.dmChannelId) || '',
+                // The phone's own notification is what buzzes while the app is in
+                // the background, and a notification channel's vibration pattern
+                // is FIXED when the channel is created (Android: "you can't change
+                // the notification channel's visual and auditory behaviors
+                // programmatically"). So the live pattern from Settings → Voice →
+                // Haptics is sent with every ring, and the native side keeps the
+                // channel in step with it. Without this the phone used its own
+                // default buzz instead of the cue the user configured.
+                // Empty array = "Vibrate on incoming calls" is off: the native
+                // channel is then created with no vibration at all.
+                vibratePattern: _ringHapticPatternForNotification()
+            };
+        }
         tauri.core.invoke('plugin:call-service|' + action, args).catch(function (e) {
             console.warn('[box] incoming call ' + action + ' failed:', e);
         });
     }
+
+    // The ring cue as `navigator.vibrate` wants it, for the notification channel.
+    function _ringHapticPatternForNotification() {
+        // Gated by the same toggle as the in-app cue: turning "Vibrate on incoming
+        // calls" off must silence the phone's buzz too, not just ours.
+        if (S.settings && S.settings.hapticIncoming === false) return [];
+        try { return buildHapticPattern(getHapticPattern('ring')) || []; } catch (_) { return []; }
+    }
+
+    // ------------------------------------------------------------------
+    // Android: what the phone will actually let us do out loud
+    // ------------------------------------------------------------------
+    // The system already keeps the *notification* honest — its channel carries the
+    // sound and the vibration pattern, and the ringer mode, do-not-disturb and the
+    // user's own per-channel tweaks are all applied by SystemUI. But the app also
+    // rings itself: `playRingtone()` drives WebAudio and every haptic cue drives
+    // the real vibrator, and neither of those knows that a phone can be on silent.
+    // So an incoming call used to ring out loud on a muted phone (and buzz on a
+    // silenced one) while the notification next to it stayed politely quiet.
+    //
+    // `AudioProfile.kt` reads the two switches that matter — ringer mode and the
+    // interruption filter — and the helpers below are what the ring and the cues
+    // consult. Unknown (a browser, the desktop box, the setup screen, or the first
+    // moments after a cold start) means "allow": being wrong in that direction is a
+    // ring the user hears, not a call they never notice.
+    var _boxIsAndroid = function () {
+        return !!(window.__TAURI__ && window.__TAURI__.core) && /Android/i.test(navigator.userAgent || '');
+    };
+
+    function _boxReadAudioProfile() {
+        if (!_boxIsAndroid()) return Promise.resolve(S.audioProfile || null);
+        return window.__TAURI__.core.invoke('plugin:call-service|getAudioProfile', {})
+            .then(function (p) {
+                if (p && typeof p.mode === 'string') {
+                    S.audioProfile = { mode: p.mode, dnd: !!p.dnd };
+                }
+                return S.audioProfile || null;
+            })
+            .catch(function () { return S.audioProfile || null; });
+    }
+
+    // May we play a ringtone of our own? Vibrate and silent both mean no sound.
+    function _soundAllowed() {
+        var p = S.audioProfile;
+        if (!p) return true;
+        if (p.dnd) return false;
+        return p.mode !== 'silent' && p.mode !== 'vibrate';
+    }
+
+    /**
+     * 2.6 (FEATURE_PLAN.md): may the app play its own notification cue right
+     * now? Android already governs the *system* notification (its channel, the
+     * ringer mode and DND are applied by SystemUI), and the call ring consults
+     * the profile before it rings — but the message chime is WebAudio, which
+     * SystemUI knows nothing about, so a silenced phone used to chime anyway.
+     *
+     * The profile is re-read first: the ringer can change while we sit
+     * backgrounded, which is exactly when this cue fires. Off-box (browser,
+     * desktop) there is no profile to consult and the answer is "allow".
+     */
+    function notificationSoundAllowed() {
+        return _boxReadAudioProfile().then(function () { return _soundAllowed(); });
+    }
+
+    // May we buzz? Only a fully silenced phone (or DND) says no.
+    function _hapticAllowed() {
+        var p = S.audioProfile;
+        if (!p) return true;
+        if (p.dnd) return false;
+        return p.mode !== 'silent';
+    }
+
+    // The ringer mode can change at any moment — including while the app sits
+    // backgrounded — so re-read it whenever we come back and whenever a ring
+    // starts (see handleDmCallRing).
+    if (typeof document !== 'undefined') {
+        _boxReadAudioProfile();
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) _boxReadAudioProfile();
+        });
+        window.addEventListener('focus', function () { _boxReadAudioProfile(); });
+    }
+
+    // Declining from the notification shade.
+    //
+    // The native "Decline" action cannot end the call by itself: the socket — and
+    // therefore the whole call — belongs to this page. It used to only dismiss the
+    // notification, which is why declining from the shade looked like it worked
+    // while the caller kept ringing. `IncomingCallActionReceiver` now calls this
+    // through `evaluateJavascript` (see CallServicePlugin.kt), which works while the
+    // app is in the background, and this runs exactly the in-app Decline.
+    //
+    // Guarded on there actually being an incoming call for that channel, so a tap
+    // on a stale notification cannot end a call the user is in.
+    window.__e2eDeclineIncomingCall = function (dmChannelId) {
+        try {
+            if (!S.incomingCall) return false;
+            if (dmChannelId && S.incomingCall.dmChannelId && dmChannelId !== S.incomingCall.dmChannelId) return false;
+            declineDmCall();
+            return true;
+        } catch (e) {
+            console.warn('[box] decline from the notification failed:', e);
+            return false;
+        }
+    };
+
+    // Notification actions on the *ongoing* call notification (1.1): the Kotlin
+    // CallActionReceiver forwards Mute / Deafen / Hang up taps here through
+    // evaluateJavascript, which works while the app is backgrounded. Each
+    // action runs exactly the in-app button, so state — and the notification's
+    // own labels via updateCallState — stay single-sourced. Verb names only:
+    // nothing user-visible or E2EE crosses this path.
+    window.__e2eCallAction = function (action) {
+        try {
+            if (!S.connected) return false;
+            if (action === 'mute') toggleMute();
+            else if (action === 'deafen') toggleDeafen();
+            else if (action === 'hangup') leaveVoice();
+            else return false;
+            return true;
+        } catch (e) {
+            console.warn('[box] call action from the notification failed:', e);
+            return false;
+        }
+    };
+
+    // "Answer" tapped on the incoming-call ring (1.1) — same guards as the
+    // decline hook: a tap on a stale notification must not accept a call the
+    // user is no longer receiving.
+    window.__e2eAcceptIncomingCall = function (dmChannelId) {
+        try {
+            if (!S.incomingCall) return false;
+            if (dmChannelId && S.incomingCall.dmChannelId && dmChannelId !== S.incomingCall.dmChannelId) return false;
+            acceptDmCall();
+            return true;
+        } catch (e) {
+            console.warn('[box] answer from the notification failed:', e);
+            return false;
+        }
+    };
 
     // ------------------------------------------------------------------
     // Joining / leaving
@@ -1141,6 +1635,21 @@
         // Any path out of a room (leave, hangup, kick, replace) ends the call,
         // so release the foreground service here rather than only in leaveVoice.
         _boxCallService('stop');
+        // 6.2: the screen may sleep again once no call is up.
+        _boxKeepScreenOn(false);
+        // 1.6: no call, no held talk button.
+        S.pttOpen = false;
+        // 4.6: the tray must stop claiming there is a call.
+        _boxTrayState();
+        // 4.2: same for the mini window's status line.
+        _boxMiniStatePush();
+        // A native (Android) PiP window must not outlive the call it was showing:
+        // release it *before* the room's streams and tiles are torn down, or the
+        // window would be left displaying a frozen last frame.
+        if (_androidPipWrap) {
+            try { _pipInvoke('exitPip'); } catch (_) {}
+            try { _teardownAndroidPiP(); } catch (_) {}
+        }
         clearRingTimer();
         clearCalleeRingTimer();
         stopRingtone();
@@ -1300,6 +1809,13 @@
     // ------------------------------------------------------------------
     function effectiveNsMode() {
         var mode = S.settings.noiseSuppressionMode || 'rnnoise';
+        // 1.6: "only transmit while you speak" rides the energy gate that
+        // already exists in the RNNoise chain (RNNoise → gate → compressor),
+        // so nothing new runs on the audio thread — the same worklet, the same
+        // 16 ms RMS detector and the same 200 ms release ramp are reused, just
+        // selected regardless of which suppression flavour the user picked.
+        // 'browser'/'off' have no worklet to gate and are left alone.
+        if (S.settings.speakOnly && (mode === 'rnnoise' || mode === 'rnnoise-gate')) mode = 'rnnoise-gate';
         var needsWorklet = (mode === 'rnnoise' || mode === 'rnnoise-gate');
         if (needsWorklet && !(window.AudioWorkletNode && window.AudioContext)) {
             // No AudioWorklet support — fall back to the browser's built-in NS.
@@ -1575,7 +2091,8 @@
         // the cheapest way to cut encode cost + bitrate — the mesh-friendly
         // default is deliberately low to avoid decoder artifacts.
         var camH = S.settings.sendCameraRes || 360;
-        return navigator.mediaDevices.getUserMedia({ video: { width: { ideal: resW(camH) }, height: { ideal: camH }, frameRate: { ideal: 30, max: 30 }, facingMode: S.cameraFacing || 'user' }, audio: false })
+        var camFps = sendVideoFps();
+        return navigator.mediaDevices.getUserMedia({ video: { width: { ideal: resW(camH) }, height: { ideal: camH }, frameRate: { ideal: camFps, max: camFps }, facingMode: S.cameraFacing || 'user' }, audio: false })
             .then(function (stream) {
                 S.localStreams.camera = stream;
                 S.cameraOn = true;
@@ -1592,6 +2109,7 @@
                 renderPopup();
                 renderDmPanel();
                 updateSelfUI();
+                _boxSyncCallServiceTypes();
             })
             .catch(function (err) {
                 console.warn('Camera access denied:', err);
@@ -1607,6 +2125,7 @@
         }
         stopVideoRelay('camera');
         S.cameraOn = false;
+        _boxSyncCallServiceTypes();
         setCameraFlashOn(false);
         sendVoiceState();
         renderSelfPreview();
@@ -1617,20 +2136,49 @@
 
     function startScreen() {
         if (S.localStreams.screen) return Promise.resolve();
+        closeScreenShareSheet();
         // Cap capture so the mesh doesn't flood: screen shares are mostly
         // static content — 1080p @ 30fps is plenty, and every frame is AES-GCM
         // encrypted per-peer, so huge native-res/fps captures starve the
         // pipeline and produce decoder artifacts.
         var scrH = S.settings.sendScreenRes || 480;
+        var scrFps = sendVideoFps();
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            // ── Android WebView has no Screen Capture API ──────────────────
+            //
+            // `getDisplayMedia()` is a *Chrome* feature; the Android system
+            // WebView (which is what the box renders in) has never implemented
+            // it — `navigator.mediaDevices` exists (camera and mic work) but
+            // `getDisplayMedia` is simply undefined. That is exactly the "screen
+            // sharing is not supported on this device" the box used to show,
+            // and it is why Discord's Android app captures natively instead of
+            // through the WebView.
+            //
+            // So on Android we go through the native MediaProjection path: the
+            // Kotlin side shows the system picker, captures the display to a
+            // VirtualDisplay and streams JPEG frames back over a Tauri channel;
+            // we paint them onto a canvas and expose that canvas as a real
+            // MediaStream, so the rest of the pipeline (relay encode + encrypt,
+            // tiles, per-member volume) is completely unchanged.
+            return _startNativeScreenCapture(scrH, scrFps);
+        }
+        _screenDiag.path = 'browser';
+        _screenDiag.state = 'requested';
+        _screenDiag.probe = _screenProbe();
+        _screenDiag.blockedBy = null;
+        _screenDiag.lastError = null;
+        _screenDiag.pickerShown = true;
+        _screenDiag.startedAt = Date.now();
         return navigator.mediaDevices.getDisplayMedia({
             video: {
                 cursor: 'always',
-                // Cap capture at the configured SEND resolution — asking the
-                // screen capture for less than native res cuts encode cost and
-                // bitrate at the source (the mesh-friendly default is low).
+                // Cap capture at the configured SEND resolution AND frame rate —
+                // asking the screen capture for less than native res/fps cuts
+                // encode cost and bitrate at the source (the mesh-friendly
+                // default resolution is deliberately low).
                 width: { max: resW(scrH) },
                 height: { max: scrH },
-                frameRate: { ideal: 30, max: 30 },
+                frameRate: { ideal: scrFps, max: scrFps },
             },
             // Capture tab/system audio too (the Chrome picker shows the
             // "Share tab audio" checkbox). The remote side receives it as a
@@ -1638,46 +2186,540 @@
             // volume control (right-click the screen tile).
             audio: true,
         })
-            .then(function (stream) {
-                S.localStreams.screen = stream;
-                S.screenOn = true;
-                var svt = stream.getVideoTracks()[0];
-                if (svt) {
-                    try { svt.contentHint = 'detail'; } catch (_) {}
-                    svt.addEventListener('ended', function () {
-                        stopScreen();
+            .then(_onScreenStream)
+            .catch(function (err) {
+                _screenDiag.state = 'error';
+                _screenDiag.lastError = (err && err.name ? err.name + ': ' : '') + ((err && err.message) || 'unknown error');
+                console.warn('Screen share error:', err && err.name, err && err.message);
+                var msg = 'Screen sharing failed: ';
+                if (err && err.name === 'NotAllowedError') {
+                    msg += 'Permission denied.';
+                } else if (err && err.name === 'NotFoundError') {
+                    msg += 'No screen capture available on this device.';
+                } else if (err && err.name === 'AbortError') {
+                    msg += 'Cancelled.';
+                } else {
+                    msg += ((err && err.message) || 'Unknown error');
+                }
+                showToast(msg);
+            });
+    }
+
+    // Everything that has to happen once we own a screen MediaStream, no matter
+    // where it came from: the browser's getDisplayMedia picker, or the native
+    // Android capture (a canvas stream). Shared so the two paths cannot drift.
+    function _onScreenStream(stream) {
+        S.localStreams.screen = stream;
+        S.screenOn = true;
+        // Reaching here means a real stream exists, from either path — for the
+        // browser that is "the picker was answered and approved".
+        _screenDiag.state = 'capturing';
+        _boxSyncCallServiceTypes();
+        var svt = stream.getVideoTracks()[0];
+        if (svt) {
+            try { svt.contentHint = 'detail'; } catch (_) {}
+            svt.addEventListener('ended', function () {
+                stopScreen();
+            });
+        }
+        if (useVideoRelay('screen')) {
+            // Server voice channel: relay screen video via WebSocket.
+            // Screen audio is relayed too if audio relay is active,
+            // otherwise it stays on WebRTC mesh.
+            startVideoRelay(stream, 'screen');
+            if (_audioRelayTimer) {
+                startScreenAudioRelay();
+            } else {
+                // Add audio tracks to peers (audio is still on mesh)
+                var audioTracks = stream.getAudioTracks();
+                for (var uid in S.peers) {
+                    var pc = S.peers[uid];
+                    audioTracks.forEach(function (track) {
+                        try { pc.addTrack(track, stream); } catch (_) {}
                     });
                 }
-                if (useVideoRelay('screen')) {
-                    // Server voice channel: relay screen video via WebSocket.
-                    // Screen audio is relayed too if audio relay is active,
-                    // otherwise it stays on WebRTC mesh.
-                    startVideoRelay(stream, 'screen');
-                    if (_audioRelayTimer) {
-                        startScreenAudioRelay();
-                    } else {
-                        // Add audio tracks to peers (audio is still on mesh)
-                        var audioTracks = stream.getAudioTracks();
-                        for (var uid in S.peers) {
-                            var pc = S.peers[uid];
-                            audioTracks.forEach(function (track) {
-                                try { pc.addTrack(track, stream); } catch (_) {}
-                            });
-                        }
-                    }
-                } else {
-                    addLocalTracksToAllPeers();
+            }
+        } else {
+            addLocalTracksToAllPeers();
+        }
+        sendVoiceState();
+        renderSelfPreview();
+        renderPopup();
+        renderDmPanel();
+        updateSelfUI();
+    }
+
+    // ── Native (Android) screen capture ────────────────────────────────
+    //
+    // The Kotlin half (plugins/call-service → ScreenCapture.kt) asks for the
+    // system MediaProjection permission, mirrors the display into a
+    // VirtualDisplay and pushes JPEG frames over a Tauri *channel* (the one
+    // streaming primitive the remote page is allowed to use — app commands are
+    // ACL-denied there, plugin commands are not). We paint each frame onto a
+    // canvas and hand that canvas out as a MediaStream, so every downstream
+    // consumer sees an ordinary screen stream.
+    //
+    // Nothing here runs outside the Android box: a plain browser (and the
+    // desktop box) has getDisplayMedia and never reaches this function.
+    var _nativeScreen = null; // { canvas, ctx, stream, track, stop }
+
+    // What happened during the last screen-share attempt, surfaced by the
+    // in-app diagnostics panel (Settings → Voice → Advanced).
+    //
+    // Nothing in the capture path branches on this — it is written and never
+    // read — so it cannot change behaviour. It exists because a phone has no
+    // console: without it, the only way to learn whether the system picker
+    // appeared, whether frames arrived, or how many were dropped is adb, which
+    // is exactly the loop this replaces.
+    var _screenDiag = {
+        path: null,           // 'browser' | 'native' — which capture path ran
+        state: 'idle',        // idle | requested | capturing | stopped | error
+        blockedBy: null,      // set when the native path was never attempted
+        probe: null,          // the capability probe at attempt time
+        pickerShown: false,   // the system MediaProjection dialog was launched
+        frames: 0,            // frames pushed up from the native capture
+        decoded: 0,           // ... painted onto the canvas
+        dropped: 0,           // ... superseded before they could be decoded
+        bytes: 0,             // total JPEG payload received
+        w: 0, h: 0, fps: 0,
+        startedAt: 0,
+        lastFrameAt: 0,
+        lastError: null,
+        // App audio (Android). "off" is a choice, "error" is an answer from
+        // the device, and they must not look alike when read off a phone.
+        audioState: 'off',    // off | starting | ready | error
+        audioRate: 0,
+        audioFrames: 0,
+        audioBytes: 0,
+        audioDropped: 0,
+        audioError: null,
+    };
+
+    // Everything the native path needs, observed rather than assumed. Each flag
+    // is kept separately because they fail for different reasons, and "screen
+    // sharing is not supported" is only true for one of them.
+    //
+    // `isAndroid` is deliberately NOT part of the decision to try. The user
+    // agent is a hint about which platform we are on, never evidence that the
+    // bridge works — and making it a *requirement* is what turned one missing
+    // flag into a flat refusal on a phone that had the bridge the whole time.
+    // The attempt is made whenever the bridge is present; a rejection from the
+    // native side is then reported with its own message.
+    function _screenProbe() {
+        var tauri = window.__TAURI__;
+        var core = tauri && tauri.core;
+        return {
+            hasTauri: !!tauri,
+            hasInvoke: !!(core && typeof core.invoke === 'function'),
+            hasChannel: !!(core && typeof core.Channel === 'function'),
+            isAndroid: /Android/i.test(navigator.userAgent || ''),
+            hasGetDisplayMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia),
+        };
+    }
+
+    function _boxNativeScreenSupported() {
+        var p = _screenProbe();
+        return p.hasInvoke && p.hasChannel;
+    }
+
+    function getScreenDiag() {
+        return JSON.parse(JSON.stringify(_screenDiag));
+    }
+
+    function _startNativeScreenCapture(scrH, scrFps) {
+        var probe = _screenProbe();
+        _screenDiag.path = 'native';
+        _screenDiag.state = 'requested';
+        _screenDiag.probe = probe;
+        _screenDiag.blockedBy = null;
+        _screenDiag.lastError = null;
+        _screenDiag.pickerShown = false;
+        _screenDiag.frames = 0;
+        _screenDiag.decoded = 0;
+        _screenDiag.dropped = 0;
+        _screenDiag.bytes = 0;
+        _screenDiag.w = 0;
+        _screenDiag.h = 0;
+        _screenDiag.fps = 0;
+        _screenDiag.startedAt = Date.now();
+        _screenDiag.lastFrameAt = 0;
+
+        if (!_boxNativeScreenSupported()) {
+            // Two very different failures used to wear the same words in the
+            // UI, so they are kept apart here: "this page has no bridge at all"
+            // (a plain browser, or a box predating native capture) genuinely is
+            // unsupported, while "the bridge exists but is incomplete" is a
+            // build problem and worth naming.
+            _screenDiag.state = 'error';
+            _screenDiag.blockedBy = probe.hasTauri
+                ? 'the native bridge is present but incomplete (invoke=' + probe.hasInvoke + ', Channel=' + probe.hasChannel + ')'
+                : 'no native bridge in this page (a plain browser, or a box older than native capture)';
+            showToast('Screen sharing is not supported on this device.');
+            return Promise.resolve();
+        }
+        var tauri = window.__TAURI__;
+        var canvas = document.createElement('canvas');
+        var ctx = canvas.getContext('2d');
+        var pending = [];
+        var attached = false;
+        var stopped = false;
+        var state = { canvas: canvas, ctx: ctx, stream: null, track: null };
+        _nativeScreen = state;
+
+        // App audio is prepared BEFORE the picker: the AudioContext has to be
+        // created while the click that opened the sheet still counts as a user
+        // gesture (Chrome starts one created outside a gesture suspended), and
+        // the worklet module it needs loads asynchronously. Whether it is
+        // wanted is the sheet's answer, persisted in S.settings.
+        var wantAudio = S.settings.shareScreenAudio !== false;
+        _screenDiag.audioState = wantAudio ? 'starting' : 'off';
+        _screenDiag.audioRate = 0;
+        _screenDiag.audioFrames = 0;
+        _screenDiag.audioBytes = 0;
+        _screenDiag.audioDropped = 0;
+        _screenDiag.audioError = null;
+        if (wantAudio) _startNativeScreenAudio();
+
+        // Android needs the mediaProjection foreground-service type to be
+        // claimed *before* the projection starts (API 34+ refuses otherwise),
+        // and `_boxCallMediaTypes()` reads S.screenOn — so claim it first and
+        // roll it back if the user cancels the picker.
+        S.screenOn = true;
+        _boxSyncCallServiceTypes();
+
+        var ch = new tauri.core.Channel();
+        ch.onmessage = function (msg) {
+            if (stopped || !msg) return;
+            if (msg.type === 'error') {
+                _screenDiag.state = 'error';
+                _screenDiag.lastError = msg.message || 'capture failed';
+                _abortNativeScreen(msg.message || 'capture failed');
+                return;
+            }
+            if (msg.type === 'started') {
+                // The user approved the picker and the native side owns the
+                // display. Frames follow from here.
+                _screenDiag.state = 'capturing';
+                _screenDiag.w = msg.w || 0;
+                _screenDiag.h = msg.h || 0;
+                _screenDiag.fps = msg.fps || 10;
+                return;
+            }
+            if (msg.type === 'audioStarted') {
+                // The native side has the AudioRecord running; PCM follows.
+                _screenDiag.audioState = 'ready';
+                _screenDiag.audioRate = msg.rate || 0;
+                return;
+            }
+            if (msg.type === 'audioError') {
+                // Never fatal to the share: Android (or the app being streamed)
+                // refused the audio. Video keeps running and the reason is
+                // readable in the diagnostics panel.
+                _screenDiag.audioState = 'error';
+                _screenDiag.audioError = msg.message || 'audio capture failed';
+                console.warn('Screen share audio unavailable:', _screenDiag.audioError);
+                // Drop the audio pipeline with it. The native side reports this
+                // from `begin()` — before any frame, so before the stream is
+                // handed over — and a track that will only ever be silence must
+                // not be attached: it would make peers show an app-audio volume
+                // control for audio that does not exist.
+                if (_nativeScreenAudio && _nativeScreenAudio.track && state.stream) {
+                    try { state.stream.removeTrack(_nativeScreenAudio.track); } catch (_) {}
                 }
-                sendVoiceState();
-                renderSelfPreview();
-                renderPopup();
-                renderDmPanel();
-                updateSelfUI();
+                _stopNativeScreenAudio();
+                return;
+            }
+            if (msg.type === 'audio') {
+                if (msg.pcm) _pushNativeScreenAudio(msg.pcm);
+                return;
+            }
+            if (msg.type === 'stopped') {
+                // The user ended the share from the system "Stop" chip. The
+                // page used to ignore this entirely, so it went on believing it
+                // was still sharing (and kept its tile) until something else
+                // tore the capture down.
+                _screenDiag.state = 'stopped';
+                // The native side has already released the projection — drop our
+                // handle so stopScreen() does not ask it to stop a second time.
+                _nativeScreen = null;
+                stopScreen();
+                return;
+            }
+            if (msg.type !== 'frame' || !msg.jpeg) return;
+            _screenDiag.frames++;
+            _screenDiag.bytes += msg.jpeg.length;
+            _screenDiag.lastFrameAt = Date.now();
+            pending.push(msg);
+            // Decode at most one frame at a time: a burst of base64 payloads
+            // queued as separate Images would decode out of order and waste
+            // memory. Keeping only the newest frame also means a slow decoder
+            // naturally drops stale frames instead of falling behind.
+            if (pending.length > 1) {
+                _screenDiag.dropped += pending.length - 1;
+                pending.splice(0, pending.length - 1);
+            }
+            _drainNativeFrames();
+        };
+
+        function _abortNativeScreen(why) {
+            stopped = true;
+            _nativeScreen = null;
+            // Cancelling the picker (or a failed start) leaves an audio graph
+            // with nothing feeding it — close it here too, not only in
+            // stopScreen(), which an abort never reaches.
+            _stopNativeScreenAudio();
+            if (_screenDiag.state !== 'stopped') {
+                _screenDiag.state = 'error';
+                _screenDiag.lastError = why || 'capture failed';
+            }
+            S.screenOn = false;
+            _boxSyncCallServiceTypes();
+            // Cancelling the system picker is a normal choice, not a failure —
+            // saying "failed" for it reads like a bug.
+            if (/denied|cancel/i.test(String(why))) showToast('Screen sharing cancelled.');
+            else showToast('Screen share failed: ' + why);
+            try { tauri.core.invoke('plugin:call-service|stopScreenCapture'); } catch (_) {}
+        }
+
+        var decoding = false;
+        function _drainNativeFrames() {
+            if (decoding || !pending.length) return;
+            var frame = pending.pop();
+            pending.length = 0;
+            decoding = true;
+            var img = new Image();
+            img.onload = function () {
+                decoding = false;
+                if (stopped) return;
+                _screenDiag.decoded++;
+                var w = frame.w || img.naturalWidth;
+                var h = frame.h || img.naturalHeight;
+                if (canvas.width !== w || canvas.height !== h) {
+                    canvas.width = w;
+                    canvas.height = h;
+                }
+                try {
+                    ctx.drawImage(img, 0, 0, w, h);
+                } catch (_) { /* ignore a torn frame */ }
+                if (!attached) {
+                    attached = true;
+                    _attachCanvasStream();
+                } else if (state.track && state.track.requestFrame) {
+                    // captureStream(0) only emits on an explicit requestFrame(),
+                    // which keeps one captured frame -> exactly one relayed frame.
+                    try { state.track.requestFrame(); } catch (_) {}
+                }
+                _drainNativeFrames();
+            };
+            img.onerror = function () {
+                decoding = false;
+                _drainNativeFrames();
+            };
+            img.src = 'data:image/jpeg;base64,' + frame.jpeg;
+        }
+
+        function _attachCanvasStream() {
+            if (stopped) return;
+            var stream;
+            try {
+                stream = canvas.captureStream(0);
+            } catch (_) {
+                stream = null;
+            }
+            if (!stream) {
+                _abortNativeScreen('this device cannot use the captured screen');
+                return;
+            }
+            state.stream = stream;
+            state.track = stream.getVideoTracks()[0] || null;
+            if (state.track && state.track.requestFrame) {
+                try { state.track.requestFrame(); } catch (_) {}
+            }
+            // App audio has to be ON the stream before it is handed over: the
+            // pipeline reads `getAudioTracks()` once, when it chooses between
+            // the relay and the mesh, so a track added later would be silently
+            // dropped (and the share would stay mute until it was restarted).
+            // The worklet module load is async, hence the wait — with a
+            // ceiling, because a slow or failed load must cost nothing but the
+            // audio.
+            var ready = _nativeScreenAudioPromise;
+            if (!ready) { _handOverCanvasStream(stream); return; }
+            var settled = false;
+            var hand = function () {
+                if (settled) return;
+                settled = true;
+                if (stopped) return;
+                var track = _nativeScreenAudio && _nativeScreenAudio.track;
+                if (track) { try { stream.addTrack(track); } catch (_) {} }
+                _handOverCanvasStream(stream);
+            };
+            setTimeout(hand, 1500);
+            ready.then(hand, hand);
+        }
+
+        // Only now does the stream reach the shared pipeline: it is a real
+        // MediaStream, so the relay encoder, tiles and per-member volume all
+        // behave exactly as they do for a browser share.
+        function _handOverCanvasStream(stream) {
+            if (stopped) return;
+            _onScreenStream(stream);
+        }
+
+        // From here the permission dialog is the native side's to show; record
+        // that we asked, because "never shown" and "shown and refused" are
+        // different problems with different fixes.
+        _screenDiag.pickerShown = true;
+        // Apply the foreground-service types and WAIT for that to land before
+        // opening the picker. Without this the projection can be created before
+        // the `mediaProjection` type is in place, which API 34+ answers with a
+        // SecurityException — i.e. a share that fails for a reason that looks
+        // nothing like the cause.
+        return Promise.resolve(_boxSyncCallServiceTypes())
+            .then(function () {
+                return tauri.core.invoke('plugin:call-service|startScreenCapture', {
+                    onFrame: ch,
+                    maxHeight: scrH,
+                    // The same Settings frame rate every other capture uses.
+                    fps: scrFps || sendVideoFps(),
+                    // The sheet's "Share app audio" answer. Older pages that do
+                    // not send it get video only — see ScreenCaptureArgs.
+                    withAudio: wantAudio,
+                });
             })
-            .catch(function (err) {
-                console.warn('Screen share denied:', err);
-                showToast('Screen sharing was denied.');
+            .catch(function (e) {
+                _abortNativeScreen((e && e.message) || String(e));
             });
+    }
+
+    // ── App audio: native PCM → a real audio track on the screen stream ──
+    //
+    // The Kotlin side mirrors the device's playback into 20 ms PCM16 chunks and
+    // pushes them over the same channel the video frames use. They are fed
+    // through the relay's existing playback worklet into a
+    // MediaStreamAudioDestinationNode, and that track is added to the canvas
+    // stream — so the result is exactly the artifact a desktop share produces
+    // for tab audio, and nothing downstream (relay capture, mesh senders,
+    // per-member volume) needs to know where it came from.
+    var _nativeScreenAudio = null;      // { ctx, node, dest, track, sab, int, float }
+    var _nativeScreenAudioPromise = null;
+
+    function _startNativeScreenAudio() {
+        if (_nativeScreenAudioPromise) return _nativeScreenAudioPromise;
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        var ctx = null;
+        // 48 kHz on purpose: the PCM arrives at 48 kHz, and a context at the
+        // device's own rate (44.1 kHz on some hardware) would play all of it at
+        // the wrong speed — audibly detuned, which reads as a broken feature
+        // rather than as a resampling detail.
+        try { ctx = new Ctx({ sampleRate: 48000 }); } catch (_) { try { ctx = new Ctx(); } catch (_) { ctx = null; } }
+        if (!ctx) {
+            _screenDiag.audioState = 'error';
+            _screenDiag.audioError = 'no AudioContext on this device';
+            return null;
+        }
+        _nativeScreenAudio = { ctx: ctx, node: null, dest: null, track: null, sab: null, int: null, float: null };
+        _nativeScreenAudioPromise = ctx.audioWorklet.addModule('relay-audio-processor.js')
+            .then(function () {
+                var opts = {};
+                if (typeof SharedArrayBuffer !== 'undefined') {
+                    // The same lock-free ring the relay playback uses: the audio
+                    // thread pulls samples out, this one only moves them in.
+                    var sab = new SharedArrayBuffer(8 + 48000 * 4);
+                    _nativeScreenAudio.sab = sab;
+                    _nativeScreenAudio.int = new Int32Array(sab);
+                    _nativeScreenAudio.float = new Float32Array(sab, 8);
+                    Atomics.store(_nativeScreenAudio.int, 0, 0);
+                    Atomics.store(_nativeScreenAudio.int, 1, 0);
+                    opts.processorOptions = { sharedBuffer: sab };
+                }
+                var node = new AudioWorkletNode(ctx, 'relay-audio-processor', opts);
+                var dest = ctx.createMediaStreamDestination();
+                node.connect(dest);
+                _nativeScreenAudio.node = node;
+                _nativeScreenAudio.dest = dest;
+                _nativeScreenAudio.track = dest.stream.getAudioTracks()[0] || null;
+                if (!_nativeScreenAudio.track) throw new Error('the audio pipeline produced no track');
+                if (ctx.state === 'suspended') { try { ctx.resume(); } catch (_) {} }
+                return _nativeScreenAudio.track;
+            })
+            .catch(function (e) {
+                _screenDiag.audioState = 'error';
+                _screenDiag.audioError = (e && e.message) || 'the screen-audio pipeline did not load';
+                console.warn('Screen share audio unavailable:', _screenDiag.audioError);
+                _stopNativeScreenAudio();
+                return null;
+            });
+        return _nativeScreenAudioPromise;
+    }
+
+    // One PCM16 chunk (base64, little-endian, mono) from the native capture.
+    function _pushNativeScreenAudio(b64) {
+        var a = _nativeScreenAudio;
+        if (!a) return;
+        var i16;
+        try { i16 = new Int16Array(E2ECrypto.base64ToArrayBuffer(b64)); } catch (_) { return; }
+        if (!i16.length) return;
+        _screenDiag.audioFrames++;
+        _screenDiag.audioBytes += i16.length * 2;
+        if (a.int && a.float) {
+            var ringLen = a.float.length;
+            var writePos = Atomics.load(a.int, 0);
+            var readPos = Atomics.load(a.int, 1);
+            var free = ringLen - ((writePos - readPos + ringLen) % ringLen) - 1;
+            if (i16.length > free) {
+                // The consumer stalled (or the projection is silent and the
+                // ring simply filled): drop this chunk rather than block the
+                // channel handler. A dropped chunk is a click, a stalled one is
+                // a growing delay.
+                _screenDiag.audioDropped += i16.length;
+                return;
+            }
+            for (var i = 0; i < i16.length; i++) a.float[(writePos + i) % ringLen] = i16[i] / 32768;
+            Atomics.store(a.int, 0, (writePos + i16.length) % ringLen);
+            return;
+        }
+        if (a.node) {
+            // No SharedArrayBuffer (no cross-origin isolation): the worklet has
+            // a postMessage ring for exactly this case.
+            var f = new Float32Array(i16.length);
+            for (var j = 0; j < i16.length; j++) f[j] = i16[j] / 32768;
+            try { a.node.port.postMessage({ samples: f }); } catch (_) {}
+        }
+    }
+
+    function _stopNativeScreenAudio() {
+        _nativeScreenAudioPromise = null;
+        var a = _nativeScreenAudio;
+        _nativeScreenAudio = null;
+        if (!a) return;
+        try {
+            if (a.node) {
+                try { a.node.port.postMessage({ type: 'stop' }); } catch (_) {}
+                a.node.disconnect();
+            }
+        } catch (_) {}
+        try { if (a.dest) a.dest.disconnect(); } catch (_) {}
+        try { if (a.track) a.track.stop(); } catch (_) {}
+        // The context is private to this share (see _startNativeScreenAudio),
+        // so closing it cannot disturb the mic/relay graph.
+        try { if (a.ctx && a.ctx.close) a.ctx.close(); } catch (_) {}
+    }
+
+    function _stopNativeScreenCapture() {
+        _stopNativeScreenAudio();
+        if (!_nativeScreen) return;
+        _nativeScreen = null;
+        if (_screenDiag.state === 'capturing' || _screenDiag.state === 'requested') {
+            _screenDiag.state = 'stopped';
+        }
+        var tauri = window.__TAURI__;
+        if (tauri && tauri.core && tauri.core.invoke) {
+            try { tauri.core.invoke('plugin:call-service|stopScreenCapture'); } catch (_) {}
+        }
+        if (S.screenOn) {
+            S.screenOn = false;
+            _boxSyncCallServiceTypes();
+        }
     }
 
     function stopScreen() {
@@ -1686,9 +2728,11 @@
             removeTrackFromAllPeers('screen');
             S.localStreams.screen = null;
         }
+        _stopNativeScreenCapture();
         stopVideoRelay('screen');
         stopScreenAudioRelay();
         S.screenOn = false;
+        _boxSyncCallServiceTypes();
         sendVoiceState();
         renderSelfPreview();
         renderPopup();
@@ -2147,6 +3191,9 @@
         tuneFeedSenders(pc, uid);
         tuneAudioSenders(pc, uid);
         tuneVideoSenders(pc, uid);
+        // A peer that joins while we are already sharing video gets the same
+        // early keyframe kick as a feed that was started after the peer existed.
+        kickVideoKeyframes();
         return pc;
     }
 
@@ -2171,18 +3218,22 @@
             try {
                 var sender = pc.getSenders().find(function (s) { return s.track === track; });
                 if (sender && sender.getParameters) {
-                    sender.getParameters().then(function (params) {
-                        if (params.encodings && params.encodings[0]) {
-                            params.encodings[0].networkPriority = 'high';
-                            // Apply audio bitrate based on send quality
-                            if (track.kind === 'audio') {
-                                var sq = (S.settings && S.settings.sendAudioQuality) || 'medium';
-                                var audioBitrate = { low: 16000, medium: 32000, high: 64000, ultra: 128000 }[sq] || 32000;
-                                params.encodings[0].maxBitrate = audioBitrate;
-                            }
-                            sender.setParameters(params);
+                    // getParameters() is SYNCHRONOUS (RTCSendParameters, not a
+                    // promise). The `.then(...)` that used to wrap this threw on
+                    // its result — and the surrounding try/catch swallowed it —
+                    // so a freshly added sender never actually got its priority
+                    // or audio bitrate until the per-peer tuners ran.
+                    var params = sender.getParameters();
+                    if (params.encodings && params.encodings[0]) {
+                        params.encodings[0].networkPriority = 'high';
+                        // Apply audio bitrate based on send quality
+                        if (track.kind === 'audio') {
+                            var sq = (S.settings && S.settings.sendAudioQuality) || 'medium';
+                            var audioBitrate = { low: 16000, medium: 32000, high: 64000, ultra: 128000 }[sq] || 32000;
+                            params.encodings[0].maxBitrate = audioBitrate;
                         }
-                    }).catch(function () {});
+                        sender.setParameters(params).catch(function () {});
+                    }
                 }
             } catch (_) {}
         }
@@ -2225,6 +3276,10 @@
                 setSenderPriority(sat);
             }
         }
+        // 1.6: a track added for a NEW peer starts enabled — apply the
+        // hold-to-talk gate to it too, or a late joiner would hear the mic
+        // while the button is up.
+        applyPttGate();
     }
 
     function addLocalTracksToAllPeers() {
@@ -2235,6 +3290,37 @@
             tuneAudioSenders(S.peers[uid], uid);
             tuneVideoSenders(S.peers[uid], uid);
         }
+        kickVideoKeyframes();
+    }
+
+    // Ask our own video encoders for a keyframe right now, a few times over the
+    // next second.
+    //
+    // Why this exists: the E2EE send transform is attached in the same tick the
+    // track is added, and a receiver only attaches ITS decrypt transform once
+    // the new m-line reaches it. The frames encoded in between are dropped by
+    // that receiver (a raw frame is "not our format"; an encrypted one cannot be
+    // opened without the transform), and the opening keyframe is usually one of
+    // them — so the peer's tile stays black until the next keyframe shows up.
+    // The worker's periodic timer does eventually cover it, which is exactly why
+    // the symptom is "black for a while" and why toggling the feed off and on
+    // "fixes" it (the second time the transforms already exist). Re-kicking
+    // turns the wait into the first frame or two.
+    // `force` skips the "are we sending video?" gate: a caller that has just
+    // attached a REMOTE video decrypt transform is asking the PEER's encoder for
+    // a keyframe, which has nothing to do with what we are sending.
+    function kickVideoKeyframes(force) {
+        if (!e2eeWorker || !S.connected) return;
+        if (!force) {
+            var sendingVideo = (S.cameraOn && S.localStreams.camera && !useVideoRelay('camera'))
+                || (S.screenOn && S.localStreams.screen && !useVideoRelay('screen'));
+            if (!sendingVideo) return;
+        }
+        [0, 400, 1200].forEach(function (ms) {
+            setTimeout(function () {
+                try { e2eeWorker.postMessage({ type: 'generate-keyframes' }); } catch (_) {}
+            }, ms);
+        });
     }
 
     // Cap video send bitrate so screen shares / cameras don't saturate the
@@ -2272,7 +3358,7 @@
                     if (!params.encodings || params.encodings.length === 0) return;
                     params.encodings.forEach(function (enc) {
                         enc.maxBitrate = maxBitrate;
-                        enc.maxFramerate = 30;
+                        enc.maxFramerate = sendVideoFps();
                         // scaleResolutionDownBy is per-encoding, so each peer
                         // gets its own resolution in the mesh ("what I send to
                         // that person"). Scale DOWN only — never upscale.
@@ -2474,6 +3560,16 @@
             // replacement, silently killing that direction (one-sided audio).
             if (receiver.transform) return true;
             receiver.transform = new RTCRtpScriptTransform(e2eeWorker, { operation: 'decrypt', key: S.roomKeyB64 });
+            // We just started decrypting a stream that was already flowing: the
+            // sender's opening keyframe was encoded before this transform
+            // existed (so it reached our decoder as opaque bytes) and every
+            // delta frame that follows decrypts but cannot be decoded — the tile
+            // sits black until the sender happens to emit the next keyframe.
+            // Ask for one now. generateKeyFrame() on a RECEIVER transform becomes
+            // a keyframe request to the REMOTE sender (RTCP), so this recovers in
+            // one round trip and is the receiving half of kickVideoKeyframes().
+            // Video only: audio has no keyframes.
+            if (receiver.track && receiver.track.kind === 'video') kickVideoKeyframes();
             return true;
         } catch (_) {
             return false;
@@ -2751,6 +3847,7 @@
     }
 
     function removeRemoteAudioEls(uid) {
+        if (window.__captions && window.__captions.detach) window.__captions.detach(uid);
         var els = S.remoteAudioEls[uid];
         if (els) {
             els.forEach(function (el) {
@@ -2814,10 +3911,20 @@
             var stream = S.remoteStreams[uid].audio;
             var els = S.remoteAudioEls[uid];
             if (!els) {
+                // removeRemoteAudioEls() also drops this member's caption tap
+                // (captions.detach) — that is the teardown half. It MUST run
+                // before the attach below, never after: attaching first and
+                // then resetting the elements detached the just-registered
+                // speaker, so in a real call captions had nobody attached and
+                // produced nothing at all (the synthetic feed in
+                // tests/captions-local.spec.ts never exercised this order).
                 removeRemoteAudioEls(uid);
                 S.remoteAudioEls[uid] = [];
                 els = S.remoteAudioEls[uid];
             }
+            // Captions listen to this same decrypted stream (their own detached
+            // AudioContext tap; it never touches the playback path).
+            if (window.__captions && window.__captions.attach) window.__captions.attach(uid, stream);
             // Refresh srcObject IN PLACE only when the track actually changed
             // (renegotiation re-fires ontrack with the same track) — setting a
             // new srcObject restarts element playback and causes a volume dip.
@@ -2882,6 +3989,9 @@
         });
     }
     setInterval(audioElementHealthSweep, 2000);
+    // 1.3: slow re-apply for elements recreated while a choice is active
+    // (join/rejoin) — a no-op when the sink already matches.
+    setInterval(function () { if (S.audioOutputId) applySinkToAll(); }, 2000);
 
     function setMemberVolume(uid, pct) {
         try { localStorage.setItem('voice_volume_' + uid, String(pct)); } catch (_) {}
@@ -3000,6 +4110,11 @@
     // Signaling handling
     // ------------------------------------------------------------------
     function handleSignal(fromUid, signal) {
+        // 1.7 (2026-09 rewrite): captions are local-only, so a `caption` signal is
+        // no longer produced — and one arriving from an older client is ignored
+        // rather than displayed, because a transcript someone else pushes into
+        // this UI is not something this app shows any more.
+        if (signal.type === 'caption') return;
         var pc = S.peers[fromUid];
         if (!pc) {
             // A peer we haven't created yet — create it (covers late-joining
@@ -3268,7 +4383,20 @@
         S.deafened = S.forceDeafened;
         S.connected = true;
         // Keep the call alive if the phone screen goes off.
-        _boxCallService('start', S.channelName || (S.roomType === 'dm' ? 'Direct call' : 'Voice call'));
+        // F1: the label is sanitized inside _boxCallService — S.channelName (a
+        // decrypted E2EE name) must never reach the Android notification.
+        _boxCallService('start');
+        // Initial labels for the just-started service (later changes flow
+        // through sendVoiceState / the sync paths below).
+        _boxCallState();
+        // 6.1/6.2 call comfort: hold the screen on for the call, and ask for
+        // the battery-optimization exemption (once per 30 days) so Doze can't
+        // end it minutes in.
+        _boxKeepScreenOn(true);
+        _boxBatteryPrompt();
+        // 1.6: hold-to-talk starts closed — the user must press to be heard.
+        S.pttOpen = false;
+        applyPttGate();
         if (S.roomType === 'dm') {
             S.dmCallActive = true;
             S.incomingCall = null;
@@ -3589,6 +4717,9 @@
             S.muted = !!member.muted;
             S.deafened = !!member.deafened;
             updateSelfUI();
+            // The server echoed our own state (or force-mute/deafen landed):
+            // the notification labels must follow it too.
+            _boxCallState();
             }
         if (mediaChanged) {
             // The state broadcast may have arrived AFTER the video tracks
@@ -3847,6 +4978,7 @@
             S.muted = !!data.muted || S.forceMuted;
             var _wasDeafened = S.deafened;
             S.deafened = !!data.deafened;
+            _boxCallState();
             // Server mute/deafen control: a transition into deafen silences the
             // soundboard, and undeafening resumes suppressed clips mid-way.
             if (S.deafened && !_wasDeafened) {
@@ -4278,6 +5410,17 @@
         notifyWaitingChanged();
         // Play the user's custom ringtone (loops until answered / 30s timeout).
         playRingtone(true);
+        // ...but the ringer mode may have changed while we were backgrounded (a
+        // phone can be muted at any moment, and the cached profile is only as
+        // fresh as the last time we looked). Re-read it and honour the answer:
+        // starting the ringtone and silencing it a moment later is a far better
+        // failure than ringing out loud on a muted phone. The native notification
+        // has already made the same decision from the same state.
+        _boxReadAudioProfile().then(function () {
+            if (!S.incomingCall) return;
+            if (!_soundAllowed()) stopRingtone();
+            else if (!_hapticAllowed()) stopRingHapticTicker();
+        });
         // A genuine new ring just started (all early-return guards passed) —
         // buzz so a call on silent mode is noticed before the ring times out,
         // then keep buzzing once per ringtone cycle until it's answered or
@@ -4544,6 +5687,64 @@
         sendVoiceState();
         updateSelfUI();
         playSound(S.muted ? 'mute' : 'unmute');
+        _boxCallState();
+    }
+
+    // --- Hold-to-talk (1.6, FEATURE_PLAN.md) ---------------------------
+    //
+    // Push-to-talk is a GATE, not a mute. The mic keeps running (no
+    // getUserMedia round-trip per press — that costs 150-300 ms and eats the
+    // first syllable) and only the OUTGOING track is disabled while the button
+    // is up, so peers receive digital silence. `track.enabled = false` is the
+    // platform's own mechanism: WebRTC stops sending the signal (and, with
+    // DTX, the packets) without touching local monitoring, the speaking
+    // detector's analyser, or the E2EE send transform.
+    function _pttOutboundTrack() {
+        if (S.localStreams.processedMic) {
+            var pt = S.localStreams.processedMic.getAudioTracks()[0];
+            if (pt) return pt;
+        }
+        if (S.localStreams.mic) return S.localStreams.mic.getAudioTracks()[0] || null;
+        return null;
+    }
+
+    /** May the mic transmit right now? Pure, so the gate and its tests agree. */
+    function pttGateOpen() {
+        if (!S.settings.holdToTalk) return true;
+        return !!S.pttOpen;
+    }
+
+    /** Push the gate onto the live outbound track. Safe to call any time. */
+    function applyPttGate() {
+        var t = _pttOutboundTrack();
+        if (!t) return;
+        try { t.enabled = pttGateOpen(); } catch (_) {}
+    }
+
+    /**
+     * Hold-to-talk press/release. Server-mute wins (an admin mute cannot be
+     * undone by holding a button — same rule as toggleMute), and nothing
+     * happens at all unless the user turned hold-to-talk on.
+     */
+    function setPttOpen(on) {
+        if (!S.settings.holdToTalk) return;
+        if (on && S.forceMuted) {
+            showToast('You are server-muted and cannot unmute.');
+            return;
+        }
+        if (!!S.pttOpen === !!on) return;
+        S.pttOpen = !!on;
+        applyPttGate();
+        updateSelfUI();
+        renderBar();
+        // The speaking glow has to follow what peers can actually hear: a
+        // closed gate that still reports "speaking" would light up remote
+        // member chips with no audio behind them.
+        if (!on && S.speaking) {
+            S.speaking = false;
+            sendVoiceState();
+            updateSpeakingUI();
+        }
     }
 
     // --- Picture-in-Picture ---
@@ -4557,21 +5758,286 @@
     // so you can choose which member/stream to pop out (and switch between
     // them). Clicking it again while a PiP window is open closes it.
     function togglePiP(anchor) {
-        if (_pipActive) { stopPiP(); return; }
+        // A native (Android) session is a *lifted tile*, not a canvas session,
+        // so `_pipActive` alone cannot tell us there is something to close.
+        if (_androidPipWrap || _pipActive) { stopPiP(); return; }
         openPipMenu(anchor);
     }
 
     function stopPiP() {
+        var wasNative = !!_androidPipWrap;
         _pipActive = false;
         _pipUid = null;
         _pipKind = null;
+        if (wasNative) {
+            // Leaving PiP has no public API (see Pip.kt): ask the native side to
+            // bring the task back to the front and let the poll below decide when
+            // the window is really gone. Tearing the tile down here instead would
+            // leave the PiP window showing a stripped-out app if the platform
+            // ignored the request.
+            _pipInvoke('exitPip').catch(function () {});
+            return;
+        }
         try { document.exitPictureInPicture().catch(function () {}); } catch (_) {}
         _cleanupCanvasPiP();
+    }
+
+    // --- Picture-in-Picture, natively (Android) -----------------------------
+    //
+    // The Android system WebView implements neither `document`.
+    // `pictureInPictureEnabled` nor `HTMLVideoElement.requestPictureInPicture()`
+    // (caniwebview lists the feature as unsupported in WebView on every version;
+    // Chrome-for-Android got it in 105, but that is a different embedding), so
+    // every desktop path above is unreachable on a phone and the PiP button used
+    // to answer "PiP not supported in this browser".
+    //
+    // Android's own answer is *activity* PiP: the system shrinks the whole window
+    // into a small always-on-top one. Deciding what that window *shows* is our
+    // job, and it is done with plumbing that already exists and is already
+    // tested — the tile is lifted into the same `.voice-fs-wrap` the app's
+    // fullscreen button uses (so rotation, mirror and the contain-fit behave
+    // identically) and everything else is hidden by the `e2e-pip-active` class.
+    // That part is the easy half. What the window *shows* is the whole activity,
+    // and entering PiP pauses the activity — so wry freezes the WebView with it
+    // (`WryActivity.onPause` → `WebView.onPause`). A paused WebView stops laying
+    // out and painting: the page never reflows for the PiP-sized window, so the
+    // window showed a crop of the full-screen layout — "PiP opens a corner of the
+    // app instead of the feed" — and none of the JS here could fix it, because
+    // none of it was running. Two things make it work: the lifted tile is painted
+    // *before* the window is asked for (below), and `Pip.kt` undoes that single
+    // pause for as long as the window is up.
+    //
+    // The native half is `Pip.kt`; the activity declares
+    // `android:supportsPictureInPicture` in the plugin's manifest.
+    var _androidPipWrap = null;
+    var _androidPipEl = null;
+    var _androidPipWatch = 0;
+    // The app's own viewport, in CSS px, as it was when PiP was asked for. The
+    // PiP window is a fraction of it, so this is the size the window is "gone"
+    // at — see `_androidPipWindowGone`.
+    var _androidPipFullArea = 0;
+    var _androidPipSawSmall = false;
+    var _androidPipEnteredAt = 0;
+
+    // Is this the Android app (and a WebView that genuinely lacks the web PiP
+    // API)? The `!pictureInPictureEnabled` test keeps a hypothetical future
+    // WebView — or the desktop box — on the standards path above.
+    function _isAndroidPip() {
+        return !!(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) &&
+            /Android/i.test(navigator.userAgent || '') &&
+            !document.pictureInPictureEnabled;
+    }
+
+    function _pipInvoke(command, args) {
+        return window.__TAURI__.core.invoke('plugin:call-service|' + command, args || {});
+    }
+
+    // The tile's aspect ratio as it is *seen* (so after rotation), clamped to
+    // what Android accepts for a PiP window (2.39:1 … 1:2.39). Getting this right
+    // is what keeps the PiP window free of black bars.
+    function pipAspectFor(el, uid, kind) {
+        var st = (uid != null && kind != null) ? S.tileTransforms[uid + ':' + kind] : null;
+        var rot = st && st.rot ? ((st.rot % 360) + 360) % 360 : 0;
+        var w, h;
+        if (el.tagName === 'IMG') { w = el.naturalWidth; h = el.naturalHeight; }
+        else { w = el.videoWidth; h = el.videoHeight; }
+        if (!(w > 0 && h > 0)) { w = el.clientWidth || 16; h = el.clientHeight || 9; }
+        if (rot === 90 || rot === 270) { var t = w; w = h; h = t; }
+        var r = w / h;
+        if (!(r > 0) || !isFinite(r)) r = 16 / 9;
+        return Math.max(0.4195, Math.min(2.38, r));
+    }
+
+    // Resolve once the browser has actually painted what we just changed.
+    //
+    // Entering PiP pauses the activity, and wry answers that pause with
+    // `WebView.onPause()` — which stops the page laying out and painting (see
+    // Pip.kt). Whatever is on screen at that instant is therefore what the PiP
+    // window shows until the page is awake again, so the lift has to be *painted*
+    // before the system is asked to shrink the window, not merely applied to the
+    // DOM. Two animation frames: the first is the one that contains the lift, the
+    // second is delivered after that frame has been committed. The timer is the
+    // escape hatch for a page that is hidden (a hidden page never paints).
+    function _afterNextPaint() {
+        return new Promise(function (resolve) {
+            var done = false;
+            var finish = function () { if (!done) { done = true; resolve(); } };
+            try {
+                requestAnimationFrame(function () { requestAnimationFrame(finish); });
+            } catch (_) { /* no rAF (ancient embedder) — the timer covers it */ }
+            setTimeout(finish, 250);
+        });
+    }
+
+    function startAndroidPiP(target, uid, kind) {
+        if (!_isAndroidPip() || !target || !target.isConnected) return false;
+        // Never stack sessions: drop any canvas/desktop session left over, and
+        // any previous native one.
+        _cleanupCanvasPiP();
+        if (_androidPipWrap) _teardownAndroidPiP();
+
+        target._fsOrigParent = target.parentNode;
+        target._fsOrigNext = target.nextSibling;
+        var wrap = document.createElement('div');
+        // `.voice-fs-wrap` is already `position:fixed; inset:0; background:#000`
+        // with the contain-fit tile rules fullscreen relies on — reusing it is
+        // what makes PiP render exactly like a fullscreen tile, transforms and
+        // all.
+        wrap.className = 'voice-fs-wrap e2e-pip-wrap';
+        document.body.appendChild(wrap);
+        wrap.appendChild(target);
+        target._fsWrap = wrap;
+        _androidPipWrap = wrap;
+        _androidPipEl = target;
+        _pipActive = true;
+        _pipUid = uid;
+        _pipKind = kind;
+        document.body.classList.add('e2e-pip-active');
+        _paintAndroidPip();
+        // Read before the system is asked, so this can only ever be the app's own
+        // full-screen viewport and never a PiP-sized one.
+        _androidPipFullArea = window.innerWidth * window.innerHeight;
+
+        return _afterNextPaint().then(function () {
+            // Cancelled while we waited (the call ended, the picker was reopened):
+            // there is nothing left to pop out.
+            if (!_androidPipWrap || _androidPipWrap !== wrap) return false;
+            return _pipInvoke('enterPip', { aspectRatio: pipAspectFor(target, uid, kind) })
+                .then(function (res) {
+                    if (res && res.inPip) {
+                        _androidPipWatchStart();
+                        return true;
+                    }
+                    // Refused — an OEM may not offer PiP, or the user may have
+                    // turned it off for the app. Put the tile back rather than leave
+                    // the app stripped down with no window to show for it.
+                    _teardownAndroidPiP();
+                    showToast('Picture-in-picture is not available on this device');
+                    return false;
+                })
+                .catch(function (e) {
+                    _teardownAndroidPiP();
+                    showToast('PiP failed: ' + ((e && e.message) || e));
+                    return false;
+                });
+        });
+    }
+
+    // Re-fit the lifted tile to the CURRENT window. Entering (and leaving) PiP
+    // resizes the activity, so the contain-fit dimensions applyTileTransform
+    // wrote a moment ago are stale — without this the picture would be cropped to
+    // the top-left corner of the PiP window.
+    function _paintAndroidPip() {
+        var el = _androidPipEl;
+        if (!el) return;
+        var uid = el.dataset ? el.dataset.uid : null;
+        var kind = el.dataset ? el.dataset.kind : null;
+        try { applyTileTransform(el, uid, kind); } catch (_) {}
+        try { syncResetViewChips(uid, kind); } catch (_) {}
+    }
+
+    function _androidPipOnResize() {
+        if (!_androidPipWrap) return;
+        // The resize is delivered before the new window has necessarily been laid
+        // out, so paint now and again once it has settled.
+        _paintAndroidPip();
+        setTimeout(_paintAndroidPip, 60);
+        setTimeout(_paintAndroidPip, 250);
+        _androidPipWindowGone();
+    }
+
+    // Back in the foreground: on a phone that is the PiP window being gone
+    // (expanded, or closed and the app reopened). This is the first moment the
+    // app can be un-stripped again, so it does not wait for the paint below.
+    function _androidPipOnVisibility() {
+        if (!_androidPipWrap || document.hidden) return;
+        _paintAndroidPip();
+        _androidPipWindowGone();
+    }
+
+    // When is the PiP window gone?
+    //
+    // There is no event for "the user closed it", and the one native read we have
+    // — `Activity.isInPictureInPictureMode()`, behind `pipState` — is not one to
+    // act on: it flips *after* the activity's pause, so it reports "not in PiP"
+    // while the window is still opening. Acting on that is what stranded the app:
+    // the tile was put back and the poll stopped with the window still up, so the
+    // only thing left to see was the raw app — for good.
+    //
+    // What the system does do, reliably, is resize the window: entering PiP
+    // shrinks the viewport to a fraction of the app's, and leaving it (close or
+    // expand) restores it. So a session ends when the viewport comes back to the
+    // size the app had before PiP — never earlier, which is why nothing here can
+    // strip an open window's tile out from under it.
+    function _androidPipWindowIsSmall() {
+        if (!_androidPipFullArea) return false;
+        return (window.innerWidth * window.innerHeight) <= _androidPipFullArea * 0.5;
+    }
+
+    function _androidPipWindowGone() {
+        if (!_androidPipWrap) return;
+        if (_androidPipWindowIsSmall()) { _androidPipSawSmall = true; return; }
+        // Never seen small yet: the shrink arrives with the window, which is well
+        // after `enterPip` answered `true`. Only give up on a window that is not
+        // coming (an OEM that accepted the request and did nothing) once it is
+        // clear it never will.
+        if (!_androidPipSawSmall && (Date.now() - _androidPipEnteredAt) < _ANDROID_PIP_OPEN_MS) return;
+        _teardownAndroidPiP();
+    }
+
+    // How long to wait for the window to actually appear (the viewport shrinking)
+    // before deciding the system never opened one and putting the tile back.
+    var _ANDROID_PIP_OPEN_MS = 4000;
+
+    function _androidPipWatchStart() {
+        _androidPipWatchStop();
+        _androidPipEnteredAt = Date.now();
+        _androidPipSawSmall = false;
+        window.addEventListener('resize', _androidPipOnResize);
+        document.addEventListener('visibilitychange', _androidPipOnVisibility);
+        // The belt to the resize/visibility braces: a device that delivers
+        // neither when the window closes still gets its app back within a second.
+        _androidPipWatch = setInterval(_androidPipWindowGone, 1000);
+    }
+
+    function _androidPipWatchStop() {
+        if (_androidPipWatch) { clearInterval(_androidPipWatch); _androidPipWatch = 0; }
+        window.removeEventListener('resize', _androidPipOnResize);
+        document.removeEventListener('visibilitychange', _androidPipOnVisibility);
+    }
+
+    // Put the tile back exactly where fullscreen would have put it, and drop the
+    // PiP styling. Safe to call when nothing is lifted.
+    function _teardownAndroidPiP() {
+        _androidPipWatchStop();
+        var wrap = _androidPipWrap;
+        var el = _androidPipEl;
+        _androidPipWrap = null;
+        _androidPipEl = null;
+        document.body.classList.remove('e2e-pip-active');
+        if (wrap) {
+            try { restoreFromFsWrap(wrap, el); } catch (_) {}
+        }
+        _pipActive = false;
+        _pipUid = null;
+        _pipKind = null;
+        if (el) {
+            // The window is still shrinking back to full size at this moment, and
+            // restoreFromFsWrap fitted the tile to whatever size it had — re-fit
+            // once the layout has settled so the tile lands in its row properly.
+            setTimeout(function () {
+                if (!el.isConnected || !el.dataset) return;
+                try { applyTileTransform(el, el.dataset.uid, el.dataset.kind); } catch (_) {}
+            }, 300);
+        }
     }
 
     // Start PiP for one specific feed (invoked from the picker).
     function startPiPForTile(target, uid, kind) {
         if (!target) { showToast('No active video to PiP'); return; }
+        // Android: the WebView has no web PiP API at all, so the tile is popped
+        // out with the platform's own activity PiP (see startAndroidPiP).
+        if (_isAndroidPip()) { startAndroidPiP(target, uid, kind); return; }
         if (!document.pictureInPictureEnabled) { showToast('PiP not supported in this browser'); return; }
         _pipUid = uid || target.getAttribute('data-uid') || getSelfId();
         _pipKind = kind || target.getAttribute('data-kind') || 'camera';
@@ -4638,7 +6104,9 @@
     function openPipMenu(anchor) {
         var menu = overlayNode('voice-pip-menu');
         if (!menu) return;
-        if (!document.pictureInPictureEnabled) { showToast('PiP not supported in this browser'); return; }
+        // The picker itself works on Android too — only the *mechanism* differs
+        // (activity PiP instead of the web API).
+        if (!document.pictureInPictureEnabled && !_isAndroidPip()) { showToast('PiP not supported in this browser'); return; }
         mountOverlay(menu);
         var selfId = getSelfId();
         var sources = collectPipSources();
@@ -4957,6 +6425,7 @@
         sendVoiceState();
         updateSelfUI();
         playSound(S.deafened ? 'deafen' : 'undeafen');
+        _boxCallState();
     }
 
     function toggleCamera() {
@@ -4971,7 +6440,92 @@
 
     function toggleScreen() {
         ensureAudioCtx();
-        if (S.screenOn) stopScreen(); else startScreen();
+        if (S.screenOn) { stopScreen(); return; }
+        // Native (Android) capture asks about AUDIO first: the system picker is
+        // one-shot, so "share app audio" has to be answered before the
+        // MediaProjection token exists. The resolution is NOT asked — it comes
+        // from Settings → Voice → Video Quality, like every other capture in the
+        // app, and the sheet showing its own resolution picker meant the stored
+        // setting was silently overwritten every time a phone started a share.
+        // A browser share needs none of that: Chrome's own picker asks about
+        // tab audio and the capture size comes from the same setting.
+        if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) && _boxNativeScreenSupported()) {
+            openScreenShareSheet();
+            return;
+        }
+        startScreen();
+    }
+
+    // ------------------------------------------------------------------
+    // Pre-share sheet (mobile / native capture)
+    // ------------------------------------------------------------------
+    // Discord asks this before a stream starts, and the reason carries over
+    // exactly: the Android capture is one-shot. The MediaProjection token is
+    // minted once, by the system picker, so "share app audio" has to be decided
+    // *before* it exists — there is nothing to flip afterwards that would tear
+    // the share down.
+    //
+    // The answer lands in the same S.settings field the Settings screen writes,
+    // so the sheet reopens on whatever was chosen last time. The sheet
+    // deliberately asks nothing else: the streaming resolution and frame rate
+    // are Settings values (sendScreenRes / relayVideoFps) and a pre-share picker
+    // that wrote its own copy of them is exactly how they stopped being the
+    // values the app actually captured at.
+    var _shareSheet = null;
+    var _shareSheetKey = null;
+
+    function openScreenShareSheet() {
+        if (_shareSheet) return;
+        var audioOn = S.settings.shareScreenAudio !== false;
+
+        var overlay = document.createElement('div');
+        overlay.className = 'share-sheet-overlay';
+        overlay.id = 'screen-share-sheet';
+        overlay.innerHTML =
+            '<div class="share-sheet" role="dialog" aria-modal="true" aria-label="Stream settings">'
+            + '<h3 class="share-sheet-title">Stream settings</h3>'
+            + '<div class="share-sheet-section">Audio stream</div>'
+            + '<label class="share-sheet-switch">'
+            + '<span class="share-sheet-switch-label">Share app audio</span>'
+            + '<input type="checkbox" id="share-sheet-audio"' + (audioOn ? ' checked' : '') + '>'
+            + '<span class="share-sheet-track"><span class="share-sheet-knob"></span></span>'
+            + '</label>'
+            + '<p class="share-sheet-hint">Others hear the sound from the app you are streaming (Android). Apps that opt out of capture, and copy-protected playback, stay silent.</p>'
+            + '<button type="button" class="share-sheet-start" id="share-sheet-start">Start streaming</button>'
+            + '</div>';
+
+        function onKey(ev) {
+            if (ev.key === 'Escape') { ev.preventDefault(); closeScreenShareSheet(); }
+        }
+        overlay.addEventListener('mousedown', function (ev) {
+            if (ev.target === overlay) closeScreenShareSheet();
+        });
+        overlay.querySelector('#share-sheet-start').addEventListener('click', confirmScreenShare);
+
+        (document.body || document.documentElement).appendChild(overlay);
+        document.addEventListener('keydown', onKey, true);
+        _shareSheet = overlay;
+        _shareSheetKey = onKey;
+    }
+
+    function closeScreenShareSheet() {
+        if (_shareSheetKey) {
+            document.removeEventListener('keydown', _shareSheetKey, true);
+            _shareSheetKey = null;
+        }
+        if (_shareSheet && _shareSheet.parentNode) _shareSheet.parentNode.removeChild(_shareSheet);
+        _shareSheet = null;
+    }
+
+    // The sheet's answer: persist the audio choice, then start a capture that
+    // reads the resolution AND frame rate from Settings (startScreen() picks
+    // them up from S.settings and passes them to the native side).
+    function confirmScreenShare() {
+        var audio = _shareSheet && _shareSheet.querySelector('#share-sheet-audio');
+        S.settings.shareScreenAudio = audio ? !!audio.checked : true;
+        saveSettings();
+        closeScreenShareSheet();
+        startScreen();
     }
 
     // Switch between the front and back camera (mobile). The camera is
@@ -5197,7 +6751,9 @@
                 }
                 var rms = Math.sqrt(sum / buf.length);
                 var now = Date.now();
-                var speaking = rms > 0.02 && !S.muted && !S.deafened;
+                // 1.6: with hold-to-talk on, a closed gate means the peers
+                // hear nothing — the glow must not claim otherwise.
+                var speaking = rms > 0.02 && !S.muted && !S.deafened && pttGateOpen();
                 if (speaking !== S.speaking && now - S._lastSpeakSent > 120) {
                     S.speaking = speaking;
                     S._lastSpeakSent = now;
@@ -5328,6 +6884,31 @@
         if (had) notifyWaitingChanged();
     }
 
+    // Buzz with a pattern in `navigator.vibrate` shape ([buzz, pause, buzz, …]).
+    //
+    // `window.boxHaptic` (installed by box-shell.js) is the real destination
+    // inside the Android app: Chromium **disabled the Vibration API on Android in
+    // v79** and left the interface in place, so `navigator.vibrate` there is
+    // defined, returns true, and does nothing — which is why every cue, the
+    // "Test pattern" buttons included, worked in a browser and was dead on the
+    // phone. Everywhere else this falls back to the web API, so a browser and the
+    // desktop box behave exactly as they always have. A page without box-shell.js
+    // is also fine.
+    function vibrate(pattern, force) {
+        // One gate for every cue in the app (including the notification haptics
+        // chat.js fires through vibrateNotifCue and the incoming-ring ticker): a
+        // silenced phone must not buzz, and DND must not be argued with. `force`
+        // is for the Settings → "Test pattern" buttons, where the user is asking
+        // for the cue right now and a silent phone would make the button look
+        // broken. Read from the native side — see _boxReadAudioProfile.
+        if (!force && !_hapticAllowed()) return;
+        if (typeof window.boxHaptic === 'function') {
+            try { if (window.boxHaptic(pattern)) return; } catch (_) {}
+        }
+        if (typeof navigator === 'undefined' || !navigator.vibrate) return;
+        try { navigator.vibrate(pattern); } catch (_) {}
+    }
+
     // Build a navigator.vibrate pattern from a { pulse, gap, pulses } config:
     // [pulse, gap, pulse, gap, …, pulse] — `pulses` buzzes separated by `gap`
     // pauses. Clamped to sane bounds regardless of what the sliders or
@@ -5375,12 +6956,11 @@
     // longer ring-like pattern so it's felt as "someone is calling" (vs the
     // short double-buzz of the ring→waiting cue). Uses the tuned pattern from
     // Settings → Voice → Haptics. Gated by Settings → Voice → Haptics →
-    // "Vibrate on incoming calls". navigator.vibrate is a no-op on
-    // browsers/devices without a vibrator, so the API check is enough.
+    // "Vibrate on incoming calls". Hardware without a vibrator is the bridge's
+    // business, not this function's, so there is no capability check to make.
     function vibrateIncomingRingCue() {
         if (S.settings && S.settings.hapticIncoming === false) return;
-        if (typeof navigator === 'undefined' || !navigator.vibrate) return;
-        try { navigator.vibrate(buildHapticPattern(getHapticPattern('ring'))); } catch (_) {}
+        vibrate(buildHapticPattern(getHapticPattern('ring')));
     }
 
     // Repeating haptic ticker for a PROLONGED unanswered ring: instead of one
@@ -5557,12 +7137,11 @@
 
     // Brief haptic cue (mobile) when an incoming ring flips to the waiting
     // state — the green→red badge transition — so it's felt as well as seen.
-    // Respects Settings → Voice → Haptics; navigator.vibrate is a no-op on
-    // browsers/devices without a vibrator, so the API check is enough.
+    // Respects Settings → Voice → Haptics; hardware without a vibrator is the
+    // bridge's business, not this function's.
     function vibrateWaitingCue() {
         if (S.settings && S.settings.hapticWaiting === false) return;
-        if (typeof navigator === 'undefined' || !navigator.vibrate) return;
-        try { navigator.vibrate(buildHapticPattern(getHapticPattern('waiting'))); } catch (_) {}
+        vibrate(buildHapticPattern(getHapticPattern('waiting')));
     }
 
     // Haptic cue (mobile) for notifications — 'notifInbox' (a mention/reply
@@ -5572,16 +7151,16 @@
     function vibrateNotifCue(kind) {
         if (kind === 'notifInbox' && S.settings && S.settings.hapticNotifInbox === false) return;
         if (kind === 'notifDm' && S.settings && S.settings.hapticNotifDm === false) return;
-        if (typeof navigator === 'undefined' || !navigator.vibrate) return;
-        try { navigator.vibrate(buildHapticPattern(getHapticPattern(kind))); } catch (_) {}
+        vibrate(buildHapticPattern(getHapticPattern(kind)));
     }
 
     // "Test pattern" buttons in Settings → Voice → Haptics: buzz immediately
     // with the configured pattern, bypassing the enable toggles so power users
     // can tune intensity/duration while the cue is disabled.
     function testHapticPattern(kind) {
-        if (typeof navigator === 'undefined' || !navigator.vibrate) return;
-        try { navigator.vibrate(buildHapticPattern(getHapticPattern(kind))); } catch (_) {}
+        // `force`: an explicit request from Settings, not a cue the phone should
+        // decide about (see vibrate()).
+        vibrate(buildHapticPattern(getHapticPattern(kind)), true);
     }
 
     // Reset a haptic pattern back to its default ({ pulse, gap, pulses } from
@@ -5673,7 +7252,7 @@
                     // sidebar + chat header + input) so you see only the call.
                     el2.style.left = '0';
                     el2.style.top = '0';
-                    el2.style.bottom = '0';
+                    el2.classList.remove('u-ad3760bf', 'u-2c82370c'), el2.classList.add('u-ad3760bf');
                     el2.style.height = 'auto';
                 } else {
                     // Collapsed: top panel of the text area (measured chat-body
@@ -5684,7 +7263,7 @@
                     // scrolling the tiles.
                     el2.style.left = left + 'px';
                     el2.style.top = top + 'px';
-                    el2.style.bottom = '';
+                    el2.style.bottom = '', el2.classList.remove('u-ad3760bf', 'u-2c82370c');
                     var dh = clampDmPanelHeight(S.dmPanelHeight);
                     el2.style.height = dh ? dh + 'px' : '';
                 }
@@ -5692,7 +7271,7 @@
                 // Voice view fullscreen: covers the ENTIRE viewport too.
                 el2.style.left = '0';
                 el2.style.top = '0';
-                el2.style.bottom = '0';
+                el2.classList.remove('u-ad3760bf', 'u-2c82370c'), el2.classList.add('u-ad3760bf');
                 el2.style.height = 'auto';
             } else {
                 // Voice channel view: its own channel view covering the whole
@@ -5700,7 +7279,7 @@
                 // text input space at the bottom are covered too.
                 el2.style.left = left + 'px';
                 el2.style.top = '0';
-                el2.style.bottom = '0';
+                el2.classList.remove('u-ad3760bf', 'u-2c82370c'), el2.classList.add('u-ad3760bf');
                 el2.style.height = 'auto'; // override the CSS 52vh so top+bottom win
             }
         });        ['voice-bar', 'dm-mini-bar'].forEach(function (id) {
@@ -5713,7 +7292,7 @@
             // stylesheet's top: 12px anchor applies again.
             el2.style.left = left + 'px';
             el2.style.top = '';
-            el2.style.bottom = '';
+            el2.style.bottom = '', el2.classList.remove('u-ad3760bf', 'u-2c82370c');
         });
     }
 
@@ -5733,7 +7312,7 @@
             if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
                 el2.style.left = saved.left + 'px';
                 el2.style.top = saved.top + 'px';
-                el2.style.bottom = 'auto';
+                el2.classList.remove('u-ad3760bf', 'u-2c82370c'), el2.classList.add('u-2c82370c');
             }
         } catch (_) {}
 
@@ -5751,7 +7330,8 @@
             origLeft = r.left;
             origTop = r.top;
             // Anchor by top/left only for the whole drag — see restore above.
-            el2.style.bottom = 'auto';
+            el2.classList.remove('u-ad3760bf', 'u-2c82370c'), above.
+            el2.classList.add('u-2c82370c');
             el2.classList.add('dragging');
             try { el2.setPointerCapture(e.pointerId); } catch (_) {}
             e.preventDefault();
@@ -5849,6 +7429,34 @@
         if (bar) bar.style.display = 'none';
     }
 
+    // 1.6: hold-to-talk binds press/release on every mic button (bar, popup,
+    // DM panel, mini bar) so one gesture works in all four call surfaces — no
+    // new markup to keep in sync. When hold-to-talk is off these handlers do
+    // nothing and the plain click path (bindClick → toggleMute) is unchanged.
+    function bindTalkHold() {
+        ['voice-bar-mute', 'voice-popup-mute', 'dm-call-mute', 'dm-mini-bar-mute'].forEach(function (id) {
+            var b = el(id);
+            if (!b) return;
+            var down = function (e) {
+                if (!S.settings.holdToTalk) return;
+                e.preventDefault();
+                setPttOpen(true);
+            };
+            var up = function () {
+                if (!S.settings.holdToTalk) return;
+                setPttOpen(false);
+            };
+            b.addEventListener('pointerdown', down);
+            b.addEventListener('pointerup', up);
+            b.addEventListener('pointercancel', up);
+            b.addEventListener('pointerleave', up);
+            // The press/release above must not ALSO fire the click → toggleMute.
+            b.addEventListener('click', function (e) {
+                if (S.settings.holdToTalk) { e.preventDefault(); e.stopPropagation(); }
+            }, true);
+        });
+    }
+
     function bindBarControls() {
         var bar = el('voice-bar');
         if (!bar) return;
@@ -5872,10 +7480,14 @@
     function renderBar() {
         var micBtn = el('voice-bar-mute');
         if (micBtn) {
-            micBtn.innerHTML = S.muted ? icon('mic-off') : icon('mic');
-            micBtn.classList.toggle('active', S.muted);
+            // 1.6: the icon follows the gate too (see updateSelfUI).
+            var micLive = pttGateOpen() && !S.muted;
+            micBtn.innerHTML = micLive ? icon('mic') : icon('mic-off');
+            micBtn.classList.toggle('active', !micLive);
             micBtn.classList.toggle('locked', S.forceMuted);
-            micBtn.title = S.forceMuted ? 'Server muted' : (S.muted ? 'Unmute' : 'Mute');
+            micBtn.title = S.forceMuted ? 'Server muted'
+                : (S.settings.holdToTalk ? (S.pttOpen ? 'Talking — release to stop' : 'Hold to talk')
+                    : (S.muted ? 'Unmute' : 'Mute'));
         }
         var deafBtn = el('voice-bar-deafen');
         if (deafBtn) {
@@ -5990,6 +7602,14 @@
         }
         var sec = document.getElementById('voice-echo-cancellation');
         if (sec) sec.addEventListener('change', function (e) { setEchoCancellation(e.target.checked); });
+        var vso = document.getElementById('voice-speak-only');
+        if (vso) vso.addEventListener('change', function (e) { setSpeakOnly(e.target.checked); });
+        var vht = document.getElementById('voice-hold-to-talk');
+        if (vht) vht.addEventListener('change', function (e) { setHoldToTalk(e.target.checked); });
+        var vps = document.getElementById('voice-ptt-shortcut');
+        if (vps) vps.addEventListener('change', function (e) { setPttShortcut(e.target.value); });
+        var aos = document.getElementById('audio-output-select');
+        if (aos) aos.addEventListener('change', function (e) { setAudioOutput(e.target.value); });
         var saq = document.getElementById('voice-send-audio-quality');
         if (saq) saq.addEventListener('change', function (e) {
             S.settings.sendAudioQuality = e.target.value;
@@ -6190,6 +7810,15 @@
                 if (S.settings.hearSelf) stopHearSelfTest();
             });
         }
+        var vpoaToggle = document.getElementById('voice-pause-other-audio');
+        if (vpoaToggle) vpoaToggle.addEventListener('change', function (e) {
+            S.settings.pauseOtherAudio = !!e.target.checked;
+            saveSettings();
+            // Applied live rather than at the next call: every start/update
+            // carries the flag, so the service releases (or takes) the audio
+            // session as soon as this changes.
+            if (S.connected) _boxCallState();
+        });
         var shi = document.getElementById('voice-haptic-incoming');
         if (shi) shi.addEventListener('change', function (e) {
             S.settings.hapticIncoming = !!e.target.checked;
@@ -6267,7 +7896,7 @@
         var rs = document.getElementById('voice-recv-screen-res');
         if (rs) rs.addEventListener('change', function (e) { setRecvRes('screen', e.target.value); });
         var rf = document.getElementById('voice-relay-video-fps');
-        if (rf) rf.addEventListener('change', function (e) { S.settings.relayVideoFps = Math.max(1, Math.min(30, parseInt(e.target.value) || 30)); saveSettings(); });
+        if (rf) rf.addEventListener('change', function (e) { setSendFps(e.target.value); });
         var jq = document.getElementById('voice-relay-jpeg-quality');
         if (jq) jq.addEventListener('change', function (e) { S.settings.relayVideoQuality = Math.max(0.1, Math.min(1.0, parseFloat(e.target.value) || 0.6)); saveSettings(); });
         var ml = document.getElementById('voice-manual-video-load');
@@ -6400,7 +8029,7 @@
         if (m.screen) html += ' <span class="' + prefix + '-badge" title="Screen">' + icon('monitor') + '</span>';
         // Soundboard playing indicator — shows who is playing a sound so you know who to mute
         if (window._sbPlayingUsers && window._sbPlayingUsers[m.user_id]) {
-            html += ' <span class="' + prefix + '-badge sb-playing-indicator" title="Playing soundboard">🎵</span>';
+            html += ' <span class="' + prefix + '-badge sb-playing-indicator" title="Playing soundboard"><svg class="ui-icon" width="14" height="14"><use href="#icon-music"/></svg></span>';
         }
         return html;
     }
@@ -6448,7 +8077,7 @@
         // Call button on every OTHER member's row — starts a DM call with them
         // (they leave the voice channel if they accept).
         if (!isSelf) {
-            html += '<button class="voice-member-call" data-uid="' + esc(uid) + '" title="Call ' + esc(name) + '" aria-label="Call ' + esc(name) + '">📞</button>';
+            html += '<button class="voice-member-call" data-uid="' + esc(uid) + '" title="Call ' + esc(name) + '" aria-label="Call ' + esc(name) + '"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></button>';
         }
         html += '<div class="voice-member-media">';
         html += '<video class="remote-video-tile" data-uid="' + esc(uid) + '" data-kind="camera" data-self="' + (isSelf ? '1' : '0') + '" autoplay playsinline muted style="display:' + (local.camera ? 'block' : 'none') + '"></video>';
@@ -8625,6 +10254,11 @@
     function playRingtone(loop) {
         ensureAudioCtx();
         if (!S.audioCtx) return;
+        // An incoming ring must not sound off on a phone that is on silent or
+        // vibrate (and not during DND): WebAudio has no idea the ringer exists,
+        // so the decision is ours. Only the CALL ring is gated — the Settings
+        // "Test ringtone" button (loop=false) is the user asking to hear it.
+        if (loop && !_soundAllowed()) return;
         stopRingtone();
         // Generation token: the custom-ringtone path is fully async (getRingtoneUrl
         // → FileReader → decodeAudioData). If the call is accepted/declined/ended
@@ -8739,12 +10373,24 @@
     // Self UI
     // ------------------------------------------------------------------
     function updateSelfUI() {
+        // 4.6: every self-state change (mute/deafen/join) funnels through here,
+        // which makes this the one place the tray needs to be told about.
+        _boxTrayState();
+        // 4.2: and the mini window reads the same state.
+        _boxMiniStatePush();
+        // 1.6: with hold-to-talk on, the mic buttons show the GATE state, not
+        // the mute state — closed (= you are not transmitting) looks like a
+        // muted mic, and holding the button lights it up like an open one.
+        var micLive = pttGateOpen() && !S.muted;
         ['voice-bar-mute', 'voice-popup-mute', 'dm-call-mute', 'dm-mini-bar-mute'].forEach(function (id) {
             var b = el(id);
             if (!b) return;
-            b.innerHTML = S.muted ? icon('mic-off') : icon('mic');
-            b.classList.toggle('active', S.muted);
+            b.innerHTML = micLive ? icon('mic') : icon('mic-off');
+            b.classList.toggle('active', !micLive);
             b.classList.toggle('locked', S.forceMuted);
+            if (S.settings.holdToTalk) {
+                b.title = S.forceMuted ? 'Server muted' : (S.pttOpen ? 'Talking — release to stop' : 'Hold to talk');
+            }
         });
         ['voice-bar-deafen', 'voice-popup-deafen', 'dm-call-deafen', 'dm-mini-bar-deafen'].forEach(function (id) {
             var b = el(id);
@@ -8851,7 +10497,7 @@
                 // popup / DM tiles, so the channel list shows who is playing a
                 // sound (and therefore who to mute) without opening the channel.
                 if (window._sbPlayingUsers && window._sbPlayingUsers[m.user_id]) {
-                    badges += '<span class="vc-badge sb-playing-indicator" title="Playing soundboard">🎵</span>';
+                    badges += '<span class="vc-badge sb-playing-indicator" title="Playing soundboard"><svg class="ui-icon" width="14" height="14"><use href="#icon-music"/></svg></span>';
                 }
 
                 var chipStyle = memberNameStyle(m.user_id);
@@ -8862,7 +10508,7 @@
                     (badges ? '<span class="voice-chip-badges">' + badges + '</span>' : '') +
                     // Call button on every OTHER member's chip — starts a DM
                     // call with them right from the channel list.
-                    (!isSelfChip ? '<button class="voice-chip-call" data-uid="' + esc(m.user_id) + '" title="Call ' + esc(name) + '" aria-label="Call ' + esc(name) + '">📞</button>' : '') +
+                    (!isSelfChip ? '<button class="voice-chip-call" data-uid="' + esc(m.user_id) + '" title="Call ' + esc(name) + '" aria-label="Call ' + esc(name) + '"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></button>' : '') +
                     '</div>';
             });
             chipWrap.innerHTML = html;
@@ -8915,7 +10561,12 @@
         Object.keys(S.remoteScreenAudioEls).forEach(function (uid) {
             applyRemoteScreenVolume(uid);
         });
-        if (_hearSelfAudioEl) _hearSelfAudioEl.volume = v / 100;
+        // (There is no separate hear-self <audio> element any more — the test
+        // path is a node in this same graph, so masterGain already covers it.
+        // The old `_hearSelfAudioEl.volume` line referenced a variable that no
+        // longer exists, which threw a ReferenceError out of setSpeakerVolume:
+        // the setting was saved but the caller's applySettingsToUI() never ran,
+        // so "reset speaker volume" left the slider showing the old value.)
         if (typeof updateSettingsLabels === 'function') updateSettingsLabels();
     }
 
@@ -8941,11 +10592,55 @@
         restartMicForSettings();
     }
 
+    // 1.6: "only transmit while you speak". The gate lives in the RNNoise
+    // chain, which is chosen when the mic (re)starts — hence the restart.
+    function setSpeakOnly(on) {
+        S.settings.speakOnly = !!on;
+        saveSettings();
+        updateSettingsLabels();
+        restartMicForSettings();
+    }
+
+    // 1.6: hold-to-talk. Turning it on closes the gate immediately (a mic
+    // nobody is holding down must not be live), turning it off re-opens it.
+    function setHoldToTalk(on) {
+        S.settings.holdToTalk = !!on;
+        S.pttOpen = false;
+        saveSettings();
+        applyPttGate();
+        updateSelfUI();
+        renderBar();
+        updateSettingsLabels();
+        // 4.1: the global key exists only while push-to-talk does.
+        _boxPttShortcut();
+    }
+
+    // 4.1: the accelerator the desktop global hotkey holds. Only the string is
+    // stored — the shell parses it and logs a bad one itself.
+    function setPttShortcut(acc) {
+        S.settings.pttShortcut = String(acc || '').trim();
+        saveSettings();
+        _boxPttShortcut();
+    }
+
     // ---- Video quality settings (Settings → Voice → Video Quality) ----
 
     // 16:9 width for a target height (what getUserMedia/getDisplayMedia ask for).
     function resW(h) {
         return Math.round((h || 360) * 16 / 9);
+    }
+
+    // The ONE frame rate for everything this device sends (Settings → Voice →
+    // Video Quality → "Send — frame rate"): the camera's capture constraint, the
+    // browser's screen capture, the native Android capture, every mesh encoder's
+    // maxFramerate and the relay capture loop.
+    //
+    // Before this existed the setting drove only the relay loop while every
+    // other path hard-coded 30 (the native capture hard-coded 10), so the value
+    // in Settings was ignored by whichever pipeline you happened to be on.
+    function sendVideoFps() {
+        var f = parseInt(S.settings && S.settings.relayVideoFps, 10) || 30;
+        return Math.max(1, Math.min(60, f));
     }
 
     // A bitrate that matches the EFFECTIVE resolution. Over-allocating bitrate
@@ -8971,11 +10666,35 @@
         S.settings[kind === 'screen' ? 'sendScreenRes' : 'sendCameraRes'] = h;
         saveSettings();
         updateSettingsLabels();
-        if (!S.connected) return;
+        // Restart a live source at the new size. This used to bail out unless a
+        // call was already joined, which meant a camera (or screen share)
+        // previewing before the join kept capturing at the old resolution — the
+        // setting said one thing and the capture did another.
         if (kind === 'screen' && S.screenOn) {
             stopScreen();
             startScreen();
         } else if (kind === 'camera' && S.cameraOn) {
+            stopCamera();
+            startCamera();
+        }
+        retuneAllVideoSenders();
+    }
+
+    // Change the SEND frame rate (Settings → Voice → Video Quality → "Send —
+    // frame rate"). Every sender honours it on the spot — the mesh encoders'
+    // maxFramerate and any running relay loop re-read the setting — and the next
+    // capture is requested at it too.
+    //
+    // A live CAMERA is restarted so the new rate reaches the capture itself
+    // (cheap, no prompt, exactly what setSendRes does). A live SCREEN share is
+    // deliberately left running: restarting one re-runs the browser's picker and
+    // on Android re-mints the one-shot MediaProjection token, which is a worse
+    // trade than a share that keeps its frame rate until it is next started.
+    function setSendFps(fps) {
+        S.settings.relayVideoFps = Math.max(1, Math.min(60, parseInt(fps, 10) || 30));
+        saveSettings();
+        updateSettingsLabels();
+        if (S.cameraOn) {
             stopCamera();
             startCamera();
         }
@@ -9019,7 +10738,6 @@
     function startVideoRelay(stream, kind) {
         if (S._relayTimers[kind]) return; // already running
 
-        var fps = S.settings.relayVideoFps || 15;
         var maxH = S.settings[kind === 'screen' ? 'sendScreenRes' : 'sendCameraRes'] || (kind === 'screen' ? 480 : 360);
 
         // Multithreading support: the JPEG encode runs in a worker (needs
@@ -9075,7 +10793,9 @@
             var encodingA = false; // per-canvas: true while encode+encrypt is in flight
             var encodingB = false;
             var reusableKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
-            var targetMs = Math.max(16, 1000 / fps);
+            // Read live, so a frame-rate change in Settings retunes a running
+            // relay on its next tick instead of needing the stream restarted.
+            function relayTargetMs() { return Math.max(16, 1000 / sendVideoFps()); }
             var sendIndex = 0; // alternates 0/1 for double-buffer
 
             // Chrome clamps setTimeout on a HIDDEN page to ~1/s (and to
@@ -9191,12 +10911,12 @@
                         return;
                     }
                     var now = performance.now();
-                    if (now - _tickLast >= targetMs) {
+                    if (now - _tickLast >= relayTargetMs()) {
                         captureFrame();
                         _tickLast = now;
                     }
                 };
-                _tickWorker.postMessage({ cmd: 'start', ms: Math.max(10, Math.min(60, targetMs)) });
+                _tickWorker.postMessage({ cmd: 'start', ms: Math.max(10, Math.min(60, relayTargetMs())) });
             }
 
             function scheduleNext() {
@@ -9223,7 +10943,7 @@
                     }
                     captureFrame();
                     if (state.running) scheduleNext();
-                }, targetMs);
+                }, relayTargetMs());
                 S._relayTimers[kind] = _timerId;
             }
 
@@ -10589,8 +12309,164 @@
             m.packets = rtpAgg.packets || 0;
             m.loss = rtpAgg.loss || 0;
             m.bytes = rtpAgg.bytes || 0;
+            // 1.8 (FEATURE_PLAN.md): latency. rttMs is the round trip of our
+            // OUTBOUND stream (straight from the peer's RTCP receiver report —
+            // no probe traffic of our own), jitterMs the interarrival jitter of
+            // the INBOUND one. Together with loss these are the numbers that
+            // answer "why does it sound bad".
+            if (typeof rtpAgg.rttMs === 'number') m.rttMs = rtpAgg.rttMs;
+            if (typeof rtpAgg.jitterMs === 'number') m.jitterMs = rtpAgg.jitterMs;
         }
         return m;
+    }
+
+    // ── 6.5 (FEATURE_PLAN.md): network awareness ───────────────────────────
+    // "Are we on the box's own network — is a direct path possible?" answered
+    // from local interface facts only: the IP this device actually uses toward
+    // a peer (an ICE local candidate) vs the box's host. Both must be private
+    // RFC1918 literals in the same /24 for a useful "yes"; anything else is
+    // honestly `null` (can't tell). Pure → unit-tested. Nothing here ever
+    // leaves the machine — no SSID, no notification, no log (R6).
+    function sameLanAsBox(boxHost, localIp) {
+        function ipv4(s) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(s || ''); }
+        function parts(s) { return s.split('.').map(Number); }
+        function priv(p) {
+            if (p.some(function (n) { return !(n >= 0 && n <= 255); })) return false;
+            return p[0] === 10 || (p[0] === 192 && p[1] === 168) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31);
+        }
+        if (!ipv4(boxHost) || !ipv4(localIp)) return null;
+        var b = parts(boxHost), l = parts(localIp);
+        if (!priv(b) || !priv(l)) return null;
+        return b[0] === l[0] && b[1] === l[1] && b[2] === l[2]; // same /24 (heuristic)
+    }
+
+    // The panel's network line (6.5): the same-LAN verdict for the interface a
+    // live call actually uses. Shown in-app only.
+    function networkDiagHtml(peers) {
+        var localIp = null;
+        for (var i = 0; i < peers.length; i++) {
+            if (peers[i] && peers[i].localIp) { localIp = peers[i].localIp; break; }
+        }
+        if (!localIp) {
+            return '<div class="u-96ad6099" >▸ <b>Network</b>  [unknown — no ICE candidates yet (join a call)]</div>';
+        }
+        var same = sameLanAsBox(location.hostname, localIp);
+        var verdict = same === null
+            ? 'box host is not a private LAN address — direct-path question does not apply'
+            : (same ? 'same LAN as the box — direct path possible' : 'different networks — expect a relayed path');
+        return '<div class="u-96ad6099" >▸ <b>Network</b>  [' + esc(String(localIp)) + ' → ' + esc(location.hostname) + ' — ' + verdict + ']</div>';
+    }
+
+    // ── 1.3 (FEATURE_PLAN.md): audio output routing ────────────────────────
+    // Desktop/browser: HTMLMediaElement.setSinkId per remote-audio element (a
+    // slow sweep re-applies because elements are recreated on rejoin — a cheap
+    // no-op when the sink already matches). Android: the WebView ignores
+    // setSinkId, so the page asks the shell for the real route (AudioManager
+    // setCommunicationDevice behind plugin:box-shell|setAudioRoute). Local
+    // device state only — nothing leaves the process (plan verdict 1.3 ✅).
+    function _isAndroidBox() { return /Android/i.test(navigator.userAgent || ''); }
+
+    function listAudioOutputs() {
+        if (_isAndroidBox() && window.__TAURI__ && window.__TAURI__.core
+            && typeof window.__TAURI__.core.invoke === 'function') {
+            return window.__TAURI__.core.invoke('plugin:box-shell|audioRoutes').then(function (r) {
+                return { routes: (r && r.routes) || [], current: (r && r.current) || '', android: true };
+            }).catch(function () { return { routes: [], current: '', android: true }; });
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+            return Promise.resolve({ routes: [], current: '', android: false });
+        }
+        return navigator.mediaDevices.enumerateDevices().then(function (devs) {
+            var outs = devs.filter(function (d) { return d.kind === 'audiooutput'; });
+            return {
+                routes: outs.map(function (d, i) {
+                    return { id: d.deviceId || 'default', name: d.label || ('Output ' + (i + 1)), type: 'other' };
+                }),
+                current: S.audioOutputId || '',
+                android: false,
+            };
+        }).catch(function () { return { routes: [], current: '', android: false }; });
+    }
+
+    function applySinkToAll() {
+        if (!S.audioOutputId) return;
+        var els = document.querySelectorAll('audio');
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (el.sinkId === S.audioOutputId) continue;
+            if (typeof el.setSinkId === 'function') {
+                try {
+                    var p = el.setSinkId(S.audioOutputId);
+                    if (p && p.catch) p.catch(function () {});
+                } catch (_) {}
+            }
+        }
+    }
+
+    async function setAudioOutput(id) {
+        S.audioOutputId = id || '';
+        S.settings.audioOutputId = S.audioOutputId;
+        saveSettings();
+        if (_isAndroidBox() && window.__TAURI__ && window.__TAURI__.core
+            && typeof window.__TAURI__.core.invoke === 'function') {
+            try {
+                await window.__TAURI__.core.invoke('plugin:box-shell|setAudioRoute', { id: S.audioOutputId });
+            } catch (e) { console.warn('[box] setAudioRoute failed:', e); }
+        }
+        applySinkToAll();
+        refreshAudioOutputSelect();
+    }
+
+    function refreshAudioOutputSelect() {
+        var sel = document.getElementById('audio-output-select');
+        if (!sel) return;
+        listAudioOutputs().then(function (info) {
+            var prev = S.audioOutputId || '';
+            sel.innerHTML = '';
+            var def = document.createElement('option');
+            def.value = '';
+            def.textContent = info.android ? 'System default route' : 'System default output';
+            sel.appendChild(def);
+            info.routes.forEach(function (r) {
+                var o = document.createElement('option');
+                o.value = r.id;
+                o.textContent = r.name || r.type || r.id;
+                sel.appendChild(o);
+            });
+            var known = false;
+            for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prev) { known = true; break; } }
+            sel.value = known ? prev : '';
+        });
+    }
+
+    // 4.2: the mini window's buttons arrive here — this window owns the call,
+    // so it is the one that acts (the mini view holds no call state of its own).
+    function _boxMiniControlListen() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.event || typeof tauri.event.listen !== 'function') return;
+        try {
+            tauri.event.listen('box:mini-control', function (e) {
+                var a = e && e.payload && e.payload.action;
+                if (a === 'mute') toggleMute();
+                else if (a === 'deafen') toggleDeafen();
+                else if (a === 'hangup') leaveVoice();
+            });
+        } catch (_) {}
+    }
+
+    // 4.2: push the call half of the state for the mini window's status line —
+    // booleans + a count, nothing else (same R1 posture as the tray).
+    function _boxMiniStatePush() {
+        var tauri = window.__TAURI__;
+        if (!tauri || !tauri.event || typeof tauri.event.emit !== 'function') return;
+        try {
+            tauri.event.emit('box:call-state', {
+                in_call: !!S.connected,
+                muted: !!S.muted,
+                deafened: !!S.deafened,
+                peers: Object.keys(S.peers || {}).length,
+            });
+        } catch (_) {}
     }
 
     // Resolves to an array of per-peer diagnostics (one entry per RTCPeerConnection
@@ -10609,9 +12485,24 @@
                 receivers: {},
             };
             return pc.getStats().then(function (stats) {
-                var outAgg = {}, inAgg = {};
+                var outAgg = {}, inAgg = {}, localCands = {};
                 try {
                     stats.forEach(function (r) {
+                        // Connection-level ping first: candidate-pair reports
+                        // carry no `kind`, so they have to be read BEFORE the
+                        // kind guard below or they are silently dropped (1.8).
+                        if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+                            if (typeof r.currentRoundTripTime === 'number') {
+                                // Several pairs can succeed; the nominated one is the
+                                // live path, so it wins.
+                                if (entry.pingMs === undefined || r.nominated) entry.pingMs = r.currentRoundTripTime * 1000;
+                            }
+                            // 6.5: which LOCAL candidate carries the traffic — its
+                            // address answers "are we on the box's own network?".
+                            if (r.localCandidateId) entry._localCandidateId = r.localCandidateId;
+                        } else if (r.type === 'local-candidate') {
+                            localCands[r.id] = r.address || r.ip || null;
+                        }
                         var k = r.kind || r.mediaType;
                         if (!k) return;
                         if (r.type === 'outbound-rtp') {
@@ -10621,6 +12512,15 @@
                             outAgg[k].packets += r.packetsSent || 0;
                             outAgg[k].loss += r.packetsLost || 0;
                             outAgg[k].bytes += r.bytesSent || 0;
+                        } else if (r.type === 'remote-inbound-rtp') {
+                            // The peer's RTCP receiver report about OUR outbound
+                            // stream: this is where a ping comes from without us
+                            // inventing probe traffic (1.8).
+                            (outAgg[k] = outAgg[k] || { count: 0, frames: 0, packets: 0, loss: 0, bytes: 0 });
+                            if (typeof r.roundTripTime === 'number') {
+                                var rttMs = r.roundTripTime * 1000;
+                                outAgg[k].rttMs = (typeof outAgg[k].rttMs === 'number') ? Math.max(outAgg[k].rttMs, rttMs) : rttMs;
+                            }
                         } else if (r.type === 'inbound-rtp') {
                             (inAgg[k] = inAgg[k] || { count: 0, frames: 0, packets: 0, loss: 0, bytes: 0 });
                             inAgg[k].count++;
@@ -10628,9 +12528,19 @@
                             inAgg[k].packets += r.packetsReceived || 0;
                             inAgg[k].loss += r.packetsLost || 0;
                             inAgg[k].bytes += r.bytesReceived || 0;
+                            if (typeof r.jitter === 'number') {
+                                var jMs = r.jitter * 1000;
+                                inAgg[k].jitterMs = (typeof inAgg[k].jitterMs === 'number') ? Math.max(inAgg[k].jitterMs, jMs) : jMs;
+                            }
                         }
                     });
                 } catch (_) {}
+                // 6.5: resolve the live pair's local candidate → the address
+                // this device actually uses toward the peer.
+                if (entry._localCandidateId) {
+                    entry.localIp = localCands[entry._localCandidateId] || undefined;
+                    delete entry._localCandidateId;
+                }
                 var sAgg = {}, rAgg = {};
                 pc.getSenders().forEach(function (s) {
                     var kind = s.track ? s.track.kind : 'held';
@@ -10726,24 +12636,83 @@
     }
 
     function diagPeerHtml(p) {
-        var html = '<div style="margin-top:4px">▸ <b>' + esc(shortUid(p.uid)) + '</b>  [' + esc(p.connectionState) + (p.signalingState ? ' / ' + esc(p.signalingState) : '') + (p.error ? ' / ' + esc(p.error) : '') + ']</div>';
+        var html = '<div class="u-96ad6099" >▸ <b>' + esc(shortUid(p.uid)) + '</b>  [' + esc(p.connectionState) + (p.signalingState ? ' / ' + esc(p.signalingState) : '') + (p.error ? ' / ' + esc(p.error) : '') + (typeof p.pingMs === 'number' ? ' / ping ' + Math.round(p.pingMs) + ' ms' : '') + ']</div>';
         ['audio', 'video'].forEach(function (k) {
             var s = p.senders[k];
             var r = p.receivers[k];
             if (s) {
-                var warn = (k === 'video' && s.tracks > 0 && s.frames === 0) ? ' <span style="color:#f0b232">' + icon('warning') + ' no frames encoded (they see you black?)</span>' : '';
-                html += '<div style="padding-left:12px">send ' + k + (s.tracks > 1 ? ' ×' + s.tracks : '') + ': frames ' + s.frames + ' · pkts ' + s.packets + ' · loss ' + s.loss + ' · ' + fmtBytes(s.bytes) + ' · [E2EE ' + (s.transform ? '<span style="color:#57f287">✓</span>' : '<span style="color:#f23f42">✗</span>') + ']' + (s.trackStates.length ? ' · ' + s.trackStates.join(',') : '') + warn + '</div>';
+                var warn = (k === 'video' && s.tracks > 0 && s.frames === 0) ? ' <span class="u-6ae894ad" >' + icon('warning') + ' no frames encoded (they see you black?)</span>' : '';
+                html += '<div class="u-154255d2" >send ' + k + (s.tracks > 1 ? ' ×' + s.tracks : '') + ': frames ' + s.frames + ' · pkts ' + s.packets + ' · loss ' + s.loss + (typeof s.rttMs === 'number' ? ' · rtt ' + Math.round(s.rttMs) + ' ms' : '') + ' · ' + fmtBytes(s.bytes) + ' · [E2EE ' + (s.transform ? '<span class="u-dbaf6fc2" >✓</span>' : '<span class="u-abfdf04f" >✗</span>') + ']' + (s.trackStates.length ? ' · ' + s.trackStates.join(',') : '') + warn + '</div>';
             }
             if (r) {
-                var warn2 = (k === 'video' && r.tracks > 0 && r.frames === 0) ? ' <span style="color:#f0b232">' + icon('warning') + ' no frames decoded (black feed)</span>' : '';
-                html += '<div style="padding-left:12px">recv ' + k + (r.tracks > 1 ? ' ×' + r.tracks : '') + ': frames ' + r.frames + ' · pkts ' + r.packets + ' · loss ' + r.loss + ' · ' + fmtBytes(r.bytes) + ' · [E2EE ' + (r.transform ? '<span style="color:#57f287">✓</span>' : '<span style="color:#f23f42">✗</span>') + ']' + (r.trackStates.length ? ' · ' + r.trackStates.join(',') : '') + warn2 + '</div>';
+                var warn2 = (k === 'video' && r.tracks > 0 && r.frames === 0) ? ' <span class="u-6ae894ad" >' + icon('warning') + ' no frames decoded (black feed)</span>' : '';
+                html += '<div class="u-154255d2" >recv ' + k + (r.tracks > 1 ? ' ×' + r.tracks : '') + ': frames ' + r.frames + ' · pkts ' + r.packets + ' · loss ' + r.loss + (typeof r.jitterMs === 'number' ? ' · jitter ' + Math.round(r.jitterMs) + ' ms' : '') + ' · ' + fmtBytes(r.bytes) + ' · [E2EE ' + (r.transform ? '<span class="u-dbaf6fc2" >✓</span>' : '<span class="u-abfdf04f" >✗</span>') + ']' + (r.trackStates.length ? ' · ' + r.trackStates.join(',') : '') + warn2 + '</div>';
             }
         });
         var reasons = diagReasons(p);
         if (reasons.length) {
-            html += '<div style="padding-left:12px;margin-top:3px;color:#f0b232">' + reasons.join('<br>') + '</div>';
+            html += '<div class="u-7aad4784" >' + reasons.join('<br>') + '</div>';
         }
         return html;
+    }
+
+    // One block of plain text describing the last screen-share attempt. Built
+    // only from `_screenDiag` — no getStats, no device access — so it renders
+    // instantly and reads the same whether a share is live or long over. This
+    // is the "why did it not work on my phone" answer that needs no adb.
+    function screenDiagHtml() {
+        var d = _screenDiag;
+        var rows = [];
+        var stateColor = d.state === 'error' ? '#f23f42' : (d.state === 'capturing' ? '#57f287' : 'var(--text-primary)');
+        rows.push('<div>▸ <b>Screen share</b>  [<span style="color:' + stateColor + '">' + esc(d.state) + '</span>' + (d.path ? ' / ' + esc(d.path) : '') + ']</div>');
+        if (d.blockedBy) {
+            rows.push('<div class="u-154255d2" >' + icon('warning') + ' not attempted: ' + esc(d.blockedBy) + '</div>');
+        }
+        if (d.lastError) {
+            rows.push('<div class="u-154255d2" >' + icon('warning') + ' last error: ' + esc(String(d.lastError)) + '</div>');
+        }
+        if (d.probe) {
+            var p = d.probe;
+            rows.push('<div class="u-154255d2" >bridge: tauri ' + (p.hasTauri ? '✓' : '✗')
+                + ' · invoke ' + (p.hasInvoke ? '✓' : '✗')
+                + ' · Channel ' + (p.hasChannel ? '✓' : '✗')
+                + ' · android-ua ' + (p.isAndroid ? '✓' : '✗')
+                + ' · getDisplayMedia ' + (p.hasGetDisplayMedia ? '✓' : '✗') + '</div>');
+        }
+        if (d.path === 'native') {
+            rows.push('<div class="u-154255d2" >picker ' + (d.pickerShown ? 'shown' : 'not shown')
+                + ' · frames ' + d.frames
+                + ' · decoded ' + d.decoded
+                + ' · dropped ' + d.dropped
+                + ' · ' + fmtBytes(d.bytes)
+                + (d.w ? ' · ' + d.w + '×' + d.h + ' @' + (d.fps || 0) + 'fps' : '') + '</div>');
+            if (d.lastFrameAt) {
+                rows.push('<div class="u-154255d2" >last frame ' + Math.max(0, Math.round((Date.now() - d.lastFrameAt) / 1000)) + 's ago</div>');
+            }
+            // App audio. "Off" (nobody asked for it) and "error" (the device
+            // refused) are different findings, so they read differently.
+            if (d.audioState !== 'off') {
+                var audioColor = d.audioState === 'error' ? '#f0b232' : 'inherit';
+                rows.push('<div style="padding-left:12px;color:' + audioColor + '">app audio: ' + esc(d.audioState)
+                    + (d.audioRate ? ' @' + d.audioRate + 'Hz' : '')
+                    + ' · chunks ' + (d.audioFrames || 0)
+                    + (d.audioDropped ? ' · dropped ' + d.audioDropped : '')
+                    + (d.audioBytes ? ' · ' + fmtBytes(d.audioBytes) : '')
+                    + (d.audioError ? ' — ' + esc(d.audioError) : '') + '</div>');
+                if (d.audioState === 'error') {
+                    rows.push('<div class="u-2eded3b0" >' + icon('warning') + ' the screen audio was refused — Android only mirrors apps that allow playback capture (DRM/copy-protected audio never can), and the capture policy is per-app.</div>');
+                }
+            }
+            if (d.state === 'capturing' && d.frames === 0) {
+                rows.push('<div class="u-2eded3b0" >' + icon('warning') + ' the capture started but no frames have arrived — the native side is not producing images (is the foreground-service type mediaProjection actually applied?).</div>');
+            } else if (d.state === 'capturing' && d.decoded === 0) {
+                rows.push('<div class="u-2eded3b0" >' + icon('warning') + ' frames arrive but none decode — the WebView is not painting the captured JPEGs (out of memory, or a broken frame).</div>');
+            }
+        }
+        if (d.path === null && d.state === 'idle') {
+            rows.push('<div class="u-28814632" >No screen share attempted this session.</div>');
+        }
+        return '<div class="u-4e420aff" >' + rows.join('') + '</div>';
     }
 
     function renderVoiceDiag() {
@@ -10754,12 +12723,16 @@
             // The panel may have been closed or re-rendered meanwhile — only
             // paint if it's still the same element.
             if (el('voice-diag-list') !== list) return;
+            // The screen-share block is rendered even with no call in progress:
+            // a failed share is exactly the case where you open this panel, and
+            // by then the call may already be over.
             if (!peers.length) {
-                list.innerHTML = '<div style="color:var(--text-muted)">Not in a call — join a voice channel or DM call to see per-peer stats.</div>';
+                list.innerHTML = screenDiagHtml() + networkDiagHtml(peers)
+                    + '<div class="u-5872de20" >Not in a call — join a voice channel or DM call to see per-peer stats.</div>';
                 return;
             }
-            var html = peers.map(diagPeerHtml).join('');
-            html += '<div style="color:var(--text-muted);margin-top:6px">Updated ' + new Date(when).toLocaleTimeString() + ' · ' + peers.length + ' peer(s)</div>';
+            var html = screenDiagHtml() + networkDiagHtml(peers) + peers.map(diagPeerHtml).join('');
+            html += '<div class="u-c9ec6e7b" >Updated ' + new Date(when).toLocaleTimeString() + ' · ' + peers.length + ' peer(s)</div>';
             list.innerHTML = html;
         });
     }

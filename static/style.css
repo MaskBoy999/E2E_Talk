@@ -18,6 +18,20 @@
     --success: #4caf50;
     --hover-bg: rgba(79, 195, 247, 0.1);
     --active-bg: rgba(79, 195, 247, 0.18);
+
+    /* ── Aliases the stylesheet already referenced but that were NEVER defined.
+       Every `var(--bg-tertiary)`, `var(--bg-input)`, `var(--border-color)` and
+       `var(--text-secondary)` in inline styles and older rows was therefore
+       resolving to its hard-coded fallback (or to nothing at all), which is
+       why a few settings rows ignored the user's theme colours and looked
+       plain next to the panel around them. They are defined here as live
+       references to the real theme tokens, so a themed background/accent
+       reaches them too — in dark AND light mode (chat.js rewrites
+       --bg-secondary / --bg-border when the theme changes). */
+    --bg-tertiary: var(--bg-secondary);
+    --bg-input: var(--bg-secondary);
+    --border-color: var(--bg-border);
+    --text-secondary: var(--text-muted);
 }
 
 /* ─── Global scrollbar styling ─────────────────────────────────────── */
@@ -58,11 +72,67 @@ html, body {
     overflow: hidden;
 }
 
+/* How much of the layout the on-screen keyboard covers, in CSS px — set by
+   initKeyboardCompaction() in chat.js. It is 0 wherever the browser resizes the
+   page for the keyboard itself (`interactive-widget=resizes-content`, which is
+   Chrome/Android WebView and every phone this app is installed on), and the
+   keyboard's real height in a shell that instead scrolls the page up. The app
+   frame subtracts it, so the keyboard COMPACTS the layout instead of moving it
+   and the channel name stays on screen (see .app below). */
+html {
+    --kb-inset: 0px;
+}
+
 body {
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     background: var(--bg-primary);
     color: var(--text-primary);
     font-size: clamp(14px, 2.5vw, 16px);
+}
+
+/* ─── What may be selected ──────────────────────────────────────────────
+   Dragging across the app used to highlight whatever it crossed — a channel
+   name, a server row, a display name, an avatar's initial, a message — and the
+   browser threw its own copy/select actions over the same gestures that
+   reorder rows and open menus. So the chrome below is marked non-selectable.
+
+   Deliberately NOT `user-select: none` on `body`, which is the obvious way to
+   write this and the way it was written first: **Chromium will not let a
+   descendant opt back in when an ancestor is `none`** — a message line with
+   `user-select: text` under a `none` body selects nothing at all (measured,
+   with a real mouse drag, before choosing this shape). A blanket rule would
+   therefore take message text and the copyable codes with it. So the chrome
+   is listed here, the message text is decided explicitly below, and the
+   catch-all for everything else is the `selectstart` guard in chat.js.
+   Form fields and the code elements keep their own rules further down. */
+.server-strip,
+.sidebar,
+.chat-header,
+.members-panel,
+.channel-item,
+.dm-item,
+.channel-category-header,
+.server-group-header,
+.server-icon,
+.avatar,
+.message .header,
+.message .time-hover,
+.typing-indicator,
+.forwarded-indicator {
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+/* Form fields stay selectable: you have to be able to select what you typed.
+   Stated explicitly rather than left to the browser's treatment of controls,
+   so the exception is visible next to the rule that creates the need for it. */
+input,
+textarea,
+select,
+[contenteditable="true"],
+[contenteditable=""] {
+    -webkit-user-select: text;
+    user-select: text;
 }
 
 /* ===== App Background (device-local photo layer) =====
@@ -236,6 +306,19 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
     text-security: disc;
 }
 
+/* One reveal control per password field, and it is OURS.
+   Chromium-based Edge — which is also the WebView2 the desktop box runs in —
+   draws its own eye *inside* every password input unless the page removes it,
+   so each field showed two: the browser's tucked into the input's right edge and
+   the app's `.toggle-visibility-btn` next to it (see login.html /
+   `setupToggleVisibility` in auth.js). Microsoft's documented way to drop the
+   built-in one is this pseudo-element. Deliberately global: the same duplicate
+   appeared on every password field in the app, not just the auth pages. */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+    display: none;
+}
+
 .auth-input-row .toggle-visibility-btn {
     padding: clamp(10px, 2.5vw, 12px) clamp(12px, 3vw, 16px);
     background: transparent;
@@ -343,7 +426,9 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
 /* ===== App Layout ===== */
 .app {
     display: flex;
-    height: 100%;
+    /* `100%` minus the on-screen keyboard (see --kb-inset): the header stays
+       where it is and the message list is what gives up the space. */
+    height: calc(100% - var(--kb-inset, 0px));
 }
 
 /* ===== Server Strip ===== */
@@ -353,7 +438,14 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: clamp(6px, 1vw, 10px) 0;
+    /* Notch: the rail's *first row* (the DM button) is deliberately NOT pushed
+       down by the cutout — the rail is the app's home column and the user asked
+       for it to sit exactly where it always has. `scroll-padding-top` still
+       keeps a scrolled-to-top row reachable from under the cutout. The
+       name-bearing bars (.sidebar-header, .chat-header) keep their insets; it
+       was those that used to be covered. */
+    padding: clamp(6px, 1vw, 10px) 0 clamp(6px, 1vw, 10px);
+    scroll-padding-top: env(safe-area-inset-top, 0px);
     gap: clamp(4px, 0.8vw, 8px);
     overflow-y: auto;
     flex-shrink: 0;
@@ -371,7 +463,11 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: clamp(4px, 0.8vw, 8px);
+    /* No flex gap: the in-between drop slots below own ALL the space between
+       rail entries — exactly like the DM list. With a gap here the rail kept a
+       constant ~25px between icons (two flex gaps + the slot), while the DM
+       rows sat close together at rest and only spread out while dragging. */
+    gap: 0;
     width: 100%;
     padding-top: 4px;
 }
@@ -388,11 +484,7 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
     margin: 2px 0;
     border-radius: 3px;
     background: transparent;
-    transition: background 0.15s ease;
-}
-
-.server-list-dragging .server-drop-gap {
-    background: rgba(255, 255, 255, 0.06);
+    transition: background 0.15s ease, height 0.15s ease, margin 0.15s ease;
 }
 
 /* Slots *inside* an expanded folder: the same in-between space loose servers
@@ -407,6 +499,25 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
    the rail would otherwise leave nothing to drop onto above it. */
 .server-drop-gap.top {
     height: 4px;
+    margin: 0 0 2px;
+}
+
+/* Picking a server (or a folder) up opens the rail: the slots grow and tint, so
+   the room to drop *between* two icons appears only during the drag — the same
+   cue the DM list gives. At rest the entries sit close together. */
+.server-list-dragging .server-drop-gap {
+    height: 12px;
+    margin: 2px 0;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.server-list-dragging .server-drop-gap.inside {
+    height: 8px;
+    margin: 2px 0;
+}
+
+.server-list-dragging .server-drop-gap.top {
+    height: 10px;
     margin: 0 0 2px;
 }
 
@@ -503,7 +614,8 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
 }
 
 .sidebar-header {
-    padding: clamp(10px, 2.5vw, 16px);
+    /* Keep the server name clear of a camera notch (viewport-fit=cover). */
+    padding: calc(clamp(10px, 2.5vw, 16px) + env(safe-area-inset-top, 0px)) clamp(10px, 2.5vw, 16px) clamp(10px, 2.5vw, 16px);
     border-bottom: 1px solid var(--bg-border);
     display: flex;
     justify-content: space-between;
@@ -753,7 +865,8 @@ body, .app, .sidebar, .server-strip, .server-icon, .channel-item,
 }
 
 .chat-header {
-    padding: clamp(8px, 2vw, 12px) clamp(10px, 3vw, 16px);
+    /* Keep the channel name and header buttons below a camera notch. */
+    padding: calc(clamp(8px, 2vw, 12px) + env(safe-area-inset-top, 0px)) clamp(10px, 3vw, 16px) clamp(8px, 2vw, 12px);
     border-bottom: 1px solid var(--bg-border);
     display: flex;
     align-items: center;
@@ -1562,6 +1675,41 @@ body.show-msg-times-hover .message:hover .file-card .time-hover {
     white-space: pre-wrap;
 }
 
+/* Text the app asks you to read — a message body, a forwarded body, the pinned
+   list, the full-screen text/code viewer, a text preview, a document's own
+   words — is selectable **on a machine with a fine pointer**: reading a
+   conversation means quoting a line of it, and a code file exists to be copied
+   out of. Touch keeps all of it non-selectable, because there is no text cursor
+   to place and a press on a message has to stay a tap or a long-press.
+
+   The switch is `html.select-text`, written by `selectionFinePointer()` in
+   chat.js from the same `(any-pointer: fine)` question the `selectstart` guard
+   asks — a media query here and a media query there is exactly how the two
+   drifted apart before, so there is now only one answer. The default is
+   `none`, so a browser with scripts off keeps the touch rule. */
+.message .text,
+.forwarded .text,
+.pins-item-text,
+.text-viewer-content,
+.text-preview,
+.doc-view-text,
+.doc-view-docx,
+.doc-view-pdf .textLayer {
+    -webkit-user-select: none;
+    user-select: none;
+}
+html.select-text .message .text,
+html.select-text .forwarded .text,
+html.select-text .pins-item-text,
+html.select-text .text-viewer-content,
+html.select-text .text-preview,
+html.select-text .doc-view-text,
+html.select-text .doc-view-docx,
+html.select-text .doc-view-pdf .textLayer {
+    -webkit-user-select: text;
+    user-select: text;
+}
+
 /* ===== Chat Input ===== */
 .chat-input {
     padding: clamp(8px, 2vw, 12px) clamp(10px, 3vw, 16px);
@@ -1912,10 +2060,13 @@ body.show-msg-times-hover .message:hover .file-card .time-hover {
 /* ===== App-styled dropdowns =====
    .settings-select covers the settings selects (position, timestamps, read
    receipts); select.modal-input covers the security/voice dropdowns (session
-   length, heartbeat, video quality, black-feed watchdog). Both replace the
-   native grey control with a themed select + custom chevron. */
+   length, heartbeat, video quality, black-feed watchdog); select.settings-field
+   covers the settings tab's own selects (audio quality, captions, resolution,
+   watchdog, session length, heartbeat), which carry that class instead. All of
+   them replace the native grey control with a themed select + custom chevron. */
 .settings-select,
-select.modal-input {
+select.modal-input,
+select.settings-field {
     background-color: var(--bg-secondary);
     border: 1px solid var(--bg-border);
     color: var(--text-primary);
@@ -1931,11 +2082,13 @@ select.modal-input {
     max-width: 100%;
 }
 .settings-select:hover,
-select.modal-input:hover {
+select.modal-input:hover,
+select.settings-field:hover {
     border-color: var(--accent);
 }
 .settings-select:focus,
-select.modal-input:focus {
+select.modal-input:focus,
+select.settings-field:focus {
     outline: none;
     border-color: var(--accent);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
@@ -1958,6 +2111,16 @@ select.modal-input:focus {
         width: clamp(38px, 10vw, 48px);
         height: clamp(38px, 10vw, 48px);
         font-size: clamp(20px, 5vw, 26px);
+    }
+
+    /* Member-list role circle: a 10px dot is a fiddly tap target with a finger
+       and its colour is easy to miss, so it grows on mobile. Specificity is
+       bumped with .member-item to beat the base rule that appears later in the
+       file (same trick as the server-strip rules above). */
+    .member-item .role-circle {
+        width: 15px;
+        height: 15px;
+        min-width: 15px;
     }
 
     /* Collapsed group grid — scale down on mobile so the 2x2 mini-icons
@@ -3051,7 +3214,14 @@ select.modal-input:focus {
 
 .settings-tabs {
     display: flex;
-    gap: 0;
+    /* Real gaps between the tabs. With the old `gap: 0` plus `flex: 1` the
+       labels were squashed until neighbouring words touched ("Notifica
+       tions"), which read as one word. Tabs keep their natural width now and
+       the strip scrolls if they do not fit. */
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
     border-bottom: 1px solid var(--bg-border);
     margin-bottom: 16px;
 }
@@ -3215,15 +3385,18 @@ select.modal-input:focus {
 }
 
 .settings-tab {
-    flex: 1;
+    /* Natural width (never squashed into its neighbour), with breathing room
+       on both sides of every word. */
+    flex: 0 0 auto;
+    white-space: nowrap;
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
     color: var(--text-muted);
-    padding: 10px 0;
+    padding: 10px 12px;
     font-size: 14px;
     cursor: pointer;
-    transition: color 0.15s, border-color 0.15s;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
     border-radius: 8px 8px 0 0;
 }
 .settings-tab:hover {
@@ -3257,6 +3430,128 @@ select.modal-input:focus {
     margin-bottom: 12px;
     line-height: 1.4;
 }
+
+/* ── Settings controls (0.2.30) ───────────────────────────────────────────
+   Rows added over the last few batches styled themselves inline and with the
+   browser's default widgets, which is why a few of them read as plain next to
+   the toggle-slider rows around them. These rules are the shared look: any
+   checkbox, text/number field or select inside a settings panel gets it with
+   no per-row styling. `.settings-toggle` is deliberately excluded — its input
+   is hidden and its `.toggle-slider` is the visible control. */
+.settings-panel label:not(.settings-toggle) > input[type="checkbox"],
+.settings-panel label:not(.settings-toggle) input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    flex: 0 0 auto;
+    margin: 0;
+    border: 1px solid var(--bg-border);
+    border-radius: 5px;
+    background: var(--bg-input, var(--bg-tertiary));
+    cursor: pointer;
+    position: relative;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+.settings-panel label:not(.settings-toggle) input[type="checkbox"]:hover {
+    border-color: var(--accent);
+}
+.settings-panel label:not(.settings-toggle) input[type="checkbox"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.settings-panel label:not(.settings-toggle) input[type="checkbox"]:checked::after {
+    content: '';
+    position: absolute;
+    left: 6px;
+    top: 2px;
+    width: 4px;
+    height: 9px;
+    border: solid #fff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+.settings-panel label:not(.settings-toggle) input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* One look for every field in the panel: matches the toggle rows' height and
+   the panel's own colours instead of the browser default. */
+.settings-field {
+    display: block;
+    width: 100%;
+    max-width: 280px;
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: var(--bg-input, var(--bg-tertiary));
+    color: var(--text-primary);
+    border: 1px solid var(--bg-border);
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    line-height: 1.3;
+    box-sizing: border-box;
+}
+.settings-field:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+.settings-field-narrow { max-width: 110px; }
+select.settings-field { cursor: pointer; }
+
+/* A checkbox row: the visible control is the checkbox itself (styled above), so
+   the row only has to lay it out. */
+.settings-check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+    line-height: 1.4;
+}
+.settings-row-label {
+    font-size: 13px;
+    color: var(--text-primary);
+    line-height: 1.4;
+}
+
+/* Small label above a field, and the panel's own sub-headings. */
+.settings-field-label {
+    display: block;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.settings-subhead {
+    margin-top: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+.settings-subhead span {
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
+/* The test/reset buttons the haptics rows carry, at the panel's scale. */
+.settings-small-btn {
+    margin-top: 8px;
+    margin-left: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-tertiary);
+    border: 1px solid var(--bg-border);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+}
+.settings-small-btn:first-of-type { margin-left: 0; }
+.settings-small-btn:hover { border-color: var(--accent); color: var(--accent); }
 
 /* Session & Security Log (Settings → Security) */
 .session-log-list {
@@ -4753,12 +5048,22 @@ select.modal-input:focus {
     color: var(--text-primary);
     word-break: break-word;
     line-height: 1.3;
+    /* A file name / mime type is a single long token ('Protocol_...docx',
+       'application/vnd.openxmlformats-officedocument...'). `break-word`
+       alone does not force a break inside a word when the container can still
+       be widened, so the card grew past the viewport and the whole message
+       list got a horizontal scrollbar. `anywhere` always breaks. */
+    overflow-wrap: anywhere;
+    min-width: 0;
 }
 
 .file-meta {
     font-size: 12px;
     color: var(--text-faint);
     margin-top: 2px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
 }
 
 .file-preview {
@@ -5971,6 +6276,156 @@ select.modal-input:focus {
     color: var(--text-muted);
 }
 
+/* ===== Editor modals: phone layout =====
+   The editors were laid out for a wide window: title, tools, undo/redo and
+   Cancel/Confirm all sat on one row, so on a phone the title was squeezed to a
+   sliver and the action buttons wrapped into a second, ragged row. Below 640px
+   the title takes its own line, the tool strip scrolls horizontally instead of
+   wrapping, and the actions stay pinned to the right. Touch targets grow to
+   40px because a 34px button is a mis-tap on a phone. */
+@media (max-width: 640px) {
+    .photo-edit-header,
+    .video-edit-header,
+    .audio-edit-header {
+        padding: 8px 10px;
+        gap: 6px;
+    }
+    .photo-edit-title,
+    .video-edit-title,
+    .audio-edit-title {
+        flex: 1 1 100%;
+        order: -1;
+        margin-right: 0;
+        font-size: 14px;
+    }
+    /* Tools + history scroll sideways together instead of wrapping into rows
+       that push the buttons the user needs off the screen. */
+    .photo-edit-tools,
+    .video-edit-tools,
+    .audio-edit-tools {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+    }
+    .photo-edit-tools::-webkit-scrollbar,
+    .video-edit-tools::-webkit-scrollbar,
+    .audio-edit-tools::-webkit-scrollbar {
+        display: none;
+    }
+    .photo-tool-btn,
+    .photo-history-btn {
+        width: 40px;
+        height: 40px;
+        flex: 0 0 auto;
+    }
+    .photo-edit-history {
+        flex: 0 0 auto;
+    }
+    .photo-edit-actions,
+    .video-edit-actions,
+    .audio-edit-actions {
+        flex: 0 0 auto;
+        margin-left: auto;
+    }
+    .photo-edit-actions .btn-cancel,
+    .photo-edit-actions .btn-invite,
+    .video-edit-actions .btn-cancel,
+    .video-edit-actions .btn-invite,
+    .audio-edit-actions .btn-cancel,
+    .audio-edit-actions .btn-invite {
+        padding: 9px 13px;
+        font-size: 12px;
+    }
+    .photo-brush-settings,
+    .photo-edit-draw-actions {
+        padding: 8px 10px;
+        gap: 10px;
+    }
+    .photo-bs-label input[type="range"] {
+        width: 72px;
+    }
+    .photo-crop-handle {
+        width: 18px;
+        height: 18px;
+    }
+    .photo-crop-handle-tl { top: -9px; left: -9px; }
+    .photo-crop-handle-tr { top: -9px; right: -9px; }
+    .photo-crop-handle-bl { bottom: -9px; left: -9px; }
+    .photo-crop-handle-br { bottom: -9px; right: -9px; }
+    /* The cut timeline keeps its toolbar on one row but lets the hint wrap. */
+    .video-cut-timeline {
+        padding: 10px;
+    }
+    .video-cut-toolbar {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .video-cut-hint {
+        flex: 1 1 100%;
+        margin-left: 0;
+    }
+    .video-crop-preview {
+        max-width: 40%;
+        padding: 4px;
+    }
+    .video-crop-preview canvas {
+        max-width: 110px;
+        max-height: 84px;
+    }
+    .audio-edit-body {
+        padding: 12px;
+        gap: 10px;
+    }
+    .audio-edit-waveform {
+        height: 70px;
+    }
+    .audio-cut-timeline {
+        padding: 10px;
+    }
+    .audio-vol-label input[type="range"] {
+        width: 120px;
+    }
+    /* PDF editor (built in doc-preview.js): the two side panels become a
+       horizontal thumbnail strip on top and a wrapping tool area below. */
+    #pdf-editor-overlay .pdf-editor-header {
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 8px 10px;
+    }
+    #pdf-editor-overlay .pdf-editor-header > div {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    #pdf-editor-overlay .pdf-editor-main {
+        flex-direction: column;
+    }
+    #pdf-thumb-panel {
+        width: auto !important;
+        flex-direction: row !important;
+        max-height: 128px;
+        padding: 6px !important;
+        overflow-x: auto;
+        overflow-y: hidden;
+        border-right: none !important;
+        border-bottom: 1px solid #333;
+    }
+    #pdf-tools-panel {
+        width: auto !important;
+        flex-direction: row !important;
+        flex-wrap: wrap;
+        align-items: center;
+        max-height: 34vh;
+        padding: 8px !important;
+        border-left: none !important;
+        border-top: 1px solid #333;
+    }
+}
+
 /* ===== Multi-File Gallery in Messages ===== */
 .msg-file-gallery {
     background: var(--bg-secondary);
@@ -6237,6 +6692,13 @@ select.modal-input:focus {
     box-shadow: 0 2px 8px rgba(0,0,0,0.3);
 }
 .message:hover .message-actions { display: flex; }
+/* Settings → Display → Message Actions: 'always' keeps the row up (the
+   touch-friendly choice, since a phone has no hover), 'off' hides it
+   everywhere. The row is identical on desktop and touch — pin, react, edit,
+   delete and the ⋯ menu button all together, which is what a desktop already
+   showed and a phone now does too. */
+body.show-msg-actions-always .message-actions { display: flex; }
+body.show-msg-actions-off .message-actions { display: none !important; }
 .msg-action-btn {
     background: none;
     border: none;
@@ -6983,6 +7445,28 @@ body.show-msg-times .forward-preview .time-hover {
 body.show-msg-status-always .message .content .msg-status,
 body.show-msg-status-hover .message:hover .content .msg-status {
     display: block;
+}
+/* …and in hover mode it must not *move* the message when it appears.
+
+   It is a float, and a float that appears grows `.content`'s height. The
+   message list pins its content to the bottom (`.message-list::before {
+   flex: 1 }`), so growing the hovered message pushes the message **up** by the
+   receipt line's whole height — measured: the message text sat at y=546 at rest
+   and at y=527 with the pointer on it. A reader aiming at the first line to
+   start a selection therefore pressed 19 px lower than they aimed, which lands
+   mid-message: the gesture works "if you start somewhere in the middle" and not
+   when you start at the beginning, and it is decided by whether the pointer was
+   already over the message. Hover-revealed chrome must not reflow text — the
+   timestamp above is absolutely positioned for the same reason.
+
+   Taken out of flow the receipt stays exactly where it was (the bottom of the
+   content box, right-aligned) and nothing moves. `always` mode is unchanged: it
+   is on for every message at once, so there is no state to jump between. */
+body.show-msg-status-hover .message .content .msg-status {
+    float: none;
+    position: absolute;
+    right: 0;
+    top: 100%;
 }
 .msg-status.read {
     color: var(--accent, #4fc3f7);
@@ -10058,6 +10542,30 @@ body.resizing-dm { cursor: ns-resize !important; user-select: none; }
     align-items: center;
     justify-content: center;
 }
+
+/* ── Native (Android) picture-in-picture ───────────────────────────────────
+   Android's system WebView has no Picture-in-Picture API, so the box uses the
+   platform's *activity* PiP: the system shrinks the whole window, and
+   `voice.js` puts the chosen tile in a body-level `.voice-fs-wrap` (so rotation,
+   mirror and the contain-fit are byte-for-byte the fullscreen behaviour) while
+   this class hides everything else.
+
+   `visibility` rather than `display:none` on purpose: the app keeps its layout,
+   so nothing that measures a tile, a canvas or a scroll container sees a
+   zero-sized world and re-renders into a broken state while the PiP window is
+   up. The wrapper has to be re-shown explicitly because visibility is an
+   inherited property. */
+body.e2e-pip-active {
+    background: #000 !important;
+    overflow: hidden !important;
+}
+body.e2e-pip-active * {
+    visibility: hidden !important;
+}
+body.e2e-pip-active .e2e-pip-wrap,
+body.e2e-pip-active .e2e-pip-wrap * {
+    visibility: visible !important;
+}
 .voice-fs-wrap video,
 .voice-fs-wrap video.remote-video-tile,
 .voice-fs-wrap video.voice-self-video,
@@ -11081,6 +11589,31 @@ body.resizing-dm { cursor: ns-resize !important; user-select: none; }
     cursor: default;
 }
 
+/* The circle the user last tapped is ringed, so "which role is this label
+   talking about" stays obvious while the label is open. */
+.role-circle.role-circle-open {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 0 0 3px var(--accent, #5865f2);
+}
+
+/* Tap tooltip for the role circle (phones have no hover). Floated on <body> and
+   positioned in JS, so the member list's scroll/overflow cannot clip it.
+   pointer-events:none keeps it from swallowing a tap aimed at the row it covers
+   — the tap that dismisses it is the tap the underlying row already receives. */
+.role-circle-label {
+    position: fixed;
+    pointer-events: none;
+    z-index: 10000;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg-secondary, #232428);
+    color: var(--text-primary, #fff);
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    font-size: 12px;
+    line-height: 1.3;
+    white-space: nowrap;
+}
+
 .roles-list {
     display: flex;
     flex-direction: column;
@@ -11502,3 +12035,1027 @@ body.resizing-dm { cursor: ns-resize !important; user-select: none; }
     outline: none;
     border-color: var(--accent, #4fc3f7);
 }
+
+/* ─── Screen-share sheet (mobile) ──────────────────────────────────── */
+/* Discord-style settings sheet: it exists because the Android capture is
+   one-shot — the answer has to be given before the system picker mints the
+   MediaProjection token. Bottom-anchored so it reads as a phone sheet, above
+   every other layer (the call UI sits at ~100000). */
+.share-sheet-overlay {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 100050;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.6);
+}
+.share-sheet {
+    width: 100%;
+    max-width: 480px;
+    max-height: 88vh;
+    overflow-y: auto;
+    background: var(--bg-secondary);
+    border: 1px solid var(--bg-border);
+    border-radius: 16px 16px 0 0;
+    padding: 18px 16px 18px;
+    padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    color: var(--text-primary);
+}
+.share-sheet-title {
+    font-size: 18px;
+    font-weight: 600;
+    text-align: center;
+    margin-bottom: 6px;
+}
+.share-sheet-section {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin: 16px 0 8px;
+}
+.share-sheet-switch {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--bg-border);
+    border-radius: 10px;
+    font-size: 15px;
+    cursor: pointer;
+}
+.share-sheet-switch-label {
+    flex: 1 1 auto;
+}
+.share-sheet-switch input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+}
+.share-sheet-track {
+    position: relative;
+    flex: 0 0 auto;
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    background: var(--bg-border);
+    transition: background 0.15s ease;
+}
+.share-sheet-knob {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 0.15s ease;
+}
+.share-sheet-switch input:checked + .share-sheet-track {
+    background: var(--accent);
+}
+.share-sheet-switch input:checked + .share-sheet-track .share-sheet-knob {
+    transform: translateX(20px);
+}
+.share-sheet-switch input:focus-visible + .share-sheet-track {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+.share-sheet-hint {
+    margin: 8px 2px 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-muted);
+}
+.share-sheet-start {
+    width: 100%;
+    margin-top: 16px;
+    padding: 13px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #0d1b2a;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.share-sheet-start:hover {
+    background: var(--accent-hover);
+}
+
+/* 5.6 key vault lock screen — covers the app before any module has read a
+   value, so nothing half-populated is visible behind it. */
+.vault-lock-overlay {
+    position: fixed;
+    inset: 0;
+    /* Above the boot spinner (#loading-overlay, 99999) — while locked the lock
+       screen IS the boot UI. */
+    z-index: 100000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-primary);
+    padding: 20px;
+}
+.vault-lock-card {
+    width: 100%;
+    max-width: 380px;
+    padding: 22px;
+    border: 1px solid var(--bg-border);
+    border-radius: 12px;
+    background: var(--bg-secondary);
+}
+.vault-lock-title {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+.vault-lock-hint {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    margin: 0 0 6px;
+}
+.vault-lock-bio {
+    width: 100%;
+    margin-top: 10px;
+    padding: 10px;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.vault-lock-error {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--danger);
+}
+.vault-lock-forget {
+    display: block;
+    width: 100%;
+    margin-top: 12px;
+    padding: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+/* 1.7 on-device captions — a display-only overlay, hidden until captions run. */
+.captions-panel {
+    display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 76px;
+    transform: translateX(-50%);
+    width: min(680px, 92vw);
+    z-index: 2500;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.78);
+    border: 1px solid var(--bg-border);
+    pointer-events: none;
+}
+.captions-panel.captions-open {
+    display: block;
+}
+.captions-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+}
+.captions-badge {
+    color: var(--accent);
+}
+.captions-live {
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+}
+.captions-live:empty {
+    display: none;
+}
+.captions-line {
+    font-size: 14px;
+    line-height: 1.4;
+    color: #fff;
+    margin-bottom: 4px;
+}
+.captions-line-live {
+    opacity: 0.7;
+}
+.captions-who {
+    color: var(--accent);
+    margin-right: 8px;
+    font-weight: 600;
+}
+.captions-text {
+    word-break: break-word;
+}
+/* Document views built in doc-preview.js. Each renderer sets its own colours
+   (a Word page is white paper), but the shared pieces live here so every view
+   is legible on a phone as well as a desktop. */
+.doc-view {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+/* The sandboxed document frames (docx-sandbox, xlsx-sandbox): the renderer
+   sizes their height from the frame's own postMessage report; the width
+   is the column. */
+.docx-sandbox,
+.xlsx-sandbox {
+    display: block;
+    width: 100%;
+    border: 0;
+}
+
+/* A file this app genuinely cannot render (a Word 97-2003 .doc): the card
+   names the format and the way out. Sized for a phone first, centred on a
+   desktop. */
+.doc-view-notice {
+    max-width: 520px;
+    margin: 0 auto;
+    padding: 28px 20px;
+    text-align: center;
+    color: var(--text-muted);
+}
+.doc-view-notice-icon {
+    color: var(--accent);
+    margin-bottom: 10px;
+}
+.doc-view-notice-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+.doc-view-notice-body {
+    font-size: 13px;
+    line-height: 1.55;
+}
+.doc-view-notice-name {
+    margin-top: 12px;
+    font-size: 12px;
+    font-family: ui-monospace, Consolas, monospace;
+    opacity: 0.75;
+    word-break: break-all;
+}
+/* Extracted text (an RTF .doc, the text inside .gz): monospace, wrapping, and
+   never wider than the viewport. */
+.doc-view-extract {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 16px;
+}
+.doc-view-note {
+    font-size: 12px;
+    color: var(--text-muted);
+    border-left: 3px solid var(--accent);
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 4px;
+    padding: 6px 10px;
+    margin-bottom: 14px;
+}
+.doc-view-text {
+    margin: 0;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-primary, #eee);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+    .doc-view-notice {
+        padding: 20px 14px;
+    }
+    .doc-view-extract {
+        padding: 10px;
+    }
+    .doc-view-text {
+        font-size: 12.5px;
+    }
+}
+
+/* ─── Markdown rendering (untrusted message / file-preview content) ─────
+   renderMarkdown() used to emit these rules as inline styles on every node,
+   which made them impossible to restyle from a custom-CSS upload. They are
+   classes now, so anything here can be overridden from Settings → CSS. */
+.md-quote {
+    border-left: 3px solid #569cd6;
+    padding: 8px 12px;
+    color: #aaa;
+    margin: 8px 0;
+    background: rgba(86, 156, 214, 0.06);
+    border-radius: 0 4px 4px 0;
+}
+.md-task {
+    margin-right: 6px;
+    vertical-align: middle;
+}
+.md-li-num {
+    color: #888;
+    margin-right: 6px;
+    min-width: 20px;
+    display: inline-block;
+}
+.md-li-bullet {
+    color: #569cd6;
+    margin-right: 6px;
+}
+.md-li {
+    /* --md-indent is a unitless depth level (0..12), emitted inline because it
+       is computed per line; the declaration itself lives here so custom CSS
+       can override it. */
+    padding-left: calc(4px + var(--md-indent, 0) * 20px);
+    margin: 3px 0;
+    line-height: 1.6;
+}
+.md-table-wrap {
+    overflow-x: auto;
+    margin: 8px 0;
+}
+.md-table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 13px;
+}
+.md-table th {
+    padding: 6px 12px;
+    border-bottom: 2px solid #3d3d3d;
+    font-weight: 600;
+    background: #252526;
+    color: #d4d4d4;
+}
+.md-table td {
+    padding: 6px 12px;
+    border-bottom: 1px solid #2d2d2d;
+    background: #252526;
+    color: #d4d4d4;
+}
+.md-table tr:nth-child(even) td {
+    background: #1e1e1e;
+}
+.md-align-center {
+    text-align: center;
+}
+.md-align-right {
+    text-align: right;
+}
+.md-strong {
+    color: #e0e0e0;
+}
+.md-em {
+    color: #d0d0d0;
+}
+.md-del {
+    color: #888;
+}
+.md-mark {
+    background: #5a4a18;
+    color: #e0e0e0;
+    padding: 1px 4px;
+    border-radius: 2px;
+}
+.md-inline-code {
+    background: #2d2d2d;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: monospace;
+    color: #e06c75;
+    font-size: 12px;
+}
+.md-link {
+    color: #569cd6;
+    text-decoration: none;
+    border-bottom: 1px solid #569cd666;
+}
+.md-image {
+    max-width: 100%;
+    border-radius: 4px;
+    margin: 4px 0;
+}
+.md-sub {
+    font-size: 0.8em;
+}
+.md-sup {
+    font-size: 0.8em;
+}
+.md-code-wrap {
+    position: relative;
+    margin: 8px 0;
+}
+.md-pre {
+    background: #1e1e1e;
+    border: 1px solid #3d3d3d;
+    border-radius: 6px;
+    padding: 12px;
+    margin: 0;
+    overflow-x: auto;
+    font-family: monospace;
+    font-size: 13px;
+    color: #d4d4d4;
+    line-height: 1.5;
+}
+.md-h {
+    color: #e0e0e0;
+}
+.md-h1 { margin: 16px 0 8px; font-size: 22px; font-weight: 700; }
+.md-h2 { margin: 14px 0 6px; font-size: 19px; font-weight: 600; }
+.md-h3 { margin: 12px 0 6px; font-size: 16px; font-weight: 600; }
+.md-h4 { margin: 10px 0 4px; font-size: 15px; font-weight: 500; }
+.md-h5 { margin: 8px 0 4px;  font-size: 14px; font-weight: 500; }
+.md-h6 { margin: 6px 0 4px;  font-size: 13px; font-weight: 500; }
+.md-hr {
+    border: none;
+    border-top: 1px solid #3d3d3d;
+    margin: 12px 0;
+}
+.md-p {
+    margin: 4px 0;
+    line-height: 1.6;
+}
+/* ─── Extracted inline styles ──────────────────────────────────────────
+   Every rule here replaced a static inline `style="…"` (phase 1: attributes,
+   tools/inline-style-to-class.mjs) or a static literal `el.style.x = "…"`
+   write (phase 2: tools/js-style-writes-to-class.mjs) so a custom-CSS
+   upload can override it — inline styles always beat a stylesheet, classes
+   do not. `display`/`opacity` and the read-back geometry properties were
+   deliberately left inline; the app and tests read them as flags and
+   numbers. Do not delete a rule wholesale: a class is still referenced by
+   the element it came from. */
+.u-132d318f { max-width:170px }
+.u-01b24d95 { resize:none;overflow-y:auto;min-height:36px;max-height:120px;padding:8px 12px; }
+.u-91a87015 { text-align:center }
+.u-ab236403 { margin-bottom:8px;color:var(--accent) }
+.u-50be9154 { margin-bottom:24px;color:var(--text-muted);font-size:13px }
+.u-5647cb98 { justify-content:center;margin-top:16px }
+.u-e9d4059c { width:100%;padding:10px 14px;margin-bottom:16px;border:1px solid #2a2a4a;border-radius:8px;background:#1a1a2e;color:#e0e0e0;font-size:16px; }
+.u-5793304a { border-color:var(--danger);color:var(--danger) }
+.u-79a1c5a5 { margin-bottom:16px; }
+.u-573f7ce0 { color:var(--text-muted);font-size:13px;margin-right:12px; }
+.u-613a61a1 { color:var(--text-muted);font-size:13px; }
+.u-ea1e2a1d { max-width:620px;max-height:85vh;overflow-y:auto }
+.u-7a23ddbd { margin-bottom:12px;color:var(--accent);font-size:15px; }
+.u-ddd36873 { margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--bg-border) }
+.u-5f3f7844 { font-size:12px;padding:5px 12px; }
+.u-2cf3baea { margin-top:4px;font-size:11px;color:var(--text-muted) }
+.u-e5280047 { z-index:2; }
+.u-9cd6ee18 { font-size:11px;color:var(--text-muted);margin:6px 0; }
+.u-e71ae94b { font-size:12px; }
+.u-da05748b { height:6px;border-radius:3px;background:var(--bg-secondary);overflow:hidden; }
+.u-3036d02f { width:0%;height:100%;background:var(--accent);transition:width 0.2s; }
+.u-62714d3f { font-size:11px;color:var(--text-muted);margin-top:4px; }
+.u-360b2702 { font-size:14px;color:var(--text-primary) }
+.u-0c452e01 { margin-top:6px;font-size:12px;color:var(--text-muted) }
+.u-c8311500 { margin-bottom:8px;color:var(--text-primary);font-size:13px; }
+.u-abf06627 { margin-top:16px;padding-top:12px;border-top:1px solid var(--bg-border) }
+.u-5bbed932 { margin:0;color:var(--text-primary);font-size:13px }
+.u-8494ee64 { font-size:11px;color:var(--text-muted);margin-bottom:8px }
+.u-fdf33f23 { margin-bottom:8px }
+.u-f5554e45 { margin:8px 0 }
+.u-9d3f8575 { font-size:13px;color:var(--text-primary) }
+.u-96607bd3 { font-size:12px;color:var(--text-primary);font-weight:600 }
+.u-11a50812 { font-size:11px }
+.u-4ea9d16b { margin-bottom:12px;color:var(--accent) }
+.u-be81e415 { text-transform:uppercase;letter-spacing:2px; }
+.u-87ae40b4 { max-width:300px;text-align:center }
+.u-a805525b { color:var(--accent) }
+.u-47763ac0 { font-size:48px;line-height:1;margin:12px 0 4px }
+.u-c2d190c7 { width:48px;height:48px;object-fit:contain }
+.u-87c136df { margin-bottom:16px }
+.u-0fd8744d { max-width:420px }
+.u-30baa243 { max-height:300px;overflow-y:auto }
+.u-b1279a83 { width:100%;height:100%;object-fit:cover; }
+.u-3b6a3a65 { cursor:pointer }
+.u-b1ecc496 { margin-top:8px; }
+.u-cec36483 { color:var(--accent);border-color:var(--accent); }
+.u-9b59a183 { padding-bottom:12px;border-bottom:1px solid var(--bg-border) }
+.u-8a77e5a3 { margin-top:8px }
+.u-d6f2af6e { margin-top:14px }
+.u-fe7b4979 { margin-top:6px }
+.u-ea646701 { padding-bottom:12px;border-bottom:1px solid var(--bg-border);margin-top:16px }
+.u-834911af { min-height:16px;margin:6px 0 0 }
+.u-9e04028d { margin:0;flex:1;min-width:200px }
+.u-55585d51 { max-width:260px }
+.u-eed0f8fb { font-weight:600 }
+.u-5872de20 { color:var(--text-muted) }
+.u-4ba40a15 { margin-left:12px;padding:3px 12px;font-size:12px;background:#d32f2f;color:#fff;border:none;border-radius:4px;cursor:pointer; }
+.u-dd2196f8 { margin-left:6px;padding:3px 12px;font-size:12px;background:transparent;color:#aaa;border:1px solid #555;border-radius:4px;cursor:pointer; }
+.u-cb5a88fc { margin-top:4px;font-size:13px; }
+.u-63312162 { font-weight:600;margin-bottom:4px; }
+.u-b17b0beb { font-size:11px;color:var(--text-muted);margin-top:3px; }
+.u-d59a4f23 { font-size:12px;color:var(--text-secondary); }
+.u-cad980f4 { width:100%; }
+.u-9b4e79d3 { font-size:11px;color:var(--text-muted); }
+.u-2fd7789b { margin-top:6px; }
+.u-d2c171b1 { margin-top:10px }
+.u-58b17f4a { font-size:13px;color:var(--text-muted) }
+.u-5583a67e { margin-top:16px;border-top:1px solid var(--bg-border);padding-top:16px }
+.u-f30e7a7c { color:var(--text-muted);font-weight:400;font-size:12px }
+.u-96ad6099 { margin-top:4px }
+.u-457f2b7f { margin-top:8px;font-size:12px;color:var(--text-muted) }
+.u-865c33f0 { font-size:12px;color:var(--text-muted) }
+.u-d8a81eac { margin-top:10px; }
+.u-8a359a76 { margin-top:16px; }
+.u-4588f135 { margin-top:10px;font-size:12px;color:var(--text-muted) }
+.u-301af42c { flex:1;margin-bottom:0; }
+.u-810fdb7a { white-space:nowrap;font-size:13px;padding:8px 16px;margin:0; }
+.u-e4ad4a16 { margin-bottom:8px; }
+.u-7623f055 { flex:1; }
+.u-e78c7fe9 { font-size:13px;padding:8px 16px; }
+.u-8a0e5147 { margin-top:8px;font-size:13px; }
+.u-0b87e9e0 { font-weight:600; }
+.u-b129f2fc { color:var(--text-muted,#888);font-size:13px; }
+.u-f836a58a { max-width:160px; }
+.u-ef407bde { font-size:12px;padding:6px 14px; }
+.u-a7affba7 { font-size:12px;padding:6px 14px;background:var(--text-muted,#888);color:#fff; }
+.u-d4e3d555 { margin-top:10px;background:var(--danger,#ed4245);color:#fff; }
+.u-83f4c875 { margin-top:8px;font-weight:600; }
+.u-e6558dda { margin-top:6px;font-size:13px; }
+.u-033fc1e4 { color:var(--danger,#ed4245);margin-bottom:8px; }
+.u-9e3fe2f0 { background:var(--danger,#ed4245);color:#fff; }
+.u-6170d94c { margin-left:8px; }
+.u-90a6f8ec { color:var(--text-primary);margin:0 0 12px }
+.u-a3ede179 { color:var(--text-muted);font-size:12px;margin:0 0 12px }
+.u-3a670404 { margin-top:8px;padding:7px 9px;border-radius:6px;background:var(--bg-tertiary);color:var(--text-primary);border:1px solid var(--border-color) }
+.u-6b3699a1 { font-size:12px;color:var(--text-secondary);margin-top:6px }
+.u-a828909e { max-width:200px }
+.u-2d30a691 { font-size:12px;color:var(--text-secondary) }
+.u-651945a0 { min-width:120px }
+.u-ead6fb9c { font-size:13px;color:var(--text-secondary) }
+.u-1c6bb4b3 { font-size:12px;color:var(--text-secondary);min-width:60px }
+.u-1c671c8f { flex:1;height:16px;background:var(--bg-primary);border-radius:8px;overflow:hidden;position:relative }
+.u-f8749616 { width:0%;height:100%;background:linear-gradient(90deg,#2ecc71,#f1c40f,#e74c3c);border-radius:8px;transition:width 60ms ease-out }
+.u-7491483f { font-size:11px;color:var(--text-muted) }
+.u-1612a38c { margin-top:4px;color:var(--warning,#f0b232); }
+.u-a3a55686 { margin-top:4px; }
+.u-ca7add7d { margin-top:16px;font-size:12px;color:var(--text-secondary);font-weight:600 }
+.u-71197a95 { color:var(--text-muted,#888);font-weight:400 }
+.u-56f43562 { margin-top:12px }
+.u-566ccd38 { border-color:var(--danger,#ed4245) }
+.u-8cf01a7f { margin-top:8px;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.55;color:var(--text-primary);max-height:300px;overflow:auto;background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:6px;padding:8px 10px;white-space:pre-wrap;word-break:break-word }
+.u-765d57b5 { max-width:560px }
+.u-da12f285 { margin-bottom:12px }
+.u-bf992ad0 { font-size:12px;color:var(--text-muted);margin-bottom:4px }
+.u-40acbb68 { height:4px;background:var(--bg-secondary,#1a1a2e);border-radius:2px;overflow:hidden }
+.u-7fbcae15 { height:100%;background:var(--accent,#4fc3f7);width:0%;transition:width .3s }
+.u-7d01ca10 { width:100%;padding:6px 10px;margin-bottom:8px;border:1px solid var(--border,#333);border-radius:6px;background:var(--bg-secondary,#1a1a2e);color:var(--text,#e0e0e0);font-size:13px;box-sizing:border-box; }
+.u-4294bfa9 { max-width:500px }
+.u-a7f6873a { max-height:300px;overflow-y:auto;margin-bottom:12px }
+.u-620baece { max-width:480px;position:relative;overflow:visible }
+.u-ff77844c { transform:scaleX(-1) }
+.u-aed3b51d { gap:8px;flex-wrap:wrap;justify-content:space-between }
+.u-6c4e7058 { border-color:var(--accent);color:var(--accent) }
+.u-6cb285c6 { font-size:12px }
+.u-9897f0f0 { margin:0;color:#d4d4d4 }
+.u-924b313a { background:none;border:none;color:#aaa;font-size:20px;cursor:pointer }
+.u-ce728f3d { color:#888;text-align:center;padding:40px 20px;font-size:14px; }
+.u-57130090 { border-top:1px solid var(--bg-border);padding-top:12px;margin-top:12px }
+.u-46842656 { max-width:420px;max-height:60vh;overflow-y:auto }
+.u-470791b6 { width:100%;padding:8px 12px;margin-bottom:10px;border-radius:6px;border:1px solid var(--bg-border);background:var(--bg-primary);color:var(--text-primary);font-size:13px;outline:none;box-sizing:border-box; }
+.u-408f3cb6 { margin:6px 12px }
+.u-6208d826 { max-height:400px;overflow-y:auto }
+.u-74ba5df8 { text-align:center;padding:30px 20px; }
+.u-551bfef5 { cursor:pointer;border:2px dashed #3a3a5a;border-radius:12px;padding:40px 20px;transition:all .2s; }
+.u-ad1a718b { font-size:48px;margin-bottom:12px; }
+.u-268bb036 { color:#888;font-size:14px; }
+.u-5bedabb4 { color:#666;font-size:12px;margin-top:6px; }
+.u-3f01e7c1 { max-width:100%;max-height:50vh; }
+.u-a9564239 { color:#888;font-size:12px;margin-top:6px; }
+.u-92a5c6f2 { width:100%;padding:10px 14px;margin:12px 0;border:1px solid #2a2a4a;border-radius:8px;background:#1a1a2e;color:#e0e0e0;font-size:14px;box-sizing:border-box; }
+.u-eb6d4d55 { max-width:430px }
+.u-211cf5b2 { margin-bottom:16px;color:var(--text-muted);font-size:13px }
+.u-ef0b7a11 { margin-bottom:0 }
+.u-4725bb71 { gap:8px;flex-wrap:wrap }
+.u-55210628 { max-width:440px }
+.u-4d62056b { width:100%;padding:10px 14px;border:1px solid #2a2a4a;border-radius:8px;background:#1a1a2e;color:#e0e0e0;font-size:16px;box-sizing:border-box; }
+.u-ebb3297b { width:15px;height:15px;accent-color:var(--accent,#5865f2) }
+.u-fed4b277 { background:#ff9800;border-color:#ff9800 }
+.u-4ad99861 { font-size:12px;padding:6px 12px; }
+.u-4c462afd { font-size:12px;color:var(--text-muted); }
+.u-ba300451 { max-width:440px;text-align:center; }
+.u-291b7bbb { margin-top:0; }
+.u-d982937d { margin-bottom:4px; }
+.u-9ae3da0d { font-size:30px;line-height:1.5;letter-spacing:6px;margin:12px 0 4px; }
+.u-d396ce21 { font-size:20px;font-family:monospace;letter-spacing:4px;margin-bottom:10px; }
+.u-45e779d5 { font-size:11px;word-break:break-all; }
+.u-b65222cf { background:transparent;border:1px solid var(--border-color);color:var(--text-primary); }
+.u-3f299f35 { margin-bottom:16px;color:var(--accent); }
+.u-c5a6b4a7 { font-size:11px;color:#888;margin-top:4px; }
+.u-d78c7700 { resize:vertical; }
+.u-9a56ce23 { width:32px;height:32px;border-radius:6px;background:#16213e; }
+.u-4278edcf { width:32px;height:32px;border-radius:6px;background:#4fc3f7; }
+.u-f5b8f840 { width:32px;height:32px;border-radius:6px;background:#ffffff; }
+.u-5a5bc850 { font-size:11px;min-width:32px;text-align:right;color:var(--text-secondary) }
+.u-9c8f05b6 { padding:4px 6px;border-radius:6px;font-size:12px;background:var(--bg-tertiary);color:var(--text-primary);border:1px solid var(--border-color) }
+.u-6a3a862a { width:13px;height:13px;accent-color:var(--danger,#f44) }
+.u-0c1aea14 { width:14px;height:14px;accent-color:var(--accent,#5865f2) }
+.u-04391f08 { max-width:520px }
+.u-35cc8073 { color:var(--text-muted);font-size:13px;margin-bottom:10px; }
+.u-af3fee87 { margin-bottom:10px; }
+.u-e8dec544 { text-align:center;margin-bottom:10px; }
+.u-3dd41e45 { font-family:monospace;word-break:break-all;font-size:12px;color:var(--text-muted);margin-bottom:10px; }
+.u-dd782726 { color:var(--text-muted);font-size:13px;margin-bottom:6px; }
+.u-5b173057 { width:100%;box-sizing:border-box;margin-bottom:10px; }
+.u-88b9d5c6 { margin-top:14px; }
+.u-bff1e648 { margin-bottom:8px;color:var(--danger) }
+.u-8ca0e139 { background:#ed4245;border-color:#ed4245; }
+.u-9d47d8e8 { margin-bottom:8px;flex-shrink:0; }
+.u-3754b0fc { margin:0;color:var(--text-primary);font-size:15px;font-weight:700 }
+.u-ab5fb27a { font-size:12px;padding:4px 10px }
+.u-ca143b13 { font-size:12px;padding:4px 10px;background:var(--accent);border-color:var(--accent) }
+.u-089cc371 { background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:18px;padding:2px 6px }
+.u-761d3add { margin-bottom:10px }
+.u-7b479dff { color:var(--text-muted);font-size:12px;min-width:36px }
+.u-97445a8d { flex:1 }
+.u-efae0e90 { flex:1;overflow-y:auto;max-height:55vh }
+.u-a77eb23d { color:var(--text-muted);font-size:11px;margin:8px 0 0 }
+.u-21011b65 { margin-bottom:4px;color:var(--text-primary);font-size:16px;font-weight:700 }
+.u-8bd9c67e { color:var(--text-muted);font-size:12px;margin-bottom:14px;line-height:1.5 }
+.u-65a2e0eb { width:100%;box-sizing:border-box;resize:vertical;min-height:64px;margin-bottom:12px }
+.u-0b472152 { flex:1;margin-bottom:0 }
+.u-9e00ace2 { max-height:150px;overflow-y:auto;margin-bottom:12px }
+.u-87656543 { background:var(--accent);border-color:var(--accent) }
+.u-8b490eb6 { color:#888 }
+.u-ec17010e { position:relative;margin-top:10px }
+.u-a8059227 { width:100%;padding-right:38px }
+.u-9202fe4c { width:100%;margin-top:10px }
+.u-41e80424 { color:var(--text-muted);padding:12px }
+.u-3dc3cf7f { font-weight:normal;color:var(--text-muted) }
+.u-715547d7 { margin-left:8px;padding:4px 12px;border-radius:6px;border:1px solid #faa61a;background:transparent;color:#faa61a;cursor:pointer;font-size:12px; }
+.u-619874db { font-size:36px;color:#1a1a2e;font-weight:700; }
+.u-97eb3485 { position:relative;width:100%;max-width:500px;margin:auto;text-align:center; }
+.u-01073ed5 { position:absolute;top:10px;right:14px;background:none;border:none;color:#fff;font-size:28px;cursor:pointer;z-index:10;line-height:1; }
+.u-e7e9cf5d { width:100%;max-height:60vh;border-radius:12px;object-fit:contain;background:#000; }
+.u-da4463b9 { color:#aaa;font-size:12px; }
+.u-ab633f52 { background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.3);border-radius:4px;color:#fff;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s; }
+.u-01674bb9 { background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s; }
+.u-13e3cfbc { color:#888;font-size:11px; }
+.u-0ee30450 { background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.3);border-radius:4px;color:#fff;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;font-weight:600; }
+.u-b97ec8b4 { flex:1;max-width:140px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer; }
+.u-09ecd9e1 { color:#aaa;font-size:11px;min-width:28px;text-align:center; }
+.u-348991e0 { width:46px;height:46px;border-radius:50%;background:#fff;border:2px solid #333; }
+.u-ebae5d0c { color:#FFD700;font-size:14px; }
+.u-87f04ca6 { width:120px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer; }
+.u-f6f10f84 { color:#FFD700;font-size:12px;min-width:32px;text-align:center; }
+.u-13a8174d { width:100%;max-height:70vh;border-radius:12px;object-fit:contain;background:#000; }
+.u-a511b8ad { width:100%;max-height:55vh;border-radius:12px;object-fit:contain;background:#000; }
+.u-3e3c3fbd { color:#fff;font-size:16px;font-weight:600;min-width:60px;font-variant-numeric:tabular-nums; }
+.u-b4d0bdf6 { width:28px;height:28px;border-radius:50%;background:#fff; }
+.u-0dea4edb { color:#aaa;font-size:12px;margin-top:6px; }
+.u-0679e94b { width:0;height:0;border-left:20px solid #fff;border-top:14px solid transparent;border-bottom:14px solid transparent;margin-left:4px; }
+.u-7055bac0 { width:26px;height:26px;border-radius:4px;background:#f44336; }
+.u-aff4273c { color:#666;cursor:default }
+.u-720fd595 { color:#f44336;cursor:default }
+.u-9ba877cd { color:#4fc3f7;text-decoration:underline }
+.u-3cbcede7 { color:#f44336 }
+.u-1d3db62b { margin-left:8px;background:none;border:none;color:#aaa;cursor:pointer }
+.u-a81f5077 { background:#569cd6;color:#fff;border:none;padding:4px 12px;border-radius:4px;cursor:pointer }
+.u-1433b212 { background:#666;color:#fff;border:none;padding:4px 12px;border-radius:4px;cursor:pointer }
+.u-886a61a0 { color:#ff9800; }
+.u-01a658d0 { font-size:11px;color:#888;margin-top:4px;text-align:center; }
+.u-0c1eff4e { color:#666;padding:12px;font-size:13px }
+.u-e3f045f8 { color:#888;font-style:italic }
+.u-2f88915b { color:#666;padding:10px }
+.u-3186868e { color:#f44336;padding:10px }
+.u-a93c3eb9 { color:#666;padding:16px;text-align:center }
+.u-92235734 { color:#e06c75 }
+.u-f72d3dfa { color:#e0e0e0;font-size:15px;font-weight:600 }
+.u-0fd6d726 { color:#888;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100% }
+.u-4dc2ab2b { flex:1;overflow:hidden;padding:0;min-height:0 }
+.u-83fbfbba { width:100%;height:100%;min-height:160px;background:#0d1117;color:#c9d1d9;border:none;padding:16px;font-family:Consolas,Monaco,monospace;font-size:14px;resize:none;outline:none;tab-size:4 }
+.u-4eba1e04 { padding:6px 14px;border:1px solid #555;background:#2a2a3e;color:#e0e0e0;border-radius:6px;cursor:pointer;font-size:13px }
+.u-3b5a9e24 { color:#888;font-size:12px;margin-left:8px }
+.u-ea740c70 { padding:8px 18px;border:none;background:#f44336;color:#fff;border-radius:6px;cursor:pointer;font-weight:600;font-size:13px }
+.u-911b78f9 { padding:8px 18px;border:none;background:#4caf50;color:#fff;border-radius:6px;cursor:pointer;font-weight:600;font-size:13px }
+.u-0e71be35 { color:#888;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60% }
+.u-234d094d { flex:1;min-height:0;overflow:auto;background:#0d1117 }
+.u-557c1505 { color:#888;font-size:12px }
+.u-81351bd1 { font-size:24px }
+.u-aad8e636 { color:var(--text-muted);font-size:13px }
+.u-59eddc67 { flex:1;min-width:0 }
+.u-28256b04 { font-size:13px;color:var(--text-primary,#eee);overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.u-f61207b2 { font-size:11px;color:var(--text-muted,#999) }
+.u-50f2bef5 { font-size:18px;opacity:0.6 }
+.u-7cbd797d { font-size:64px;margin-bottom:16px }
+.u-b4088674 { font-size:16px;margin-bottom:20px;word-break:break-all;opacity:0.9 }
+.u-a6f880c2 { color:#fff;text-align:center;padding:40px }
+.u-cbf99aca { grid-column:1/-1;text-align:center;color:#888;padding:20px;font-size:13px; }
+.u-9c7335bf { text-align:center;color:#888;padding:20px;font-size:13px; }
+.u-696ae0ee { color:#888;font-size:13px;margin-bottom:12px; }
+.u-79fb88bd { background:var(--accent);color:var(--bg-primary);border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer; }
+.u-2b9c48bc { background:#2a6a3a;color:#fff;border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer; }
+.u-5f6fbce5 { background:#6a3a8a;color:#fff;border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer; }
+.u-a4bd636e { color:#666;font-size:11px;margin-top:10px; }
+.u-30016dd2 { color:#666;font-size:11px;margin-top:4px; }
+.u-1f0f0af8 { background:rgba(255,255,255,0.1);color:#aaa;border:1px solid #444;padding:8px 20px;border-radius:8px;font-size:13px;cursor:pointer;transition:all 0.15s; }
+.u-645f25b7 { color:#888;padding:12px; }
+.u-cd87cd9e { color:#666;padding:12px;font-size:13px; }
+.u-dfc3cbc1 { font-size:12px;color:var(--text-muted);margin-left:6px; }
+.u-9e4aa9b0 { color:#666;padding:12px; }
+.u-38fd0e12 { font-size:22px;font-weight:700; }
+.u-d301eafb { color:#888;font-size:13px;padding:8px 0; }
+.u-b1c7aec9 { padding:8px 12px;flex:1;min-width:0 }
+.u-6168431f { font-size:11px;color:var(--text-muted,#888);text-transform:uppercase;margin-bottom:2px }
+.u-0b6a313a { font-size:13px;font-weight:600;color:var(--text-primary,#e0e0e0);margin-bottom:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.u-adb28073 { font-size:11px;color:var(--accent,#4fc3f7);margin-top:4px }
+.u-c85c76d2 { letter-spacing:2px;font-family:monospace }
+.u-d8f079a4 { font-size:12px;padding:8px 14px;background:#1565c0;color:#fff;border:none;border-radius:4px;cursor:pointer }
+.u-badf9fd9 { font-size:12px;padding:8px 14px;background:#5865F2;color:#fff;border:none;border-radius:4px;cursor:pointer }
+.u-eccc91b3 { font-size:12px;padding:8px 14px;background:#2e7d32;color:#fff;border:none;border-radius:4px;cursor:pointer }
+.u-c5763cfa { font-size:12px;padding:8px 14px;background:#e65100;color:#fff;border:none;border-radius:4px;cursor:pointer }
+.u-d1294bfe { font-size:13px;padding:8px 16px;background:#7b1fa2;border-color:#9c27b0 }
+.u-00970ff4 { font-size:12px;padding:8px 14px;background:#555;color:#aaa;border:1px solid #777;border-radius:4px;cursor:pointer }
+.u-ba62946b { font-size:14px; }
+.u-9879f0c5 { background:#1565c0;border-color:#1565c0; }
+.u-106d0cb6 { margin-bottom:4px;color:var(--accent) }
+.u-6008941a { width:100%;box-sizing:border-box; }
+.u-627512f7 { font-size:11px;color:var(--text-muted);margin-top:4px }
+.u-414aebc9 { margin-top:18px;padding-top:14px;border-top:1px solid var(--border,#2a2a3a); }
+.u-bb4084e9 { margin:0;color:var(--accent);font-size:14px; }
+.u-70df1374 { font-size:11px;padding:4px 10px;background:#1a1a2e;color:#aaa;border:1px solid #333;border-radius:4px;cursor:pointer; }
+.u-c6f6c282 { font-size:12px;color:var(--text-muted);margin-bottom:4px; }
+.u-5d05b83f { font-size:12px;color:var(--text-muted);min-height:22px; }
+.u-1aeb502f { font-size:12px;color:var(--text-muted);min-height:22px;max-height:120px;overflow-y:auto; }
+.u-3fe4c82e { color:var(--text-muted);margin-top:14px;font-size:13px;min-height:18px }
+.u-cdc8d5dd { background:#5865F2;border-color:#5865F2; }
+.u-dc530f9a { background:#2e7d32;border-color:#2e7d32; }
+.u-d2a26356 { max-width:480px }
+.u-ceb0f3c5 { margin-bottom:12px;color:var(--danger,#f44336) }
+.u-1ffed557 { margin-bottom:14px;color:var(--text-muted);font-size:13px }
+.u-3c6f5e4b { color:var(--text-primary) }
+.u-e2b01b0d { max-width:640px }
+.u-96e55dc5 { margin-bottom:12px;color:var(--text-muted);font-size:13px }
+.u-aa8117e0 { max-height:45vh;border:1px solid #1a1a2e;border-radius:6px; }
+.u-a9037838 { margin-top:14px;color:var(--text-muted);font-size:12px }
+.u-09a5de31 { max-width:820px }
+.u-c4694f65 { max-height:50vh;border:1px solid #1a1a2e;border-radius:6px; }
+.u-d84af8fb { max-width:460px }
+.u-e0fa6031 { color:var(--danger,#f44336) }
+.u-746cd973 { color:var(--danger,#f44336);font-family:monospace }
+.u-68c4858c { width:100%;box-sizing:border-box;margin-bottom:12px }
+.u-d0c80f65 { background:var(--danger,#f44336);border-color:var(--danger,#f44336);opacity:.5 }
+.u-c1943e3e { background:var(--bg-secondary,#1a1a2e);border:1px solid var(--border-color,#333);border-radius:12px;padding:24px;max-width:440px;width:90%;max-height:80vh;overflow-y:auto;box-shadow:0 8px 32px rgba(0,0,0,.5) }
+.u-7ca71798 { margin:0 0 16px;color:var(--text-primary,#e0e0e0);font-size:16px }
+.u-fccc28e4 { color:var(--text-muted,#888);font-size:13px;margin:0 0 12px }
+.u-8096e1e0 { text-align:center;margin-bottom:12px }
+.u-255cc640 { color:var(--text-muted,#888);font-size:12px;margin-bottom:6px }
+.u-be90b065 { margin-top:8px;padding:4px 10px;border:1px solid #333;border-radius:4px;background:transparent;color:#888;cursor:pointer;font-size:11px }
+.u-ee18efc5 { flex:1;padding:10px 12px;border:1px solid #333;border-radius:6px;background:#12122b;color:#e0e0e0;font-size:13px;font-family:monospace;letter-spacing:2px }
+.u-15690157 { padding:8px 16px;border:1px solid #333;border-radius:6px;background:transparent;color:#888;cursor:pointer;font-size:13px }
+.u-04c3b6d1 { padding:8px 16px;border:none;border-radius:6px;background:linear-gradient(135deg,#4caf50,#388e3c);color:#fff;font-weight:600;font-size:13px;cursor:pointer }
+.u-835cd4c7 { color:#fff;font-size:14px;font-family:var(--font,inherit);max-width:420px;text-align:center }
+.u-481b67c4 { color:#43b581;font-weight:600; }
+.u-6a8c41db { color:#666; }
+.u-b794d9f8 { margin-top:16px;padding-top:12px;border-top:1px solid var(--border,#2a2a3a); }
+.u-d6be19aa { font-size:12px;font-weight:600;color:var(--accent);margin-bottom:10px; }
+.u-8c82a048 { color:var(--text-muted);opacity:.6 }
+.u-804e7a6f { overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px; }
+.u-b3052253 { color:#8a8fa3;white-space:nowrap; }
+.u-ac34f065 { color:#777 }
+.u-66b6af1c { color:#ed4245 }
+.u-d9fe14b1 { color:#999 }
+.u-102178bd { background:none;border:none;color:var(--accent,#5865F2);cursor:pointer;margin-top:10px;font-size:13px; }
+.u-e0353df0 { margin: 16px 0; text-align: center; }
+.u-50a9f4d8 { color: var(--text-secondary); font-size: 13px; margin-bottom: 8px; }
+.u-79e9ae17 { padding: 8px 12px; border: 1px solid var(--border-color, #444); border-radius: 6px; background: var(--input-bg, #222); color: var(--text-primary, #fff); width: 80%; max-width: 280px; margin-bottom: 8px; }
+.u-8f4657f5 { padding: 10px 24px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;margin-top:8px }
+.u-2b23e100 { color: #2ecc71; font-size: 18px; }
+.u-fb154ad0 { color: var(--text-secondary); font-size: 13px; }
+.u-ba86eb68 { color:#e74c3c }
+.u-7158c113 { padding:10px 24px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer;margin-top:12px }
+.u-446bcd0c { color:var(--text-primary,#eee);font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 }
+.u-b20d1a70 { margin-top:12px;font-size:13px }
+.u-111ad630 { padding:40px;text-align:center;color:var(--text-muted) }
+.u-10f9db81 { font-size:13px;color:var(--text-muted);margin-bottom:8px }
+.u-e82f2f74 { padding:20px;color:var(--text-muted) }
+.u-8fc28a4c { font-size:14px;font-weight:600;color:var(--text-primary,#eee) }
+.u-b79f588d { font-size:12px;color:var(--text-muted,#999) }
+.u-31ba5c2c { padding:24px;text-align:center;color:var(--text-muted) }
+.u-1ac56ab7 { font-size:12px;color:var(--text-muted);font-family:monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 }
+.u-208876a1 { font-size:12px;margin-top:8px;color:var(--text-faint) }
+.u-9abbc23a { color:#eee;font-weight:600;font-size:14px }
+.u-6ee0661e { flex-shrink:0 }
+.u-743b288b { color:#f66 }
+.u-c6ba9b9a { text-align:center;padding:20px;color:var(--text-muted);font-size:13px }
+.u-da88ae84 { color:var(--danger,#ed4245);font-size:13px }
+.u-f3a25817 { color:#888;font-size:10px }
+.u-29a11d37 { height:24px }
+.u-73aad2d4 { font-size:10px;color:#888;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.u-fb1466ce { font-size:9px;color:#4fc3f7 }
+.u-6fd0e868 { font-size:9px;color:#555 }
+.u-87bb6d45 { color:var(--text-muted);font-size:12px;padding:6px 0 }
+.u-9881221c { background:var(--accent);color:#fff }
+.u-36d30510 { background:var(--accent) }
+.u-86ebd977 { background:var(--accent);color:#fff;border-color:var(--accent) }
+.u-e775556b { visibility:hidden }
+.u-d90da29c { background:#99aab5 }
+.u-d19057a7 { color:var(--text-muted);padding:8px }
+.u-16efc4cc { color:var(--text-muted);font-size:11px;font-weight:600;text-transform:uppercase;margin-bottom:4px;letter-spacing:0.5px }
+.u-74b9eb88 { animation:sbPulse 1.2s ease-in-out infinite }
+.u-5db4a70b { color:#666 }
+.u-203546eb { color:#e0e0e0;margin:16px 0 8px }
+.u-95638582 { color:#888;font-size:12px;margin-bottom:12px }
+.u-3936d22c { text-align:center;padding:24px;color:var(--text-muted) }
+.u-fc09feb0 { margin-top:8px;font-size:13px }
+.u-87d82625 { color:var(--text-primary);margin:0 0 8px;font-size:14px }
+.u-c8d3b8b1 { padding:10px 20px;border-radius:8px;border:none;background:linear-gradient(135deg,#4fc3f7,#29b6f6);color:#fff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s;box-shadow:0 2px 8px rgba(79,195,247,0.3) }
+.u-c30d98a7 { padding:10px 20px;border-radius:8px;border:2px solid #4fc3f7;background:transparent;color:#4fc3f7;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-90863b19 { padding:10px 20px;border-radius:8px;border:2px solid #666;background:rgba(255,255,255,0.05);color:#ccc;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-6d5fff1f { padding:10px 20px;border-radius:8px;border:2px solid #888;background:rgba(255,255,255,0.05);color:#ccc;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-94cf6807 { padding:10px 20px;border-radius:8px;border:2px solid #f44336;background:rgba(244,67,54,0.1);color:#f44336;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-5778f204 { padding:10px 20px;border-radius:8px;border:2px solid #e0e0e0;background:rgba(224,224,224,0.1);color:#e0e0e0;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-5607bbc6 { padding:10px 20px;border-radius:8px;border:2px solid #7c4dff;background:rgba(124,77,255,0.1);color:#b388ff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s }
+.u-6ae894ad { color:#f0b232 }
+.u-154255d2 { padding-left:12px }
+.u-dbaf6fc2 { color:#57f287 }
+.u-abfdf04f { color:#f23f42 }
+.u-7aad4784 { padding-left:12px;margin-top:3px;color:#f0b232 }
+.u-2eded3b0 { padding-left:12px;color:#f0b232 }
+.u-28814632 { padding-left:12px;color:var(--text-muted) }
+.u-4e420aff { margin-bottom:6px }
+.u-c9ec6e7b { color:var(--text-muted);margin-top:6px }
+.u-0df13a66 { font-size:14px;font-weight:700;margin-bottom:6px }
+.u-4633c681 { color:#949ba4;margin-bottom:12px }
+.u-28ee9863 { min-height:16px;margin-bottom:10px;font-size:12px;color:#949ba4 }
+.u-5621dda2 { position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center center;pointer-events:none }
+.u-0af070d3 { position:absolute;inset:0;width:100%;height:100%;pointer-events:none }
+.u-250fc4eb { align-items:center;gap:8px }
+.u-cdad223d { align-items:center;gap:14px;margin-bottom:8px }
+.u-2ebdc574 { width:48px;height:48px;border-radius:12px;background:var(--bg-secondary);align-items:center;justify-content:center;font-size:22px;font-weight:700;color:var(--text-primary);flex-shrink:0;overflow:hidden }
+.u-6e78c437 { font-size:12px;padding:5px 12px;color:var(--danger) }
+.u-88d23e89 { gap:8px;justify-content:flex-end }
+.u-e7a408cb { color:var(--danger);font-size:12px;margin-top:6px }
+.u-af659135 { font-size:12px;color:var(--accent);margin-top:6px }
+.u-7357596b { align-items:center;justify-content:space-between;margin-bottom:8px }
+.u-497726e8 { color:var(--danger) }
+.u-61c61b9a { justify-content:space-between;align-items:center;margin-bottom:6px }
+.u-f0abc1db { gap:6px }
+.u-d04c880c { font-size:11px;padding:3px 8px }
+.u-4319b23c { font-size:11px;padding:3px 8px;background:var(--accent);border-color:var(--accent) }
+.u-cb63bb92 { color:var(--danger);margin-bottom:12px;font-size:13px }
+.u-6980be83 { z-index:2000 }
+.u-4196f9d7 { align-items:center;gap:8px;margin-top:14px }
+.u-10c34ff3 { margin-top:8px;padding:8px 12px;background:rgba(244,67,54,0.1);border-radius:6px;border:1px solid rgba(244,67,54,0.3);font-size:13px;color:var(--text-primary) }
+.u-a60f809e { width:10px;height:10px;border-radius:50%;background:#f44336;margin-right:8px;animation:pulse 1s infinite }
+.u-c275bbe4 { margin-top:10px;padding:10px 12px;background:rgba(88,101,242,0.08);border-radius:6px;border:1px solid var(--border-color);font-size:13px;color:var(--text-primary) }
+.u-451a797a { width:100%;height:80px;margin-top:8px;border-radius:6px;background:#0e0e14;cursor:pointer }
+.u-6ea24883 { margin-top:10px;gap:8px;flex-wrap:wrap }
+.u-07b0440b { align-items:center;gap:10px;margin-top:8px;font-size:13px;color:var(--text-muted) }
+.u-1ae38463 { margin-top:8px;border-radius:6px }
+.u-fe4c02ee { gap:10px;margin-top:6px;flex-wrap:wrap }
+.u-616d1209 { background:var(--danger,#ed4245);color:#fff }
+.u-378b0e45 { align-items:center;gap:12px;margin-top:8px }
+.u-23e32a93 { gap:8px;margin-top:6px }
+.u-bb2cfc09 { margin-top:8px;padding:10px 14px;border-radius:8px;font-size:13px;background:rgba(250,166,26,0.1);border:1px solid rgba(250,166,26,0.3);color:#faa61a }
+.u-2b7515d8 { gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap }
+.u-33fcd4c3 { gap:8px }
+.u-a7584b80 { align-items:center;gap:10px;margin-top:10px }
+.u-e7a5c1dd { align-items:center;gap:10px;margin-top:8px }
+.u-387138cf { white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;margin:6px 0 0;background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:8px;padding:8px 10px }
+.u-fcdb2ff4 { align-items:center;gap:10px;margin-bottom:8px }
+.u-af28797f { background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-top:4px }
+.u-d37408dd { align-items:center;gap:8px;margin-bottom:6px }
+.u-8aba21a3 { position:absolute;right:4px;top:0;height:100%;align-items:center;font-size:10px;color:var(--text-muted) }
+.u-191132de { align-items:center;gap:14px;margin-top:6px }
+.u-6af5509a { align-items:center;gap:6px;font-size:13px;color:var(--text-primary);cursor:pointer }
+.u-0f88b512 { gap:8px;margin-bottom:12px }
+.u-d60550f6 { margin:12px 0 }
+.u-a93646fb { z-index:10001 }
+.u-c71ea9d0 { margin-left:auto;gap:6px }
+.u-e091bef1 { color:var(--danger);font-size:13px;padding:8px 16px;background:var(--bg-secondary) }
+.u-ce63d6d8 { justify-content:space-between;align-items:center;margin-bottom:12px }
+.u-746612da { margin-bottom:6px;color:var(--text-muted);font-size:13px }
+.u-f3829e5e { align-items:center;gap:8px;font-size:13px;color:var(--text-primary);cursor:pointer }
+.u-4ff23f84 { margin-bottom:16px;padding:10px 12px;border:1px solid var(--bg-border);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font-size:13px }
+.u-b83b4013 { color:#4caf50;margin-bottom:12px;font-size:13px }
+.u-3375afb4 { align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap }
+.u-92558f7c { gap:8px;justify-content:center;margin-top:14px;flex-wrap:wrap }
+.u-fc00ece1 { align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);cursor:pointer;margin-top:4px }
+.u-de466684 { align-items:center;gap:10px;flex-wrap:wrap }
+.u-36b927f4 { align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer }
+.u-406b1209 { color:var(--danger);font-size:13px;margin-top:8px }
+.u-ac71cadb { background:#fff;padding:8px;border-radius:8px }
+.u-9142b70b { gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap }
+.u-c05aca17 { color:var(--danger);font-size:13px;margin-bottom:8px }
+.u-eea5b4cf { color:var(--danger,#ed4245);font-size:13px;margin-bottom:10px }
+.u-ccf8077a { max-width:500px;max-height:80vh;flex-direction:column }
+.u-072a6ac8 { justify-content:space-between;align-items:center;margin-bottom:10px }
+.u-aebb47c0 { gap:6px;align-items:center }
+.u-a7a349e9 { gap:10px;margin-bottom:12px }
+.u-0b41b3df { color:var(--danger,#ed4245);font-size:12px;margin-bottom:8px }
+.u-20172512 { color:#4fc3f7;margin-bottom:8px }
+.u-f78bd55b { gap:8px;align-items:center;flex-wrap:wrap }
+.u-8c69c158 { flex-wrap:wrap;gap:8px;margin-bottom:14px }
+.u-1afe1b33 { grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px }
+.u-8501583b { align-items:center;gap:8px;font-size:13px;color:var(--text-muted);cursor:pointer }
+.u-857c6016 { grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px }
+.u-297a81b5 { align-items:center;gap:8px;font-size:13px;color:var(--text-primary);cursor:pointer;margin-bottom:14px }
+.u-c7960ef7 { color:var(--danger);margin-bottom:12px;font-size:13px;white-space:pre-wrap }
+.u-2586c076 { background:#2e7d32;border-color:#2e7d32 }
+.u-feff1576 { position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99998;align-items:center;justify-content:center }
+.u-06fb764b { background:var(--bg-primary,#12122b);border:1px solid var(--border-color,#333);border-radius:6px;padding:10px;margin-bottom:12px;font-family:monospace;font-size:12px;color:var(--text-primary,#e0e0e0);word-break:break-all }
+.u-822392ce { flex-wrap:wrap;gap:6px }
+.u-f0598ef0 { gap:8px;margin-bottom:8px }
+.u-9fc81fcf { color:#f44336;font-size:12px;margin-bottom:12px }
+.u-da26b98a { position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;align-items:center;justify-content:center;flex-direction:column;gap:14px }
+.u-0402a111 {  text-align: center; margin-top: 16px }
+.u-15f7fd33 { color: #e74c3c; font-size: 12px; margin-top: 8px }
+.u-b5806471 {  text-align: center }
+.u-f8294a14 { justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid var(--border,#2a2a3a) }
+.u-6a661cd7 { position:absolute;right:6px;top:50%;transform:translateY(-50%);background:none;border:none;color:#aaa;cursor:pointer;padding:4px;align-items:center }
+.u-4793c3fa { position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#fff;font-size:72px;font-weight:700;text-shadow:0 0 20px rgba(0,0,0,0.8);z-index:5;pointer-events:none }
+.u-1cb91999 { align-items:center;justify-content:center;gap:8px;margin-top:10px;padding:0 16px }
+.u-c81256c9 { width:40px;padding:4px;border:1px solid rgba(255,255,255,0.2);border-radius:4px;background:transparent;color:#fff;font-size:11px;text-align:center }
+.u-d9d0ca43 { align-items:center;justify-content:center;gap:6px;margin-top:8px;padding:0 16px }
+.u-c4cc10d3 { align-items:center;justify-content:center;gap:8px;margin-top:8px;padding:0 20px }
+.u-97a80618 { align-items:center;justify-content:center;gap:16px;margin-top:4px;padding:0 10px }
+.u-289d12e3 { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;align-items:center;justify-content:center;transition:all 0.15s }
+.u-abb5a37c { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:18px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-96a4b844 { background:#fff;border:none;border-radius:50%;width:56px;height:56px;aspect-ratio:1;flex-shrink:0;cursor:pointer;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(255,255,255,0.3);transition:transform 0.1s }
+.u-f9ab2ed1 { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:14px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-c507e864 { align-items:center;justify-content:center;gap:40px;margin-top:16px;padding:0 20px }
+.u-57a959da { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:14px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-d7ccf639 { background:#4caf50;border:none;border-radius:50%;width:64px;height:64px;aspect-ratio:1;flex-shrink:0;cursor:pointer;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(76,175,80,0.3);transition:transform 0.1s }
+.u-72370601 { width:54px;height:54px;border-radius:50%;background:#4caf50;border:2px solid #fff;align-items:center;justify-content:center;color:#fff;font-size:28px }
+.u-dd89cb6a { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:16px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-e9022760 { align-items:center;justify-content:center;gap:14px;margin-top:4px;padding:0 16px }
+.u-fddf7c3f { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;align-items:center;justify-content:center;transition:all 0.15s }
+.u-01742899 { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:18px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-fab4d0c2 { background:#f44336;border:none;border-radius:50%;width:64px;height:64px;aspect-ratio:1;flex-shrink:0;cursor:pointer;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(244,67,54,0.3);transition:all 0.15s }
+.u-b07e007e { background:#4caf50;border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;cursor:pointer;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(76,175,80,0.3);transition:all 0.15s;color:#fff;font-size:22px }
+.u-9dd24f8e { background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:16px;cursor:pointer;align-items:center;justify-content:center;transition:background 0.15s }
+.u-e1ff6bda { margin-top:10px;margin-bottom:10px }
+.u-7807d2f6 { background:#1a1a2e;border-radius:12px;width:min(96vw,800px);max-height:88vh;flex-direction:column;border:1px solid #333;overflow:hidden }
+.u-a2f68c06 { padding:12px 16px;border-bottom:1px solid #333;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap }
+.u-1965b8db { padding:10px 16px;border-top:1px solid #333;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap }
+.u-3c519abc { background:#1a1a2e;border-radius:12px;width:min(96vw,1000px);max-height:88vh;flex-direction:column;border:1px solid #333;overflow:hidden }
+.u-74c8be1e { gap:4px;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid #333 }
+.u-a142aabb { gap:10px;justify-content:center;flex-wrap:wrap }
+.u-87cb356c { border:1px solid var(--border-color,#333);border-radius:8px;overflow:hidden;max-width:420px;margin-top:6px;background:var(--bg-secondary,#1a1a2e) }
+.u-36f0b566 { width:120px;min-height:80px;flex-shrink:0;background:#111;align-items:center;justify-content:center;overflow:hidden }
+.u-5ebbd878 { font-size:12px;color:var(--text-muted,#888);line-height:1.3;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden }
+.u-42c9d714 { font-size:14px;color:var(--accent) }
+.u-56c28acc { width:28px;height:28px;border:3px solid #444;border-top-color:var(--accent,#4fc3f7);border-radius:50%;animation:css-spin .6s linear infinite }
+.u-3a876f81 { gap:8px;margin-top:12px;flex-wrap:wrap }
+
+/* Phase 2 — static literal `el.style.x = "…"` writes
+   (tools/js-style-writes-to-class.mjs). Deliberately after the phase-1
+   rules: a JS write beats a `style="…"` attribute already in the markup,
+   so its class has to win by source order. */
+.u-0857ace5 { color:#ff9800 }
+.u-170bef3e { animation:mentionToastSlideIn 0.25s ease-out }
+.u-1871df3f { color:#949ba4 }
+.u-1d85e1b4 { color:#aaa }
+.u-28a50dd5 { border-radius:8px }
+.u-2c82370c { bottom:auto }
+.u-49c19f28 { text-shadow:none }
+.u-4f755af2 { background:rgba(79,195,247,0.1) }
+.u-4ff789dc { animation:mentionToastFadeOut 0.3s ease-out }
+.u-50173f01 { background:linear-gradient(135deg,#4caf50,#388e3c) }
+.u-57cd45d1 { background:#4fc3f7 }
+.u-5a452988 { color:var(--success) }
+.u-5edb21aa { border-color:#4caf50 }
+.u-65bf9e94 { background:#555 }
+.u-68b8dbec { color:var(--danger,#ed4245) }
+.u-69824400 { overflow:hidden }
+.u-72126da2 { font-family:monospace }
+.u-729d2fa4 { color:#fff }
+.u-72a78706 { color:#43b581 }
+.u-7c48d376 { background:#2e7d32 }
+.u-7e3a9447 { font-weight:400 }
+.u-9456933b { box-shadow:0 0 0 4px rgba(244,67,54,0.3) }
+.u-9940d12f { border-color:#777 }
+.u-a09de3c8 { background:#f44336 }
+.u-a1b79af8 { color:#4caf50 }
+.u-a86fac23 { color:#faa61a }
+.u-a8869dbe { background:transparent }
+.u-abab0ce8 { background:#2a2a3e }
+.u-ad3760bf { bottom:0 }
+.u-b57bdb15 { background:linear-gradient(135deg, #667eea 0%, #764ba2 100%) }
+.u-baf97e0d { letter-spacing:0 }
+.u-c7853c39 { color:var(--accent,#4fc3f7) }
+.u-d461c96d { position:relative }
+.u-db32c452 { letter-spacing:2px }
+.u-e7883a5c { background:linear-gradient(135deg,#c62828,#b71c1c) }
+.u-eb3d076e { font-family:inherit }
+.u-f37f29a3 { border-color:rgba(255,255,255,0.2) }

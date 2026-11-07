@@ -10,7 +10,49 @@
 // Bump this whenever static JS changes: assets are served cache-first, so an
 // unchanged cache name keeps an OLD voice.js/chat.js alive and code fixes look
 // like they "didn't apply".
-const CACHE_NAME = 'e2e-chat-v9';
+//
+// There are TWO halves to that rule, and forgetting either one is how a fix
+// ends up visible in a test (which blocks this worker) and invisible in the
+// app:
+//
+//   1. bump the file's `?v=` in index.html / login.html, because the page asks
+//      for `chat.js?v=79` and a URL that never changes is a cache entry that
+//      never expires; and
+//   2. bump this name, which drops every entry of the previous generation.
+//
+// The fetch handler below no longer trusts a stale entry blindly — it serves
+// the cached copy and refreshes it in the background — but a bump is still what
+// makes the update land on THIS load rather than the next one.
+//
+// v20: `style.css?v=34` — the hover-revealed message receipt is out of flow, so
+// hovering a message no longer pushes it up under the pointer (see the
+// `.msg-status` rules in style.css).
+// v23: `doc-preview.js?v=9` — the XLSX view renders in the same sandboxed
+// frame the DOCX view uses; no SheetJS HTML reaches the app origin.
+// v24: `crypto.js?v=12` — login only ever sends the raw password for an
+// account the server flags as pre-hash legacy; typos and auth-params outages
+// fail closed.
+// v25: `crypto.js?v=13`, `auth.js?v=14`, `chat.js?v=83`, `admin.js?v=9` —
+// hybrid (X25519 + ML-KEM-768) envelopes and hybrid (Ed25519 + ML-DSA-65)
+// login signatures, IP-hash-only rate-limit buckets, and the newly tunable
+// limits in the admin panel.
+// v26: the inline scripts are gone — `script-src` has no 'unsafe-inline' (and
+// no 'unsafe-eval'), so `icon-helper.js`, `sw-register.js`, `pair.js`,
+// `box-setup.js` and the two sandboxed-preview bootstraps are real files that
+// the offline shell must carry.
+// v27: `style.css?v=36` (+ `chat.js?v=85`, `admin.js?v=10`,
+// `soundboard-pairing.js?v=14`, `thread_categories_shortcuts.js?v=14`) —
+// static inline `style="…"` attributes were extracted into `.u-*` classes at
+// the end of style.css (tools/inline-style-to-class.mjs) so the custom-CSS
+// upload can override them; `display`/`opacity` stayed inline because the app
+// and tests read them back as visibility flags.
+// v28: phase 2 of the same migration — static literal `el.style.x = '…'` writes
+// became `.u-*` classes too (tools/js-style-writes-to-class.mjs; `chat.js?v=86`,
+// `voice.js?v=38`, `admin.js?v=11`, `thread_categories_shortcuts.js?v=15`,
+// `style.css?v=37`). Read-back properties (`display`, `opacity`, the drag/crop
+// geometry, `backgroundImage`/`backgroundPosition`) and dynamic values stayed
+// inline.
+const CACHE_NAME = 'e2e-chat-v28';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -23,9 +65,26 @@ const STATIC_ASSETS = [
     '/crypto.js',
     '/secure-storage.js',
     '/doc-preview.js',
+    // Sandboxed DOCX/XLSX preview bootstraps (external so the frame's
+    // inherited CSP, which has no 'unsafe-inline', allows them).
+    '/doc-preview-docx-boot.js',
+    '/doc-preview-xlsx-boot.js',
+    '/icon-helper.js',
+    '/sw-register.js',
+    '/pair.js',
+    '/box-setup.js',
     '/thread_categories_shortcuts.js',
     '/roles.js',
     '/manifest.json',
+    // The app's icons, generated from the single source of truth by
+    // `npm run icon` (tools/box-icon.mjs). Cached so notifications and the
+    // installed-app icon still resolve offline.
+    '/favicon.ico',
+    '/icons/icon-192.png',
+    '/icons/icon-512.png',
+    '/icons/icon-maskable-512.png',
+    '/icons/apple-touch-icon.png',
+    '/icons/badge-96.png',
 ];
 
 // Install: cache static assets
@@ -84,21 +143,32 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Static assets: cache first, then network
+    // Static assets: stale-while-revalidate.
+    //
+    // This was plain cache-first, which is the one strategy that can pin an old
+    // file forever: the entry only exists because the app asked for it once, and
+    // nothing ever expires it, so a changed chat.js or style.css could stay
+    // invisible for as long as the cache lived while the same code was correct
+    // in every test (the test runner blocks service workers). Serving the cached
+    // copy immediately and refreshing it in the background keeps the load fast
+    // and offline-capable, and guarantees the NEXT load has the current file
+    // even if someone forgets the `?v=` bump.
     event.respondWith(
         caches.match(event.request)
             .then((cached) => {
-                if (cached) return cached;
-                return fetch(event.request).then((response) => {
-                    // Cache successful responses
+                const refresh = fetch(event.request).then((response) => {
                     if (response.ok && response.type === 'basic') {
                         const clone = response.clone();
-                        caches.open(CACHE_NAME).then((cache) => {
-                            cache.put(event.request, clone);
-                        });
+                        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
                     }
                     return response;
                 });
+                if (cached) {
+                    // Fire and forget: the cached copy is what this load uses.
+                    refresh.catch(() => {});
+                    return cached;
+                }
+                return refresh;
             })
             .catch(() => {
                 // Offline fallback for navigation
@@ -178,7 +248,10 @@ self.addEventListener('push', (event) => {
     const options = {
         body: data.body || 'New message',
         icon: '/icons/icon-192.png',
-        badge: '/icons/icon-192.png',
+        // Android paints the badge as a white silhouette, so it has to be the
+        // monochrome mark rather than the full-colour icon (a colour bitmap
+        // comes out as a solid blob).
+        badge: '/icons/badge-96.png',
         tag: data.tag || 'e2e-chat',
         data: data.url || '/',
         actions: data.actions || [],

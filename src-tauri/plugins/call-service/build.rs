@@ -1,4 +1,23 @@
-const COMMANDS: &[&str] = &["start", "stop"];
+const COMMANDS: &[&str] = &[
+    "start",
+    "updateMedia",
+    // 1.1: refresh the ongoing notification's Mute/Deafen action labels from
+    // the page's real state (CallForegroundService re-posts with them).
+    "updateCallState",
+    "stop",
+    // Native screen capture (Android WebView has no getDisplayMedia) — see
+    // android/src/main/java/com/e2echat/callservice/ScreenCapture.kt.
+    "startScreenCapture",
+    "stopScreenCapture",
+    // Native picture-in-picture (the Android WebView has no PiP API) — see
+    // android/src/main/java/com/e2echat/callservice/Pip.kt.
+    "enterPip",
+    "pipState",
+    "exitPip",
+    // The phone's ringer mode + do-not-disturb state, so the page can stop its
+    // own WebAudio ringtone on a muted phone — see AudioProfile.kt.
+    "getAudioProfile",
+];
 
 fn main() {
     // The commands are implemented in Kotlin (`CallServicePlugin.kt`) and called

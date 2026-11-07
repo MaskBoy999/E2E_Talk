@@ -3,6 +3,1016 @@
 > Forward-looking work lives in [`OUTSTANDING_WORK.md`](OUTSTANDING_WORK.md) — binding
 > requirements that must not be dropped. This file is the historical record.
 
+
+## Hybrid PQ envelopes and logins, IP-hash rate-limit keys, every remaining limit on the panel (0.2.44)
+
+**Post-quantum phases 0–2 shipped: hybrid envelopes, hybrid escrow, hybrid logins.**
+`POST_QUANTUM_AUDIT.md`'s application-layer gap is closed for the flows that
+carry keys. Envelope v2 packs `E2EPQv2|` magic + ML-KEM-768 ciphertext +
+nonce + AEAD ciphertext into the existing ciphertext field (no schema change)
+and derives the key from HKDF over
+`dh || ss || kem_ct || sender_pub || recipient_pub` under `e2e-envelope-v2`;
+the magic lives inside the bytes, so deleting a marker fails the AEAD tag
+instead of downgrading, and recorded v1 envelopes stay byte-identical and
+readable. A recipient with no published PQ key keeps the v1 path, and
+self-encryption (own server/channel keys, notification sound, soundboard
+clips) upgrades automatically. ML-KEM-768 identity keys are deterministic —
+HKDF of the identity private key under `e2e:pq-identity-seed:v1` — so every
+device of one account publishes identical bytes: at registration and
+idempotently via `POST /api/identity/pq-key` on app load; `/api/identity/{id}`
+serves the key and `/api/client-config` advertises `pq_envelope: true` /
+`pq_kem: ML-KEM-768`. The server's offline-notification escrow emits
+`v2:epk:kem_ct:nonce:ct` keyed by the byte-identical
+`SHA-256("e2e-escrow-v2|" || dh || ss || kem_ct || epk || recipient_pub)` the
+client decrypts with. Phase 2 turns `login_public_key` into a v2 JSON blob
+(`{v,ed25519,ml_dsa_65}`; legacy bare Ed25519 keys still verify): registration
+and password change require the hybrid blob, and a v2 account's login must
+carry both signatures over `e2e-login-v1|username|nonce` — a missing or wrong
+ML-DSA half is a hard refusal, never a fallback, while pre-rollout accounts
+keep signing in with Ed25519 until their next change re-keys them. The
+vendored `@noble/post-quantum` 0.7.1 closure (10 files) is checksum-pinned;
+`tools/gen-pq-kat.mjs` generates a cross-language fixture that `cargo test`
+re-derives and `tests/pq-envelopes.spec.ts` re-checks in the browser —
+including a live `openssl` assertion that the server still negotiates
+X25519MLKEM768. Scope note: DM message envelopes still call the same function
+without a PQ key and stay v1 (the next step, with ratchet/MLS, in the audit's
+phase list).
+
+**Rate-limit buckets never key on a raw IP.** Every per-IP limiter (login,
+registration, kill-switch, 2FA, reauth, admin login, friend request, join,
+mutation, search, WS auth, document/auth-params fetches) and the admin usage +
+audit views now use `h1_<32 hex>` — an HMAC of the client address under the
+server's master key. The hash is computed server-side from the request; a
+client-supplied hash header is never read, so it cannot choose or share a
+bucket. Raw addresses are not stored and do not appear in the usage view; the
+admin test sends spoofed `X-Client-IP-Hash` / `X-Rate-Limit-IP` headers on
+every request and proves the server buckets by its own hash anyway.
+
+**The last hardcoded limits joined `RuntimeTuning`.** The voice-signal frame
+budget + window, the failed-password window, the login-nonce TTL and
+live-nonce cap, and the session-lifetime cap are now DB → env → default fields
+editable from the admin panel (58 tuning fields, all rendered — the four G2
+fields keep their dedicated inputs). `session_duration_secs` reads the tunable
+cap, the nonce store trims to the tunable cap with the tunable TTL, and the
+round-trip test covers every new value; invalid ones are rejected.
+
+**Stale tests repaired to the current protocol.** `heartbeat-reauth`'s API
+registration now sends the required hybrid login key; the rate-limiting spec
+drives the raw `friend_code` protocol, and its 10-attempt budget tests moved
+to an isolated server with production defaults — the suite-wide raised limits
+(`FRIEND_REQUEST_IP_MAX=100000`) meant the old 429 assertions could never
+trip. `security.spec`'s duplicate-registration and `security-hardening-f`'s F2
+register test get the same hybrid key shape, `admin-panel-complete`'s XSS
+registration too, and `vault-upload` now spawns the release binary like every
+other isolated-server spec (its debug path was never built).
+
+**Verified locally:** `cd server && cargo test` 25/25 (ML-KEM/ML-DSA KATs,
+hybrid escrow round-trip, hybrid login verification);
+`tests/pq-envelopes.spec.ts` 6/6; `tests/admin-runtime-config.spec.ts` 14/14;
+`tests/rate-limiting.spec.ts` 3/3; `tests/heartbeat-reauth.spec.ts` 8/8;
+`tests/admin-panel-complete.spec.ts` 2/2; `tests/vendor-integrity.spec.ts`
+2/2; security batch 51 passed (security-hardening-f, security-hardening,
+security-review-fixes, security-fixes) + vault/security rerun 19/19 after the
+register-shape fixes; auth/admin batch 46 passed + 1 skipped (pretest-gated).
+Release builds: `server` release clean; desktop + mobile workflows checked
+after the tag.
+
+**Files:** `static/{crypto,auth,chat,sw}.js`, `static/{index,login,admin}.html`,
+`static/libs/noble-post-quantum-0.7.1-{ml-dsa,ml-kem}.js`,
+`static/libs/noble/*`, `static/libs/noble-post-quantum.pin.json`,
+`server/src/{main,handlers,db}.rs`, `server/Cargo.{toml,lock}`,
+`server/tests/fixtures/pq-kat.json`,
+`tools/{gen-pq-kat,vendor-noble-pq,vendor-checksums}.mjs`,
+`tools/vendor-checksums.json`,
+`tests/{pq-envelopes,admin-runtime-config,rate-limiting,heartbeat-reauth,security,security-hardening-f,vault-upload,admin-panel-complete}.spec.ts`,
+`POST_QUANTUM_AUDIT.md`, `SECURITY_REVIEW_FIXES.md`, `PROGRESS.md`
+
+## Raw-password lockdown, legacy fallbacks removed, post-quantum audit (0.2.43)
+
+**Post-quantum audit: the transport is already hybrid, the E2EE layer is not.**
+`POST_QUANTUM_AUDIT.md` inventories every hidden asset against a
+record-now-decrypt-later adversary. The TLS leg is already PQ — rustls's
+`prefer-post-quantum` default (aws-lc-rs) negotiates X25519MLKEM768, verified
+live with OpenSSL 3.5.6 (`Negotiated TLS1.3 group: X25519MLKEM768`). The
+application-layer E2EE is the gap: message/key envelopes, per-server keys,
+file keys, call keys and the server notification escrow all use X25519 ECDH,
+so recorded ciphertext becomes readable once X25519 falls. The symmetric
+layer (XChaCha20-Poly1305, AES-256-GCM, Argon2id, HMAC/SHA-256, JWT HS256,
+TOTP) is PQ-safe and stays. Plan: hybrid X25519+ML-KEM-768 envelopes behind a
+version byte (libsodium has no ML-KEM — vendor @noble/post-quantum; Rust gets
+ml-kem/ml-dsa), hybrid Ed25519+ML-DSA-65 login signatures, hybrid call-key
+envelopes, and explicit residuals for the WebRTC DTLS and Web Push P-256 legs
+that cannot be fixed app-side.
+
+**Finding 8 closed: XLSX previews now render in the docx sandbox.** The last
+document view that built attacker-supplied HTML in the key-bearing origin is
+gone. `static/doc-preview.js` gained `xlsxSandboxDocument()` — a second
+opaque-origin frame (`sandbox="allow-scripts"`, CSP pinned to the vendored
+SheetJS build) where the workbook is parsed and the `sheet_to_html` output is
+built; the app receives only sheet names, the rendered height and a truncation
+flag over `postMessage`. Sheet switches go back over the same channel, the
+height report preserves the old sizing (the view grows with the sheet, a wide
+sheet scrolls inside the frame), and closing the modal releases the listener and
+watchdog. `static/style.css` gained the shared `.docx-sandbox, .xlsx-sandbox {
+width: 100% }` rule (the docx frame had no width rule, so it no longer sits at
+the iframe default width either); `doc-preview.js?v=9` and SW cache v23.
+Tests: `doc-preview` / `doc-large-file` / `doc-view-phone` / `doc-view-aspect`
+21/21 — the phone spec was stale against the already-shipped docx sandbox and
+now reads both sandboxed views through the browser's frame tree (docx text and
+phone-width reflow, xlsx table and cells); `security-review-fixes.spec.ts`
+gained an xlsx sandbox test that also proves no document table enters the app
+DOM, 18/18. `SECURITY_REVIEW_FIXES.md` §1/§2.3/§6.2 updated; finding 8 closed.
+
+**Raw-password constraint pinned — and every legacy login fallback removed.**
+The regression test the request asked for exposed a live gap before it could
+pass: `loginRequestBody()` fell back to the raw password whenever the hash_key
+could not be decrypted, so a typo'd password, an unknown username or an
+`/api/auth-params` outage handed the server the client-side root (a probe
+captured `"password":"Rp9-…-wrong"` on the wire). Since the app is still in
+development and all accounts are test accounts, the compatibility paths went
+with it: the raw-password fallback, the keyless-account credential login and
+its in-place upgrade, the pre-hash `$argon2id$` verifier, the bare-credential
+compare and the temporary `legacy_raw_password` auth-params flag are gone.
+`/api/login` now accepts only a nonce-bound Ed25519 signature from the account's
+`login_public_key`; registration and password change both require that key, and
+reauth fails closed instead of sending the raw password when the auth key is
+missing. The client-side blob flows are unchanged: key bundle, hash_key,
+identity escrow and friend code are still re-wrapped with the NEW raw password
+locally (Argon2id + XChaCha20-Poly1305) and the signing key rotates with them —
+password-change 4/4 (key blob intact, identity + friend code recovery, 2FA
+after the change), blob-recovery and auth-flow-full green. The regression
+tests: register + correct / wrong / unknown / outage login POSTs carry no
+encoding of the raw password (raw, base64, percent-encoded), the SQLite files
+(`e2e_chat.db`, `-wal`, `-shm`) are scanned in UTF-8 and UTF-16LE with the
+fresh username as positive control, and a stubbed auth-params response
+(`legacy_raw_password: true`, missing hash key) proves the client ignores
+anything that asks for the raw password. `crypto.js?v=12`, `chat.js?v=82`; SW
+cache v24. security-review-fixes 20/20; the kill-switch + security-fixes +
+auth/2FA batches green (35 passed, 1 skipped after the fix); the first run
+caught one real regression — dropping the unknown-user early return made bogus
+usernames feed the per-account failure limiter and pre-empt the kill-switch
+throttle, so that guard is back. Wipe overlay suites re-run unchanged:
+`app-wipe-overlay` 7/7, `box-wipe-overlay` 2 passed + 1 skipped (the real erase
+stays opt-in).
+
+**Files:** `static/{crypto,chat}.js`, `static/{index,login}.html`, `static/sw.js`,
+`server/src/{auth,db,handlers}.rs`, `tests/{security-review-fixes,security-fixes,
+password-change,kill-switch,username-rate-limit,_auth-helpers}.ts`,
+`SECURITY_REVIEW_FIXES.md`, `PROGRESS.md`, `POST_QUANTUM_AUDIT.md`
+
+## A message selects from where you point, and the app window is never a dead end (0.2.42)
+
+Both reports here are about states the app *looked* right in, and both ship in
+the same 0.2.42 build as the avatar work below — nothing has been released since
+0.2.40, so neither fix had ever reached an installed app before this build.
+
+### 1. Message text selects from its first character
+
+The report: *"selection works if we start somewhere in the middle sometimes but
+not when we start from the start of the message."* It was one bug, and it was
+layout, not selection at all.
+
+- **the message moved out from under the pointer.** Hovering a message reveals
+  its delivery/read receipt (`.msg-status`), which was a **float** that existed
+  only in hover mode. A float that appears grows `.content`, and the message list
+  pins its content to the bottom (`.message-list::before { flex: 1 }`) — so the
+  message was pushed **up** by the receipt's whole height the instant the pointer
+  entered it. Measured: the message text sat at `y=546` at rest and at `y=527`
+  with the pointer on it. A reader aiming at the first line therefore pressed
+  ~19px lower than they aimed, which is the *second* line — the drag "started
+  somewhere in the middle" without them asking for it, and whether it worked came
+  down to whether the pointer already rested on the message. In hover mode the
+  receipt is now out of flow (`position: absolute`, right-aligned at the bottom
+  of the content box — the same place it was already drawn), so revealing it
+  moves nothing. `always` mode is untouched: it is on for every message at once,
+  so there is no state to jump between.
+- **and the guard refused some of what was left.** `selectstart` does not always
+  name an element — Chromium reports the text *node* (or the document) for some
+  drags where it reports the `DIV` for others — and the guard's first line was
+  "no `closest` → refuse". The guard now remembers the press (`pointerdown`,
+  capture) and answers with whichever of the two resolves to an element, so a
+  gesture is decided by **where it started** rather than by which node the
+  browser happened to name. The touch rule is unchanged: the exception is still
+  gated on `(any-pointer: fine)`, so a phone keeps every message unselectable.
+
+`tests/text-selection.spec.ts` gained the case, driving the real mouse: the text
+box must not move when the pointer enters it, and a drag from the **very first
+pixel of the first line** must select that line (and only it). Each half was
+checked to fail when only its own fix is reverted — `574 → 556` for the reflow,
+an empty selection for the guard.
+
+**Verified locally:** `tests/text-selection.spec.ts` 5/5, including the new case;
+the four tests that were already there are unchanged.
+
+### 2. The window with no way out
+
+The report, with a screenshot of the WebView's own `ERR_CONNECTION_REFUSED` page
+in the app window: *"the user who connected a host and then the host stopped
+hosting it completely is stuck without the ability to change host."* 0.2.41 gave
+this state a rescue (the `box:page-alive` beacon plus `watch_page_alive`), and
+this build closes the hole that rescue still had.
+
+- a page that **reported and then went quiet** is rescued after 25s, which covers
+  the reported case: the app was connected, the host died, the page reloaded onto
+  the WebView error page, and that page runs no script at all — so
+  `static/app-overlay.js` never boots there and the always-on "clear all app data"
+  control is missing exactly when it is most needed;
+- a page that has **never reported at all** is now rescued too, once the app has
+  been up past a 40s launch grace and the window has been on screen and silent on
+  the remote address for the full 25s. That is the page that died while the
+  window was minimized or hidden: the launch watchers
+  (`watch_closed_host` / `watch_unconfirmed_host`) had already given up on it, no
+  beacon was ever *missed* because none had ever been recorded, and the user
+  coming back to that window saw the error page with nothing watching it;
+- the watchdog only counts silence while the window is **on screen**
+  (`is_visible()` + `is_minimized()` on desktop), because a minimized window, a
+  window hidden to the tray and a backgrounded Android activity all stop their
+  timers legitimately and say so (`box:page-hidden`);
+- the whole decision is a pure function, `page_has_stopped`, so the rule that
+  decides this is unit-tested rather than assumed — including the boundary where
+  a window has been silent for exactly the timeout, in both directions.
+
+A page that is rescued lands on the bundled `box-setup.html`, which is local and
+is therefore the one page in the app that always has the wipe control; the
+already-stored address is prefilled, so correcting or replacing a host is one
+step from there.
+
+**Verified locally:** `cargo test --release --lib` 14/14 including
+`the_page_watchdog_rescues_a_page_that_has_stopped_and_only_that`; then end to
+end against the real built app (CDP on `E2E_BOX_DEBUG_PORT`, app pointed at
+`https://localhost:3443`):
+
+- a page that is *working* is left alone — the app sat on the live `login.html`
+  for 100 s (well past the 40 s + 25 s that would rescue a page that never
+  reported), which also proves the `box:page-alive` events really do reach the
+  shell across the remote-origin boundary;
+- the reported state recovers by itself: the server was killed and the window
+  reloaded onto the WebView's own *"Hmmm… can't reach this page / localhost
+  refused to connect"* page (`wipe:false`), and the window was back on
+  `box-setup.html` **22 s later** — measured, `t+2s` error page → `t+24s` address
+  screen — with the setup form prefilled and the ✕ clear-all-data control up
+  (`wipe:true`).
+
+The installed app on this machine is still **0.2.40** (`FileVersion 0.2.40`,
+30 Sep), which is why the report stayed open: 0.2.40 rescues only at launch
+(`watch_closed_host`), so a user who was *already* connected when the host stopped
+had nothing watching the window. Nothing between 0.2.40 and this build has been
+released.
+
+### 3. A minimum hold, so scrolling stops picking things up
+
+The third report of this batch, from the same session: *"we need to also add a
+minimum time to hold not just the max to move in that pixel, since scrolling is
+unbearable and causes us to move the draggable items around for no reason."*
+
+The hold gesture had **one** time bound (500 ms, *Hold to Open Menu*) and a
+distance bound (the drag threshold), but no floor under the time: the first pixel
+of movement was allowed to mean *drag*, so the opening pixel of an ordinary
+scroll raced the drag and the rail picked a server up under the thumb.
+
+- **Settings → Touch → Minimum Hold** is the new floor
+  (`#touch-hold-min-ms`, 0 / 50 / 100 / 150 / 200 / 300 ms, default **150**, and
+  it sits directly above the window it belongs to).
+- `window.touchHoldMinMs()` reads it (`touch_hold_min_ms`), clamps it to 0–400 ms,
+  and forces it **below the window** (window − 100 ms) so the drag phase always
+  has room: a floor at or above the window would swallow its own drag phase,
+  because the menu fires while the gesture is still un-armed.
+- the select shows what the code actually *uses* — on a stored value that is no
+  longer offered, and on first run — so it can never claim 150 ms while the
+  gesture waits something else; this is the same rule the window's select already
+  followed, and the same one the media-preview switches follow.
+- `preventDefault` is still issued **only** in the drag phase, so a scroll stays
+  a scroll: the gesture now distinguishes *pending → armed → held → scroll →
+  drag*, and the drag cannot begin until the floor has passed.
+
+**Verified locally:** `tests/long-press-gesture.spec.ts` 7/7 (including *"the
+minimum is its own setting, and it starts at 150 ms"* and the double-tap case),
+`tests/touch-drag-threshold.spec.ts` 5/5 (a drift *before* the minimum is a
+scroll; the same drift under a loose and a tight threshold), and
+`tests/server-rail-dragdrop.spec.ts` 20 passed / 2 skipped — the two skips are the
+pre-existing `test.fixme`s ("the slot above the first entry" and the collapsed
+folder drag), unchanged by this work.
+
+**Files:** `static/style.css`, `static/chat.js`, `static/index.html`
+(`style.css?v=34`), `static/sw.js` (`e2e-chat-v20`), `src-tauri/src/lib.rs`,
+`tests/text-selection.spec.ts`, `tests/long-press-gesture.spec.ts`,
+`tests/touch-drag-threshold.spec.ts`, `tests/server-rail-dragdrop.spec.ts`,
+`tests/voice-sb-mobile.spec.ts`, `tests/role-tiers.spec.ts`,
+`tests/server-rail-scroll.spec.ts`, `PROGRESS.md`, `MANUAL_TESTING.md`
+
+## Avatars stopped being multi-megabyte, and got a switch of their own (0.2.42)
+
+Both reports here are about the same picture: a profile picture that was fetched
+at full resolution by every single avatar slot, and that could not be *not*
+fetched anywhere in the app. This ships on top of 0.2.41's four fixes, which are
+still unreleased and are included in the same build.
+
+### 1. A profile picture is now two files, and the small one is what avatars read
+
+A profile picture is rendered at 32-64px in every place a user actually looks at
+one — message avatars, the DM sidebar, the DM header, the member list, mention
+chips, search results — and at full size in exactly one place: the profile view.
+Sending the original to all of them meant a phone downloaded, decrypted and
+decoded a multi-megapixel image to fill a 36px circle; a server with 50 members
+paid that once per member, per render.
+
+- **the client uploads a second file.** The crop confirm (`processPfpCrop`) draws
+the *same* square the user chose into a 360px canvas — `makePfpThumbBlob`, never
+upscaled, so a small source is not blown up into a bigger file than the original
+— encrypts it with its own random file key through the same chunked scheme, and
+uploads it as its own file. Measured on a real run: the original came to
+**394,196 bytes**, its preview to **64,530** — 6× less to move, and 6× less to
+decode.
+- **the keys never reach the server.** Both files are encrypted client-side; the
+  preview's key is wrapped with the owner's identity key
+  (`encrypted_pic_thumb_key` / `pic_thumb_key_nonce`) exactly like the picture's,
+  and the *raw* preview key rides inside the already-encrypted profile data blob
+  that the DM / server conversation profiles and the key-sync broadcasts carry —
+  so a recipient decrypts it with the key they already share with the owner, and
+  the host still holds nothing it can read.
+- **migration 093** adds `profile_picture_thumb_file_id`,
+  `profile_picture_thumb_file_id_hash`, `encrypted_pic_thumb_key` and
+  `pic_thumb_key_nonce` to `users`, plus the by-hash lookup so a preview can be
+downloaded by its blind hash like any other profile file. `PATCH /api/profile`
+  validates the preview file the same way it validates the picture (exists,
+  complete, **owned** — someone else's file is a 403) and deletes the previous
+  preview from disk with the file it belonged to; `remove_picture` clears both.
+  `GET /api/profile/{id}` and the `profile_updated` broadcast carry the four
+  fields, so a client learns the preview id from the server even before a shared
+  blob arrives.
+
+### 2. Every avatar reads the preview, the profile view reads the original
+
+`getProfilePicUrl()` is the single choke point every avatar path goes through, so
+the substitution lives there and nowhere else: when the caller's user has a
+preview **and** this client holds its key, the bytes for that preview are
+fetched and decrypted, while the cache key stays the *original* file id. No
+render site had to change, and a placeholder already on screen still matches.
+
+Three fallbacks keep a preview from ever costing a render: a preview whose key
+is missing is not used at all, a preview whose fetch fails (deleted, id moved on)
+or whose bytes do not decrypt falls back to the original, and an account that has
+never uploaded one simply serves the original everywhere — which is exactly the
+pre-0.2.42 behaviour.
+
+### 3. Loading profile pictures became a setting, separate from media previews
+
+*Automatically load media previews* covers message media and never covered
+avatars — they were always fetched, everywhere, with no way to say no. There is
+now a second switch, **Automatically load profile pictures**, right beside it and
+independent of it. With it off: every avatar stays as the user's initial, and
+`getProfilePicUrl` returns before it touches the network or the vault. A
+`MutationObserver` armed only while the setting is off turns *late*-rendered
+placeholders (a sidebar rebuilt after the fetch already started) into
+click-to-load, and clicking one loads just that picture. Turning the setting back
+on loads every avatar that was waiting.
+
+### 4. A test helper had been uploading files nobody could decrypt
+
+`tests/profile-pic-sharing.spec.ts` encrypted its fixture with
+`encryptFileChunk(key, bytes)` — a two-argument call, which leaves the chunk
+index out of the AEAD's associated data. `decryptFileChunk` always passes it, so
+every file that helper uploaded was undecryptable for everyone: the two tests in
+that file which require a rendered avatar had been failing on a test-side bug,
+not a product one. Both pass now that the index is passed (6/6 in the file).
+
+**Verified locally:** `tests/profile-pic-thumbnails.spec.ts` 3/3 — the server
+contract (store / hash-download / foreign-file 403 / removal clears), the crop
+flow (a 700×700 source uploads a 490×490 crop plus a **360×360** preview that
+decrypts at exactly 360, smaller in bytes than the original, and the profile view
+still pulls the original), and the recipient side (a DM peer renders the avatar
+from the preview id + key it decrypted from the conversation profile, and the
+bytes it fetched are the preview's). `tests/profile-pic-autoload.spec.ts` 4/4 —
+the switch sits in the same group as the media-preview one, defaults on, persists,
+an armed avatar fetches nothing until clicked, and a placeholder rendered *after*
+the setting is off still gets armed. `tests/profile-pic-sharing.spec.ts` 6/6,
+`tests/pfp-rendering.spec.ts` 1/1 + `tests/unified-pfp-sharing.spec.ts` 1/1 +
+`tests/dm-preview-and-upload-keys.spec.ts` 3/3 unchanged; `cargo check` clean.
+
+**Files:** `server/migrations/093_profile_picture_thumb.sql`, `server/src/db.rs`,
+`server/src/handlers.rs`, `static/chat.js`, `static/index.html`, `static/sw.js`,
+`tests/profile-pic-thumbnails.spec.ts`, `tests/profile-pic-autoload.spec.ts`,
+`tests/profile-pic-sharing.spec.ts`, `README.md`,
+`src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`
+
+## The wipe button on the error page, a raw-JSON DM preview, two keys the upload dialog ignored, and a stretched PDF page (0.2.41)
+
+**1. The clear-all-data button now exists in the one state it could not.** The
+button already survived every *page* state (see 0.2.40), but not the state where
+there is no page: when the saved server has closed for good, the window shows the
+WebView's **own** error page (`ERR_CONNECTION_REFUSED`), which runs no script at
+all — so `app-overlay.js` never boots and the control is missing exactly when a
+wipe is most likely to be wanted. Nothing page-side can fix that; the shell has
+to notice.
+
+- `static/app-overlay.js` emits `box:page-alive` every 5 s while it is running
+  and *visible*, and `box:page-hidden` the moment it is hidden — a minimized
+  desktop window and a backgrounded Android activity stop their timers for
+  perfectly good reasons, and throttled timers must not read as a crash.
+- the shell (`watch_page_alive` in `src-tauri/src/lib.rs`, started once per run)
+  never probes the network: it watches that beacon, and *visible* silence for 25 s
+  while the window is still on the remote address means the WebView error page.
+  It then puts the main window back on `box-setup.html` — a local page, which
+  therefore does run the overlay — with `startup_error` set to say why.
+- a page that has never spoken is left alone (the launch path already owns that
+  window via `watch_closed_host` / `watch_unconfirmed_host`).
+
+**2. The DM list preview printed raw JSON.** A plain message travels encrypted as
+`{"type":"text","text":"…"}`; the preview only knew the `file`/`files` shapes, so
+everything else fell through to `decrypted.substring(0, 40)` and the sidebar read
+`{"type":"text","text":"@test"}`. It now unwraps `text` (and names gifs, stickers,
+forwards and polls), then flattens whitespace and trims to one line.
+
+**3. The upload dialog answered neither key.** Enter did nothing — finishing an
+upload always needed a reach for the mouse — and Escape hid the panel through the
+generic layer-closer *without* running Cancel, so the chosen files (and a
+transfer already in flight) survived the close. Enter now confirms while the
+dialog is the open layer (ignored mid-transfer, and from a text field), and
+Escape goes through `closeUploadModal()`: the same Cancel the button is, which
+aborts the transfer and deletes what already reached the server.
+
+**4. A PDF page was drawn stretched vertically.** Every page sits in a slot
+(`[data-page]`) that is a flex **row** carrying a `min-height` of the first
+page's height — the placeholder that keeps the scroll geometry real before
+anything renders. The canvas inside it has `height:auto`, and a flex item whose
+cross size is `auto` is *stretched* to the line by the default
+`align-items: stretch`. So a page that was not exactly the placeholder's height
+— a window narrower than the scaled page clamps the canvas width through
+`max-width:100%` while its height stayed at the placeholder, and a mixed-size
+document differs page by page — came out vertically stretched for no reason the
+user could see. The slot is now `align-items: flex-start`, and the canvas keeps
+the aspect ratio in its own width/height attributes. Measured before the fix: a
+Letter page in a 420px viewport rendered at a height/width of **3.04** instead
+of **1.29**.
+
+The deck viewer was checked for the same shape and is not affected: a slide
+(`renderPptxSlide`) carries an explicit height, so the flex default cannot
+stretch it.
+
+**Verified locally:** `tests/doc-view-aspect.spec.ts` 1/1 (it fails on the old
+slot style with 3.04 — the bug is reproduced, not assumed) and
+`tests/pdf-large-file.spec.ts` 3/3 unchanged;
+`tests/dm-preview-and-upload-keys.spec.ts` 3/3 — the new
+liveness test, the preview (against two real accounts and a real encrypted send),
+and the two keys; `tests/upload-cancel-overflow.spec.ts` 2/2,
+`tests/app-wipe-overlay.spec.ts` 5/5 and `tests/text-selection.spec.ts` 4/4
+unchanged; `cargo check` clean.
+
+**Files:** `static/app-overlay.js`, `static/chat.js`, `static/doc-preview.js`,
+`static/index.html`, `static/login.html`, `static/box-setup.html`,
+`static/sw.js`, `src-tauri/src/lib.rs`,
+`tests/dm-preview-and-upload-keys.spec.ts`, `tests/doc-view-aspect.spec.ts`,
+`README.md`
+
+## Five fixes the UI owed the user, and the phone's memory bill (0.2.40)
+
+The five reports here were all "it works, except where it matters". Each one is
+pinned by a spec that drives the real gesture or the real page state, not by a
+style assertion.
+
+### 1. The wipe button is in the app, in every state, unless you hid it
+
+The clear-all-data button was drawn under the two overlays that cover the app
+at exactly the moments a user needs a way out: the boot spinner
+(`#loading-overlay`, `z-index: 99999`) and the key-vault lock screen
+(`.vault-lock-overlay`, `z-index: 100000`), both above the button's old `3000`.
+And a single append at boot could not survive the error paths, which rewrite
+parts of the document — the "grey screen" state.
+
+- the button now sits at `z-index: 2147483000` (the panel at `…001`), and is
+  offset by `env(safe-area-inset-*)` so a phone's home indicator cannot cover
+  it;
+- a two-observer `MutationObserver` (`document.documentElement` and `body`,
+  `childList` only — the chat adds thousands of nodes a minute, so `subtree`
+  would be a self-inflicted performance problem) re-appends it the instant
+  anything detaches it, as long as the user has not pressed Hide;
+- `visibilitychange` / `pageshow` re-assert it as well, for an Android activity
+  resume that re-decorates the document.
+
+In a browser, nothing changed: `boot()` still gates on `window.__TAURI__`, so
+the page-drawn control exists only inside the shell.
+
+### 2. The full-screen viewer showed its own stylesheet as text
+
+The code viewer colours a file by replacing runs of text with
+`<span style="…">`. Every pass after the first matched **the markup the previous
+pass had just written**, so the text you read (and could select) was not the
+file: a CSS file came out reading like its own stylesheet. All highlighters
+(`highlightCss`, `highlightHtml`, `highlightJs`, `highlightPython`,
+`highlightYaml`, `highlightGeneric`, …) now run through one pass runner that
+seals each pass's output with a sentinel the next pass cannot see, and the
+round trip is pinned: the viewer's `textContent` must equal the file byte for
+byte (`tests/viewer-highlighting.spec.ts`, 11 file kinds). Markdown is the one
+deliberate exception — it is previewed, and the spec says so.
+
+### 3. Text selection is a fine-pointer rule, and it now covers every text surface
+
+Message bodies were made selectable on desktop, but the *rest* of the read-only
+text the app shows was still refused by the catch-all `selectstart` guard: the
+pinned list, a forwarded message's body, a message's own text preview, the
+full-screen text/code viewer, a document preview's extracted text, Word pages
+and the PDF text layer.
+
+There is now **one switch for both halves**, `html.select-text`, written by
+`selectionFinePointer()` from `(any-pointer: fine)` — the CSS and the guard ask
+the same question, because two media queries is how they drifted apart. A
+`SELECTABLE_TEXT_SELECTOR` list names the surfaces; the chrome (names,
+timestamps, badges, avatars, channel/server rows) stays unselectable, and a
+phone keeps everything unselectable.
+
+### 4. One touch gesture: stillness opens the menu, movement starts the drag
+
+Replacing a per-row double-tap family and "hold arms a drag, drift cancels it":
+
+- `window.attachHoldGesture(el, handlers)` gives every reorderable row (server
+  icons and folders, channels, categories, DMs, roles) the same rule: the finger
+  goes down, a window starts — **500 ms by default**, `Settings → Touch → Hold to
+  Open Menu` offers 300/500/700/1000 ms — and inside that window the distance
+  decides. Staying within the Touch Drag distance for the whole window opens the
+  row's right-click menu; moving past it inside the window starts the drag right
+  then and drops the timer;
+- the settings select shows the value the code actually uses, so it cannot claim
+  300 ms while the gesture waits 500;
+- **every double-tap action is gone**: the five handlers in
+  `thread_categories_shortcuts.js` (channels, categories, server icons, DM rows,
+  the DM strip button, the mentions button) are deleted, and the two remaining
+  `dblclick` shortcuts in the rail are gated on a fine pointer, because a touch
+  screen synthesises `dblclick` from two taps.
+
+Specs: `tests/long-press-gesture.spec.ts` (the window decides; the window is
+customizable; a double tap does nothing) and `tests/touch-drag-threshold.spec.ts`
+(the same drift under three settings gives three outcomes).
+
+### 5. The keyboard compacts the app, and the notch only pushes down names
+
+- `initKeyboardCompaction()` measures how much of the layout the on-screen
+  keyboard covers (`innerHeight - visualViewport.height - offsetTop`, zero when
+  the browser already resized the page for the keyboard) and publishes it as
+  `--kb-inset`; `.app` is `height: calc(100% - var(--kb-inset))`. The top bar
+  stays exactly where it was and the message list gives up the space. Fine
+  pointers are never compacted, so a desktop is untouched;
+- the notch inset stays on the bars that carry names (`.chat-header`,
+  `.sidebar-header`) and was taken **off** the server rail, whose first row is
+  the DM button — it had been pushed down with everything else.
+
+### 6. The phone's memory bill: a bounded window and a bounded avatar cache
+
+Measured first (`tests/_probe-perf.spec.ts`, since removed): 15 cycles of
+channel switches, rail re-renders, viewer opens and menu opens left the DOM at
+2 759 nodes and the heap at 12.1 MB — flat. The audit that followed found two
+things that are *not* flat:
+
+- **`#message-list` grew forever.** Every row a session had loaded stayed, so
+  layout, hit-testing and paint crept up with the channel, and every blob URL a
+  row held pinned its decrypted bytes. There is now a soft cap of **600 rows**
+  and `pruneMessageWindow()` trims without moving what you are reading: at the
+  bottom it drops the oldest rows above the viewport (the browser clamps
+  `scrollTop`, so the view stays on the newest message); scrolled up it drops the
+  newest rows below the viewport, so the rows on screen keep their position to
+  the pixel. A trimmed row revokes its own blob URLs and unlinks them from
+  `blobUrls` (`tests/message-window.spec.ts`);
+- **`profilePicCache` was unbounded** and holds decrypted avatars as blob URLs,
+  which stay alive until revoked. It is now capped at **250** entries
+  (`profilePicCachePut` / `_profilePicCacheTrim`), and eviction revokes the blob
+  unless an `<img>` on screen still points at it.
+
+The audit also covered the usual suspects and found them already correct: 39
+intervals are guarded or self-clearing (`_mediaKeyRepairTimer`,`_disappearingTicker`, the drag watchdogs), the eight observers are created
+once, `revokeBlobUrls()` runs on channel switch, and the service worker's cache
+is capped.
+
+### 7. The app was serving yesterday's code from its own cache
+
+Found while verifying #3 on the device: `sw.js` serves `?v=`-versioned assets
+cache-first, and the versions had not been bumped, so the app kept running old
+`chat.js` / `style.css` / `app-overlay.js`. The versions were bumped across
+`index.html`, `login.html`, `box-setup.html` and the service worker's cached
+list, so an update actually reaches the app.
+
+### 8. Tests
+
+New: `viewer-highlighting`, `long-press-gesture`, `message-window`,
+`mobile-keyboard-layout`. Updated: `text-selection` (the switch and the text
+viewers), `app-wipe-overlay` (on top of both overlays and through a DOM
+rebuild), `touch-drag-threshold` (the new rule), `server-rail-dragdrop`.
+
+Open, and skipped with the evidence written down in the spec rather than
+silenced: a drop on the **top slot** and a **collapsed folder** drop both land
+in dead air — the slot highlights under the pointer and the release changes
+nothing. Both exercise `applyGroupGapDrop` / the no-anchor slot, neither is a
+regression from this release's changes, and both need that resolution looked at
+on its own.
+
+## The spreadsheet, the deck and the archive were the same crash as the PDF (0.2.39)
+
+**0.2.38 bounded the PDF; the other three eager renderers had the identical shape of bug.** Each of them turned a *file* into *DOM nodes for the whole file* before the user could scroll one screenful, which is the same out-of-memory the PDF preview had:
+
+- **xlsx** — SheetJS builds one node per cell inside the sheet's `!ref`, so a sheet with 700 used rows handed a 700-row table to `sheet_to_html` and the browser expanded every cell at once. `renderXlsx` now clamps the ref to the first **500 rows × 100 columns** (`XLSX_MAX_ROWS`/`XLSX_MAX_COLS`) *before* building the HTML, and the sheet header states the truncation (`— showing the first 500 rows × 100 columns`) so it is not a silent lie about the file's contents. The clamp copies the sheet (`Object.assign`) and rewrites only `!ref`, so the workbook itself is untouched and switching tabs re-reads the real range.
+- **zip** — a row per entry; a 100k-entry archive was 100k DOM rows built up front. `renderZip` now builds rows in chunks of **300** (`buildZipRow` + `appendZipChunk`) driven by an `IntersectionObserver` on a "Scroll for more — N more" sentinel at the foot of the list. Rows appear as the list is scrolled; the observer is only created when there is actually a second chunk, and it is **disconnected on close**.
+- **pptx** — the old loop called the slide renderer for every slide up front; a 200-slide deck is hundreds of thousands of absolutely-positioned nodes plus decoded media. Each slide now gets a **placeholder that already carries the scaled height** (`960×720` px at the deck's scale, so the scroll geometry is stable before anything renders) and is built only when it comes within 400px of the viewport, in a serialised queue (one `entry.async` + parse at a time, so a fast scroll cannot trigger 200 concurrent unzips). No observer (very old WebView) falls back to drawing the first 3 rather than the whole deck.
+
+**One release hook for all of them.** `closeDocModal` already destroyed the pdf.js document and its observer by hand; pptx/zip needed the same on their own big objects (the JSZip archive, the decoded media cache, the chunk observer). Rather than special-casing each, `closeDocModal` now calls a renderer-registered `content._docCleanup()` hook before the pdf-specific cleanup, and every renderer that allocates a long-lived observer or cache registers one. Closing the modal therefore releases the detached observer in every view, not just the PDF one.
+
+`tests/doc-large-file.spec.ts` (3) pins it: a 700-row workbook renders **≤ 502** table rows and says it truncated; a 900-entry archive renders exactly 300 rows first, then more after a scroll, and leaves **zero** connected observers after `close()`; a 30-slide deck creates 30 placeholders with 30 spacer heights but builds **≤ 6** of them (the last one still empty) and also leaves zero observers behind. The observer assertions install a spy over `IntersectionObserver` so a leaked observer is visible as a failed disconnect, not just a missing node. Regression green: `doc-preview` (13 incl. its own xlsx/pptx/zip cases), `doc-view-archive` (6), `doc-view-phone` (2), `pdf-large-file` (3). `doc-preview.js`'s cache-bust moved to `?v=6`.
+
+**Files:** `static/{doc-preview.js,index.html}`, `tests/doc-large-file.spec.ts`, `src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json}`, `MANUAL_TESTING.md`.
+
+## Large PDFs stop crashing, touch drag gets a threshold, the GPU can be turned off, media loads whole (0.2.38)
+
+**The large-PDF crash was three separate allocations of the same file.** Opening a PDF in a text channel goes to the **editor**, and the editor built a *fresh pdf-lib document and a fresh pdf.js document for every thumbnail* — copyPages + save + parse, once per page — while its undo stack kept **30 full copies of the file's bytes**; and the plain preview loop rendered up to **50 full-size RGBA canvases** into the DOM at once (~30 MB each for an A3 scan, ~1.7 GB total). Any one of those is a crash on a 10 MB file. The fix is boundedness in all three: the editor's thumbnail strip now uses **one pdf.js document**, rendered a page at a time as it scrolls into view; the undo history is capped by **bytes** (24 MB) as well as by count (12), so it can never grow to a multiple of the file it edits; and the preview gives every page a real placeholder height (computed from page 1, so the scroll geometry exists before anything renders — otherwise all 50 zero-height slots sit at the top and the observer "sees" the whole document at once) and keeps a bitmap only within 600px of the viewport, releasing it when the page scrolls away. A page that would exceed a canvas (4 MP, 8192px) is scaled down instead of throwing, and the decoded document, observer and byte snapshots are destroyed when the editor or modal closes. `tests/pdf-large-file.spec.ts` pins all three: a 40-page preview renders only the pages near the viewport, `_pdfBoundedScale` shrinks an oversized page inside the ceilings, and the editor builds **one** thumbnail document and holds ≤12 states / ≤24 MB after fifteen rotations.
+
+**Touch-drag sensitivity is a setting now.** Every long-press reorder gesture (server rail and folders, channels, categories, DMs, roles) had its own hard-coded 10px abort distance, which a shaky or very responsive screen crosses before the 350ms press arms — so the pick-up silently became a scroll. **Settings → Display → Touch Drag** offers 6/10/18/28px through one shared `window.touchDragMoveThreshold()`, read lazily by all four implementations (they load before `chat.js`, so a captured value would be `undefined`). Default 10px, so nothing changes for a steady hand. `tests/touch-drag-threshold.spec.ts` drives a real synthetic touch: 14px of drift cancels the pick-up at the default and arms it at "Loose" (18px).
+
+**Hardware acceleration is a toggle, because a bad GPU driver is a per-machine problem.** On by default; off builds the WebView with `--disable-gpu` (WebView2/Chromium software rendering) — the lever for a window that flickers, shows blank areas or crashes on one particular machine. It lives in the Rust config, not localStorage, because it is read when the window is built and an already-running WebView cannot be switched: the page (desktop shell only — Android has no such flag, a plain browser has no shell) *asks* for the current value over events (`box:get-hardware-acceleration`) and writes changes with `box:set-hardware-acceleration`, and the shell answers `box:hardware-acceleration`. The hint says it applies next launch, which is true. The pure flag composition (`browser_args_string`) is unit-tested alongside the existing box tests, and `tests/hardware-acceleration.spec.ts` pins the gate (native desktop only), the event contract and the persistence.
+
+**Encrypted media was already one request, and now it also is one buffer.** A text-channel image/GIF preview downloads the whole encrypted blob in a single `/api/files/{id}/download` and only then decrypts (there is no per-chunk GET anywhere on the read path), so the "fetch a chunk → decrypt → fetch more" latency the user worried about was not present — `tests/media-whole-blob.spec.ts` now pins that: one full download, **zero** `/chunk/` GETs, and nothing fetched at all until *Load preview* is clicked when auto-load is off. What *was* wasteful was peak memory: the decrypt loops collected every plaintext chunk in an array and then copied them into a second full-size buffer, so a large image needed ciphertext + two plaintext copies at once. `downloadAndDecryptFile`, `downloadAndDecryptStickerData`, `decryptProfilePicData` and `E2ECrypto.decryptFile` now decrypt straight into one preallocated output buffer (and `subarray` instead of `slice` over the ciphertext), which halves the transient allocation on a weak device.
+
+**Security sweep.** The rule is R3 — no plaintext in logs — and the read path was clean except **three `console.warn`s that printed a decrypted filename** (audio-preview failure, and two "Download all" branches); the filename is gone, the ids stay. Checked and found already sound: the key vault's session-ticket write is fail-closed (it refuses to keep the value unless secure-storage produced a magic-prefixed ciphertext that decrypts back to the password), the server logs no request content (it holds ciphertext anyway), and no decrypted name reaches `document.title` or an `alert` from another user's data.
+
+**Suite triage.** New: `pdf-large-file` (3), `touch-drag-threshold` (3), `hardware-acceleration` (2), `media-whole-blob` (2), plus the Rust `hardware_acceleration_off_is_a_disable_gpu_flag`. Regression green: `doc-preview` (13) and `attachment-key-recovery` (3) after the decrypt rewrite, `media`/`session-changes`/`message-actions-mode` and the box tests. Two failures reproduce **byte-for-byte on HEAD** with `static/` + `src-tauri/` stashed (proven this session): `server-rail-dragdrop.spec.ts:319` (the mouse drag leaves no highlighted gap) and `role-tiers.spec.ts:591` (a second context never sees the server icon) — both are pre-existing, and neither touches a line this change set altered.
+
+**Files:** `static/{doc-preview.js,chat.js,crypto.js,roles.js,thread_categories_shortcuts.js,index.html}`, `src-tauri/src/{lib.rs,config.rs}`, `src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json}`, `tests/{pdf-large-file,touch-drag-threshold,hardware-acceleration,media-whole-blob}.spec.ts`, `MANUAL_TESTING.md`.
+
+## Message actions one row, icon packs that save themselves, kick/ban purge, and the notch (0.2.37)
+
+**The per-message action row is one row again, on every device, with a Display setting.** The ⋯ button was added to a hover row on desktop but the touch rule replaced that row with *only* ⋯ — so a phone lost the pin/react/edit/delete shortcuts and a reader could reasonably read it as "the ⋯ deleted the other actions". The touch-only `@media (hover: none)` override is gone: desktop and touch render the identical row (pin, react, edit, delete, ⋯), and **Settings → Display → Message Actions** chooses **always on / on hover (default) / off** through the same body-class pattern the timestamp and status modes use (`show-msg-actions-always` / `-hover` / `-off`, `localStorage.show_msg_actions`). "Show on hover" stays the default and is the base CSS rule, so the row works even before the setting is applied; "Always on" is the touch-friendly choice, since a phone has no hover. Nothing was actually removed from the menu — Edit, Delete, Pin, React, Reply, Thread, both Forwards, Copy Text/Link and Block were all already in `openMessageContextMenu()` — and now the row and the menu agree visually too.
+
+**Message text is selectable on a fine pointer again, and only then.** The guard added with the ⋯ feature gated the message-text exception on `(hover: hover) and (pointer: fine)`. A touch-screen laptop reports no hover while it still has a mouse as its primary pointer, so selection was refused there even though a normal desktop browser passed the spec. The gate is now `(pointer: fine)` in both the CSS and the `selectstart` guard, so a device with a mouse selects and a phone (coarse pointer) does not.
+
+**Icon packs autosave to the server — the "draft too large" path is gone.** The device-side draft (`localStorage`, a 5 MB budget, with a whole base64 `data:` URL per picture icon) is what produced *"this draft is too large to keep on this device between reloads"*. The draft is now in memory only and every change — an uploaded pack, one icon, or a single-icon reset — is debounced 400 ms and PUT to the encrypted server slot, so **Save & apply is removed**, the working map is no longer re-read from the device on re-render (which could roll back an in-flight save), and the failure mode that remains is an honest "Auto-save failed: …" line. **Every icon now has its own reset control** (dimmed/disabled on a built-in one), so one override can be undone without touching the rest, and "Discard changes" became "Revert to saved" (re-read from the server).
+
+**Kick and ban purge the member's data exactly like leaving.** `leave_server` already wiped the leaver's messages, reactions, poll votes, acks, pins, per-server profile snapshots, voice state/sanctions, pending events and membership; `kick_member` and `ban_member` deleted only the membership and key rows, so a kicked or banned user's history stayed behind. The whole wipe is now one shared helper (`DB::purge_server_member_data`) called by all three, and ban adds the ban row on top. A kicked member's messages no longer linger in a server's history any more than a member who walked out (their attachment file rows follow the message cascade the same way leave already relied on).
+
+**The floating "clear all app data" button is native-app only now.** It is drawn by the page, so it proudly showed up in an ordinary browser — the tell that it was website chrome rather than part of the app — and the vault lock overlay sat on top of it and made it look like it had vanished. `app-overlay.js` now gates `boot()` on `window.__TAURI__`, so the control exists in the desktop/Android shell and not in a browser; Settings → Clear All Local Data and the `Alt+Shift+W` chord still cover the browser. The **vault lock screen** (`Unlock your key vault`) also gained the same show/hide (eye) control every other password field has — it was the one password input without one.
+
+**The top chrome clears a camera notch, and you can no longer block yourself.** `viewport-fit=cover` is set, so the server rail, the server-name header and the channel header now add `env(safe-area-inset-top)` to their top padding — a notch no longer sits over the first line of text. And `blockUser()` refuses your own id before it calls the API *and* checks the response: previously a rejected block still pushed your id into the local `blockedUsers` list, which made the app hide your own messages as "blocked". (The server already answered 400.)
+
+`tests/message-actions-mode.spec.ts` pins the three display modes, the full row on a touch profile, and the self-block guard; `tests/icon-packs-autosave.spec.ts` pins "an edit is on the server with no Save click"; `tests/kick-ban-purge.spec.ts` pins the purge. `tests/text-selection.spec.ts` was updated for the pointer-based gate and the shared touch row, `tests/app-wipe-overlay.spec.ts` for the native-only gating, and `tests/icon-packs-crop-gif.spec.ts` for autosave (its crop assertions now read the live sprite instead of the removed localStorage draft). `tests/notif-reply-redirect.spec.ts` still clicked a Reply button that left the hover row a while ago — it now goes through the ⋯ menu like the forwarding specs were updated to.
+
+Suite triage, on the release server with the test env: everything green except five tests that reproduce byte-for-byte with `static/` checked out from HEAD (`git stash` of the frontend half) or are server-side only — `reactions.spec.ts` :564 (custom emoji inline render) and :801 (avatar fetch, the same headless limitation recorded under 0.2.36), `chat.spec.ts` :181/:332/:646 (basic flows and the admin panel) and `roles-permissions.spec.ts` :187 (a role created at position 0 comes back 0, not 1). None touches a line this change set altered. Documentation touched: `README.md`, `FEATURE_PLAN.md`, `MANUAL_TESTING.md` §23.
+
+## The admin-login limiter can be switched off like every other one (0.2.36)
+
+**`ADMIN_LOGIN_IP_MAX=0` used to mean "reject every admin login", not "no limit".** Every other env-overridable limiter in `handlers.rs` guards its check with `max > 0 &&`, so 0 is the documented off-switch — but the admin one called `check_and_increment(key, 0, …)` unconditionally, and since the limiter refuses when `count >= max`, 0 rejected the *first* attempt. That is the worst possible failure mode for this particular handler, because `admin_login` is also the *setup* path: it stores the admin password when the table is empty, so a fresh install with the switch flipped could never be configured at all. The suite only ever worked around it by passing a huge budget (100000) wherever it spawned a server of its own. The guard is added, the comment states the contract, and `playwright.config.ts` now passes 0 — the real switch — instead of an arbitrary large number.
+
+**Both halves are pinned by a test, so "off" cannot be confused with "removed".** `tests/admin-login-rate-limit.spec.ts` boots an isolated server with `ADMIN_LOGIN_IP_MAX=0` and requires fifteen consecutive admin logins to each return a token, then a second server with a budget of 2 and requires the third attempt to be `429`. The default is untouched: 10 attempts per IP per 5 minutes on a normal host.
+
+**The local database was cleared, and its admin password is now `admin`.** It was set through the same first-login path the panel uses (a fresh DB answers `setup_complete: true` once and stores the hash), which is also the live proof of the fix: that call was attempt #1 on a limiter that is switched off.
+
+**Suite triage, because two suites had been failing for reasons that were not the code.** With the admin limiter off, `auth.spec.ts` (friend-code HMAC), `auth-flow-full.spec.ts` (`before.e2e_hmac_key` null, register→clear→login) and `banner-stale-overwrite.spec.ts:121` now pass — the login/friend-request budgets were the whole failure. What remains is NOT from this release and reproduces byte-for-byte with `static/` checked out from `b9ac7ad` (v0.2.35) *and* from `a2b36ec` (v0.2.34): `banner-stale-overwrite` :188/:301, `profile-persistence-both-sides` :183/:254 and `profile-pic-sharing` :292/:424 all stall on the same symptom — a message avatar (`.message .avatar img`) and a profile banner background that never appear on the receiving side in this headless environment. No hunk between those tags touches that path, and headless Chromium has no GPU adapter here, so this is recorded as a pre-existing environment limitation rather than papered over.
+
+## An uploaded icon pack is filtered by an allow-list now, not a blocklist (0.2.35)
+
+**The filter that guards uploaded icon packs deleted the attacks it knew about — `<script>`, `on*=` handlers, `javascript:` — and a list like that cannot be finished.** Two holes were live in it: `<animate attributeName="href" values="//evil.example/x.png"/>` made the icon itself point at a remote host (a request the app then makes for the user), and `style="background-image:url(http://evil.example/x);position:fixed;inset:0"` both fetched and painted a full-screen overlay over the app. It is an allow-list now, parsed as SVG: an element or attribute that is not named is removed along with its subtree, so the default for anything new is *gone*. `href` may only be `#this-icon` or an inline raster `data:image/…`, `attributeName` may only name a paintable property, and a `style` attribute is **rewritten** to the paint declarations it may have rather than kept whole because one of them was harmless. Values that read as a remote reference (`://`, `//`, `data:`) are refused even on an attribute that is inert today, because the attribute list can change.
+
+Parsing is XML, not HTML, and that is load-bearing: the HTML parser lowercases attribute names, and `viewBox`, `gradientTransform` and `attributeName` are case-sensitive, so an allow-list built on it would silently rename what it allows. Markup whose shape cannot be trusted — a literal `</svg>` breaking out of the wrapper, a DOCTYPE defining entities, a stray `<<<` — is dropped rather than guessed at. `tests/icon-pack-sanitizer.spec.ts` runs the real file through the real app for every one of those cases, plus the app's own SMIL pulse (`#icon-live`) surviving the filter, `parsePack` filtering on the way in, and idempotence (a stored pack is filtered again on the way back into the DOM). It also caught two bugs in the first draft: `href` was listed only in the value check, so every picture icon and every `use href="#gradient"` came out empty, and `style` was checked but never rewritten — which is exactly the hole the test had been written for.
+
+## A release GitHub forces back to draft is republished, or the run says why (0.2.35)
+
+**v0.2.35 published with eight of its ten assets, and the two it lost were not a build failure.** GitHub processes a deleted (or re-pushed) tag asynchronously and forces that tag's release back to **draft** — a documented platform behaviour, cli/cli#8458 — and a draft 404s for anonymous readers. Moving a tag is this repo's normal recovery after a failed release job, so this was self-inflicted by the recovery itself: the Linux leg uploaded its installers, then `makepkg` fetched the `.deb` from that same release and got `curl: (22) The requested URL returned error: 404`, so the Arch package and `SHA256SUMS-linux-x64.txt` never appeared while the Windows leg still reported success. The create job now publishes the draft, and so does the step that runs immediately before the Arch download — a gate at the create end alone cannot see a forced-draft that lands minutes later, in the middle of the window the Arch step downloads in. Both retry, both re-read `isDraft` instead of trusting an exit code, and `gh release edit --draft=false` is the *only* edit either is allowed to make (rewriting notes/title/target is still the call this token has refused).
+
+**The 502 that started it is handled too.** `gh release create` answered `HTTP 502: We had issues producing the response…` while creating the release anyway, and the step exited 1 — so `build`, which `needs` it, never started. The create is retried up to five times, viewing the release before each attempt so a retry can never produce the second release object v0.2.33 shipped, and gh's own stderr is re-emitted as an `::error::` annotation because job logs need authentication even on this public repo — a bare exit code was all that failure ever said. Both scripts are now *executed*, not just read: `tools/release-workflow-sim.sh` drives them against a fake `gh` under each of those failures (502 twice then success, always-failing create, a draft that cannot be published), and `tests/release-publishing.spec.ts` additionally extracts every `run:` block and parses it with `bash -n`, since a shell error there only surfaces after a tag is pushed. Verified on the real thing: the re-run attached `e2e-chat-bin-0.2.35-1-x86_64.pkg.tar.zst` (97,920,058 B) and `SHA256SUMS-linux-x64.txt`, the release is at ten assets, `/releases/latest` is `v0.2.35`, and the downloaded package hashes to the checksum the release publishes.
+
+## Text you cannot select, message text you can, and a ⋯ that stands in for a right-click (0.2.35)
+
+**Dragging across the app used to highlight whatever it crossed**, and the browser then offered its own copy/select actions over gestures that mean something else here — reordering a server rail, dragging a role, tapping a message. `static/style.css` marks the chrome `user-select: none` (server rail, sidebar, channel and DM rows, category and group headers, server icons, avatars, the members panel, and the name/timestamp inside a message), and `chat.js` adds a `selectstart` guard as the catch-all, because a hand-written list of selectors can never be complete. Three things opt back in deliberately: form fields, the values that exist to be copied (invite code, friend code, identity key — they keep `user-select: all`, so one click takes the whole value), and **message text on a machine with a pointer**. A phone keeps message text unselectable: there is no text cursor to place there, and a press on a message has to stay a tap or a long-press.
+
+The obvious implementation — `user-select: none` on `body` — is the one that cannot work, and a test is what said so. Chromium does not let a descendant opt back in under a `none` ancestor: a message line carrying `user-select: text` inside a `none` body selected **nothing at all** under a real mouse drag, while the same drag selected it the moment `body` was allowed selection again. So the rule is a list of chrome elements plus a gesture guard rather than one blanket declaration — and `tests/text-selection.spec.ts` checks the behaviour (drive the mouse, then read `window.getSelection()`) instead of `getComputedStyle`, because `user-select` is not inherited: a descendant of a `none` element still reports `auto`, which is exactly how the first version of this feature looked correct and did nothing.
+
+**Every message carries a ⋯ button that opens exactly the menu the right-click opens.** Both paths go through the same builder (`openMessageContextMenu(msgDiv, x, y)`), so they cannot drift apart, and the menu is the full one — reply, thread, forwards, pin, edit, delete, copy text, copy link, block. On a touch screen the ⋯ is the *only* way in (no right button, no hover), so the hover-only shortcuts are hidden there and the ⋯ is always visible; everything they do is in its menu. The click stops propagation before opening, because a document-level handler dismisses any open menu on a click and would otherwise close the menu in the same breath it was opened — the right-click path already carried that guard, which is precisely why the right-click menu worked and a click-driven one would not have.
+
+## Pausing the phone's music is a setting now, and the accuracy claim has a number (0.2.35)
+
+**Taking the phone's audio session is the user's choice, not the app's.** Joining a call or a voice channel has always asked Android for transient audio focus, which is what pauses whatever else the phone is playing and hands it back on hang-up (FEATURE_PLAN 1.4). That is now *Settings → Voice → Other Apps' Audio*, default **on** so nothing changes for anyone who was happy with it, and off leaves the music playing underneath — a call used as background noise (a watch-along, a long open room) should not stop it. The flag rides every `call-service` start and update as `pauseOtherAudio`, and the service both requests focus when it is true **and hands the session back when it is false**: `abandonAudioFocus` is what makes Android resume the previous owner, so flipping the toggle during a call starts the music again instead of waiting for the next call. An absent extra still means "yes", so a cached page from before the toggle keeps the behaviour it shipped with, and the state payload stays booleans and media-type ids (the 1.1 privacy invariant, asserted on the payload). Android only — a desktop browser has no audio-focus equivalent to hand playback back from, and nothing pauses music there either way. `call-comfort.spec.ts` drives the real control and checks what the service would be told; `android-plugin-startup.spec.ts` pins the Kotlin gate, both args classes and all three intents.
+
+**The whisper-base accuracy claim is a measurement now, not a sentence in the UI copy** (`tests/captions-word-error.spec.ts`, fixtures from `tools/make-wer-fixture.mjs`). The first fixture was one slow clean SAPI sentence (`hello-captions.wav`), and both models scored 0.0 % on it — a measurement that cannot tell the two options apart answers nothing about "base is worth twice the time". The suite is six sentences now: two alternating voices, a quicker pace, 73 reference words so one word is 1.4 points of WER instead of 7.7, and deterministic broadband noise mixed at a fixed signal-to-noise ratio from the speech's own RMS. One WAV per sentence, because that is how captions consume audio — a window is committed at the pause that ends an utterance. Scoring a single concatenated 20-second window was tried first and measured the wrong thing entirely: the panel shows at most `MAX_TEXT` characters per line, so both models "lost" whole sentences to our own display limit (34 of 37 errors were deletions at the end of the transcript). That produced a second fix — the cap now keeps the **end** of a line, the newest words, which are exactly what a later decode of the same window contributes, instead of the beginning, marked with a leading ellipsis; `tests/captions-line-cap.spec.ts` pins the rule and that a growing live line is replaced in place rather than losing its tail. And the noise had to be turned up: at 15 dB the two models tie at 5.5 % — the same cannot-separate result as the easy fixture — while at the committed **8 dB** whisper-tiny is wrong on 14 of 73 words (19.2 %) against whisper-base's 9 (12.3 %), base ahead by **6.8 points**. The spec prints every per-sentence number, attaches `word-error-rate.json`, requires the *worker* to report which model it built (so a setting that silently keeps running tiny cannot pass as a measurement of base), and asserts structurally — base not worse than tiny by more than two words — because a flaky ranking is worse than a logged number. Both models are pinned as *shipped assets* as well (`tests/asr-model-assets.spec.ts`): every file of both model directories and the wasm runtime must be served from the app's own origin with a byte count that matches disk and a MIME type the browser will accept under `nosniff`, because "the release is missing a model" is otherwise discovered by whoever installs it.
+
+## Captions that hear whole sentences, a rate for the wallpaper, and a number for the GPU claim (0.2.35)
+
+**Captions were decoding isolated 5-second slices, which is close to the worst way to run whisper.** Whisper is a long-form model: its encoder always processes a full 30-second mel frame no matter how much audio arrived, so a 5-second slice cost nearly the same as a 30-second one while throwing away 25 seconds of context — and context is most of what makes whisper accurate. A sentence chopped at a 5-second boundary loses its ending, and a homophone with no context is a guess. Each participant's audio now accumulates into a rolling 30-second window that is re-decoded every 5 seconds of *speech* (and on the pause that ends an utterance), and the window is not cleared after a decode: the overlap is the point, because a word half-cut before the boundary is decoded again with its other half present. To stop the overlap repeating itself on screen, every decode is compared with the words already shown for that speaker (longest committed run that also starts this decode, tolerating a re-worded opening, never stripping on a one-word match) and only the new tail is committed; a line stays *live* until the pause that ends the utterance, so a better-informed decode of the same audio corrects it instead of adding a second, slightly different line. Nothing is dropped mid-sentence any more either — a speaker who talks while their own previous window is still decoding keeps their audio and is decoded the moment the worker is free. `tests/captions-accuracy.spec.ts` pins the de-duplication (grown, re-worded, unrelated and nothing-new cases) and `tests/captions-local.spec.ts` still decodes real speech through the real worker.
+
+**whisper-base is a second bundled model, chosen in the settings.** The error people complained about was as much vocabulary as context: whisper-tiny is the smallest of the family. Settings → Live Captions → *Speech model* now offers *whisper-tiny* (the default, the one that keeps up on a phone) and *whisper-base* (markedly fewer wrong words, about twice the work, ~80 MB against ~44 MB), both vendored by `tools/fetch-asr-assets.mjs` into `static/vendor/asr/` and both served by the user's own server — no remote fetch, which is what keeps decrypted call audio on the device. The worker reports which model it actually built, so the test can require `ready:whisper-base` from the worker rather than trusting a setting.
+
+**The wasm backend was single-threaded because a comment had stopped being true.** The worker said the app sent no COOP/COEP, so `SharedArrayBuffer` was unavailable and the asyncify build was the only option. The static handler has in fact sent `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on every response for a while, which makes the page cross-origin isolated: the worker now runs the threaded wasm build with `min(4, hardwareConcurrency)` threads, reports the count in every message, and falls back to one thread (rather than to nothing) if the threaded build cannot start. On this dev machine a 30-second window decodes in **1.1 s — 28× real time** — which is what makes 30-second context affordable at all. `tests/captions-accuracy.spec.ts` asserts `isolated === true` and `threads > 1`, so a silent regression to one thread is visible.
+
+**The GPU switch has a benchmark next to it, because "faster" is a claim about a machine.** *Benchmark this machine* decodes the same 30-second window on the CPU and (when the webview has one) the GPU, in throwaway workers so a live call is never disturbed, discards the first decode as warm-up, and prints ms per window, how far ahead of real time that is, and the ratio. It measures the last window captured from the call when there is one and a locally generated signal otherwise, and says which — nothing is sent anywhere. On this machine the readout is `CPU (wasm, 4 threads): 1.1 s per 30 s window (28.3× real time)` and, under headless Chromium, `GPU (WebGPU): not usable here — no available backend found … Failed to get GPU adapter`, which is the honest answer rather than a fast zero. A GPU that is *slower* than four wasm threads now says so.
+
+**The animated wallpaper takes a rate — and it is one setting, not one per section.** A `<video>` takes a playback rate directly; a GIF/WebP/APNG `<img>` does not, because browsers animate it at the delays baked into the file. So a rate other than 1× decodes the stored file's frames (WebCodecs `ImageDecoder`) and draws them onto a canvas on a timer this code owns, reading the rate on every frame — the slider previews live, with no restart, and the settings preview box re-times with it. At 1× the canvas is gone and the `<img>` animates natively. The file itself is never touched. On a webview without `ImageDecoder` (WebKitGTK, which is what the Linux box runs) the control says so and video wallpapers are the ones that take a rate instead of the picture freezing. It is deliberately **not** per section: one decoded animation sits behind every section — per-section blur and dim are what differ — so per-section speeds would be seven controls writing one number (and a video decoder each), and the panel says that in as many words. Two bugs came out of writing the tests for it: the frames cannot be read with `fetch()` on the object URL, because the app's own CSP is `connect-src 'self' ws: wss:` and refuses a `blob:` fetch (they now come from the IndexedDB blob the wallpaper already lives in), and the rate bounds were `var`-declared *below* the settings loader, so a stored rate was clamped against `undefined`, became `NaN`, and every reload silently dropped a 0.5× wallpaper back to 1×. `tests/animated-wallpaper.spec.ts` counts the frames the canvas actually paints at 0.25× against 3×, checks the setting round-trips through a reload, and checks that 1× goes back to the `<img>`.
+
+## Linux shows the app, wallpapers move, a wipe button is always there, and icon slots keep what they hold (0.2.35)
+
+**On the Arch build the app connected and then showed WebKit's *unacceptable TLS certificate* page.** The grey window was fixed and the address screen's probe worked, but the app window is a *remote* page over a self-signed certificate — and while Windows tears that wall down in `win_webview.rs` (WebView2's `ServerCertificateErrorDetected`) and Android in `RustWebViewClient`, Linux had nothing: wry exposes no TLS API at all, so WebKit verified the host against the system trust store, failed, and replaced the app with its own error page. `src-tauri/src/linux_webview.rs` now attaches WebKitGTK's `load-failed-with-tls-errors` to the raw `WebView` (`PlatformWebview::inner()`), compares the refused certificate's SHA-256 against the TOFU pin the rest of the app already enforces, and — **only on a match** — calls `allow_tls_certificate_for_host` for that host (port included: `https://10.0.0.5:3443` needs `10.0.0.5:3443`) and re-issues the load. A changed certificate still fails closed, exactly as `check_pinned_cert` refuses to open the window at all. The pin is read live from `AppState` per failure, not captured at window creation, because one window outlives a *Change Server Address*. Two unit tests pin the host/port rule and "only the pinned certificate is allowed" (`cargo test` in `src-tauri`).
+
+**Switching icon slots lost animated icons, and the reason was a save that was never checked.** A picture icon is a whole base64 `data:` URL inside the slot map (that is what keeps a GIF animating), so a 300 KB GIF is ~630 KB once the map is encrypted — over the server's 512 KiB `MAX_ICON_SLOT_B64` — while the page measured the *JSON* against its own 480 KiB ceiling, a number that base64 inflation puts **above** the server's. The PUT came back 413 and `saveSlot()` never looked: it removed the local draft and reported *"Saved to slot 1 and applied"*, so the icon vanished at the next render, which for a picture icon is the next slot switch. The two limits are now the same number in the same units (the ciphertext, 4 MiB, sized for an actual picture), every response is checked and its `{error}` shown verbatim ("icon pack too large (5112 KiB; the limit is 4096 KiB)"), a failed save keeps the draft, an oversized draft that cannot be stashed says so, and the status line survives the re-render that used to erase it (`_flash`). `tests/icon-packs-crop-gif.spec.ts` now saves a GIF to slot 1, switches to slot 2 and back, asserts the sprite still holds `data:image/gif;base64,…` from the server, reloads, and separately asserts a routed 413 is *reported* rather than reported as success.
+
+**"Clear all app data" is a button that is always there now, and it forgets the connection too.** `static/app-overlay.js` puts one floating button on every page — the chat, the login screen and the box's own address screen — whether or not a connection exists, and it is the single wipe implementation (`chat.js`'s Clear All Data and the panic wipe delegate to it, so "all" cannot mean two different things). Erasing is two presses, then: leave the call, close the socket, `POST /api/logout` while the token still exists, drop localStorage (keeping the two benign session-duration numbers), sessionStorage, cookies, every IndexedDB database, Cache Storage — and ask the shell to **forget the connection**, because the address and the pinned certificate live in the shell's config file, not the page. That request travels as `box:clear-connection` over the event channel (the app's page is served by the host, and Tauri refuses app commands from a remote origin) and the shell answers it by clearing `server_url`/`pinned_cert_sha256` and navigating the main window to the address screen — navigated, never closed, because the last window closing takes the whole app with it. Hiding the button lasts the rest of that run of the app and nothing beyond: the flag rides in `window.name` (the only state a window keeps across navigation, including the box's local→remote hop, and drops when the app goes away) and is deliberately **never** written to localStorage, which is what makes "visible again when you reopen the app" true and backgrounding harmless. `tests/app-wipe-overlay.spec.ts` covers all three rules plus the wipe itself.
+
+**The app background can be an animation, with every setting and a live preview.** The still wallpaper is a JPEG data URL in localStorage — the one place an animation cannot live (the origin gets ~5 MB, base64 adds 37%, and the still path rasterises through a canvas, which flattens a GIF to its first frame). The bytes now go to IndexedDB as a Blob (`e2e_app_bg`) and only the kind (`'gif'` | `'video'`) is part of `appBgSettings`; the element is an `<img>` for a GIF/animated WebP/APNG and a `<video muted loop>` for a video, both inside `#app-bg`, so position, zoom, drag-to-pan and every per-section blur/dim slider apply through exactly the same code the still picture uses, and the settings preview plays it too. A video pauses when the window is hidden. An animation-only background shows the controls (it did not, until the new test caught it), an appearance backup carries the kind but not the megabytes and says so when the bytes are not on this device, and the wipe drops the store with everything else. `tests/animated-wallpaper.spec.ts` asserts it animates (two frames differ), follows position and the section sliders, survives a reload and is taken away by Remove.
+
+**Captions can run on the GPU now — and the switch says what it got.** Settings → Live Captions has a *Use the GPU* toggle (default off). The worker asks for `device: 'webgpu'`, and if that fails for any reason (no WebGPU in the webview, no driver, the GPU refuses the int8 model) it builds the same bundled model on the CPU again and reports which engine actually ran, so "on" is a request and the status line tells the truth ("… (EN · GPU)"). It is honest about speed, not accuracy: a wrong caption is the model's, and the accuracy work is a model and windowing question, not a backend one.
+
+## Captions that caption in a real call, a replaceable DM icon, a crop that is geometry, and one release object (0.2.34)
+
+**Captions attached nobody in a real call, so they did nothing at all.** The
+engine was never the problem: `tests/captions-local.spec.ts` fed it speech and it
+transcribed, and a hand-called `__captions.attach()` transcribed too. The bug was
+in the caller. `playRemoteAudio()` attached the participant's decrypted stream to
+captions and then, on that same first pass, called `removeRemoteAudioEls(uid)` to
+build the playback elements — and that helper *is* the teardown half: it detaches
+that member's caption tap. So the attach was undone before it could run, and in
+every real call `__captions.speakers()` was empty and no line was ever produced.
+The teardown now runs before the attach, never after. `tests/captions-call.spec.ts`
+drives a real DM call whose fake microphone plays a speech recording, and fails
+unless the caller shows up in the speaker list *and* a labelled line comes out the
+other end — the ordering the synthetic-feed test could not see.
+
+**"On" and "broken" rendered identically, so the panel now says which it is.**
+The overlay showed a title and nothing else until somebody spoke: loading the
+model, waiting for call audio, and a hard failure were all the same empty box.
+It carries a live status line now (`Loading the on-device speech model (42%)…`,
+`Listening — no call audio yet. Captions appear when someone speaks.`, the failure
+text, or the participant and window counts). Two smaller causes of that "nothing
+at all" first impression went with it: the one window a speaker produced while
+the model was still loading is held and transcribed the moment the worker reports
+ready instead of being dropped, and a tap whose `AudioContext` came up
+`suspended` (created outside a user gesture) is resumed — a suspended context
+fires no `onaudioprocess` at all.
+
+**The Direct Messages button was the one icon the Icons tab could not see.**
+Every other control in the strip reaches its glyph through `<use href="#icon-…">`,
+so a pack can override it; the DM button — the button that loads the DM
+conversations — carried a hard-coded inline `<svg>`, so it was neither in
+`IconPacks.iconNames()` nor in the tab's grid. It is the sprite symbol `icon-dm`
+now, and the test asserts both the reference and that the tab lists it.
+
+**A picture used as an icon is cropped to a moveable 1:1 square first — and an
+animated GIF keeps animating.** Picking a picture used to stretch it straight
+into a fixed 24×24 `<image>` with `preserveAspectRatio="xMidYMid meet"`, which
+letterboxed anything that was not already square. There is a real crop step now:
+drag the square to choose the region, drag its corner to resize (it stays square).
+It is deliberately *geometry, not pixels* — the entry keeps the original bytes in
+an `<image>` at natural size and the symbol's `viewBox` is the chosen square —
+because rasterising through a canvas would flatten an animated GIF to its first
+frame and resampling would squash the picture to a fixed resolution.
+`tests/icon-packs-crop-gif.spec.ts` uploads an off-square PNG, drags the box,
+asserts the resulting `viewBox` is square and that nothing was re-encoded, then
+repeats with a looping two-frame GIF and asserts the DM button's own icon changes
+over time.
+
+**"Reset speaker volume" restored the setting and moved nothing.**
+`setSpeakerVolume` ended with `if (_hearSelfAudioEl) …` — a variable that exists
+nowhere any more (the hear-self test is a node in this same audio graph). It threw
+a `ReferenceError` *after* `saveSettings()`, so the value was persisted but the
+caller's `applySettingsToUI()` never ran and the slider, plus the popup's copy of
+it, stayed on the old number. The dead line is gone and
+`tests/dm-call-volume.spec.ts` pins the reset.
+
+**v0.2.33 published two release objects for one tag, and the empty one was
+"latest".** Three creators raced for that tag: tauri-action on *each* of the two
+matrix legs (its `tagName`/`releaseBody` keys are what make it create a release)
+and the `gh release create` fallback inside the publish step. GitHub's `tag_name`
+uniqueness check is not atomic, so two simultaneous POSTs both succeed — one
+object holds all ten assets, the other holds none, and `/releases/latest`
+resolved to the empty one, so the download page advertised a release with no
+files. The desktop workflow now creates the release exactly once, in a
+`create-release` job that `build` needs; tauri-action only ever builds; and the
+Android workflow waits for the object and fails loudly rather than making a
+second one. `tests/release-publishing.spec.ts` fails if a second creator is ever
+reintroduced.
+
+**Cut twice for one reason: the release creator had no checkout.** The first
+v0.2.34 run died in the brand-new `create-release` job — its only step. `gh`
+resolves the repository from the git remote, and that job, unlike every other
+`gh` call in these workflows (they all live in the build legs), had checked
+nothing out, so it was not inside a repository at all and both `gh release view`
+and `gh release create` failed. Nothing had been published, so moving the tag
+onto the fixed commit was safe — no release object existed and the build legs
+were skipped — and that is what was done, rather than shipping a `v0.2.35` with
+a stray, empty `v0.2.34` behind it. The job checks out now, and the regression
+test asserts it.
+
+**Cut a third time, for the opposite reason: the release creator failed without saying why.** The `v0.2.35` tag created its release object and then exited 1 — with no other information, because job logs need authentication even on a public repo, so the run reported "Process completed with exit code 1" and nothing else. `build` needs `create-release`, so both installer legs were **skipped** and the release sat there with no desktop assets at all (the Android leg does not depend on it and still attached its APK). The read-back is retried now — a `gh release view` issued in the same breath as a create can be a moment behind it, which is the one reading of this failure that fits: the object existed, created the same second — and the create keeps `gh`'s stderr and re-emits it as an `::error::` annotation, the trick the Arch and publish steps already carry, so the next failure names itself instead of being unknowable. `tests/release-publishing.spec.ts` asserts both, and the tag was moved onto the fixed commit: safe by the same test as last time, because the desktop legs had published nothing.
+
+**The second speech model is 76 MB, and GitHub said so.** `whisper-base`'s decoder graph is 51.21 MB, which is over GitHub's recommended 50 MB and under its hard 100 MB limit, so the push warned and went through. It is committed because the app's own server serves the models — the CSP names no external origin, and a release that quietly lacks the second model offers a dropdown entry that can never load. `tests/asr-model-assets.spec.ts` asserts every file of both models is present and served with a byte count that matches disk.
+
+**Path traversal, judged by one rule in one place.** The static handler's check
+split the request path on `/`, which Windows does not honour: `/..\server\.env`
+arrived as a single segment, cleared the check, and served the live
+`server/.env` — `JWT_SECRET` and `HMAC_KEY` included. Percent-decoding now happens
+first (`%5c` and `%2e%2e` are judged by the same rule as `\` and `..`), a NUL, a
+drive/stream colon or a malformed escape is rejected, the result is joined to the
+canonical `static/` root and re-checked for containment, and a miss is a real 404.
+`static_path_tests` in `main.rs` covers every separator and encoding, and
+`tests/security-hardening-f.spec.ts` now asserts the Windows form leaks neither
+`jwt_secret` nor `hmac_key`.
+
+## A cancel that cancels, deletes that leave nothing, icon packs, on-device captions, an Arch window that paints (0.2.33)
+
+**Cancel on the upload dialog was a lie.** It flipped a flag the chunk loop
+checked, so the request already in flight still finished, the `files` row still
+existed, and every chunk the server had written stayed on disk with nothing
+referencing it. The flag is now an `AbortController` threaded into the init,
+chunk and complete calls, and whatever reached the server is deleted: a new
+`DELETE /api/files/{id}` handler (owner-only, and it *refuses* a file a message
+already points at, because that one belongs to the message) drops the record and
+removes the whole chunk directory — `remove_dir_all`, so partial chunks the row
+never counted go too. `tests/upload-cancel-overflow.spec.ts` cancels a real 8 MB
+upload mid-transfer and then polls the download endpoint until it 404s.
+
+**Every recursive delete now leaves nothing behind — and they share one path.**
+Owner-leave, admin delete, channel delete, DM delete, unfriend and account
+deletion used to be five different lists of `DELETE`s, each missing something:
+`voice_sessions`/`voice_participants` (no FK to `servers`), `role_overwrites`
+keyed by plain id, `conversation_profile_data`, `soundboard_mutes`, and — worst —
+the encrypted attachments on disk. `delete_server_rows_c`,
+`delete_channel_inner`, `delete_dm_channel_rows_c` and `delete_user_rows` are now
+the single implementations the owner/admin/account paths all call, and each
+returns the file references it found so they can be shredded. Two real bugs fell
+out of this: `delete_message_inner` held the database mutex while calling helpers
+that lock it again (a `std::sync::Mutex` is not reentrant — deleting an
+attachment's message **deadlocked the entire server**), and `remove_dir` on a
+directory a cancelled upload had left extra chunks in failed silently, leaking
+ciphertext forever. Eight tests in `db.rs` drive the real database and assert the
+rows *and* the chunk directories are gone.
+
+**Custom icon packs, app-only.** A new **Icons** settings tab sits next to the
+hidden Connection tab and is revealed by the same gate (`window.__TAURI__.core.invoke`),
+so it exists in the desktop box and the Android box and nowhere else. Two slots,
+encrypted with the identity key on the client (`user_icon_slots` /
+`user_icon_prefs`, migration 092) — the server only ever stores ciphertext — and
+a parsed SVG pack overrides the page's sprite by symbol id.
+
+**Live captions run entirely on the device, for everyone on the call.** The
+model (whisper-tiny, int8, ~44 MB) is vendored into `static/vendor/asr/` and
+served by the user's own server; a module worker loads it with
+`allowRemoteModels = false`, and each participant's *already-decrypted* audio is
+energy-gated into ~5 s windows and transcribed locally, labelled with the
+speaker. Nothing is written down and nothing — no audio, no transcript — leaves
+the device; the old publish path (`__voiceSendCaption`) is gone, so a caption
+event from an older client is ignored. Pinned by
+`tests/captions-local.spec.ts`, which feeds real speech through the real worker
+and fails if any request leaves the origin.
+
+**The Arch build's grey window.** The `pkg.tar.zst` installs and launches but
+painted grey: WebKitGTK's DMA-BUF renderer fails on a number of drivers and
+leaves an empty surface. The box now sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`
+before any webview exists (opt out with `E2E_CHAT_WEBKIT_DMABUF`, or by setting
+the variable yourself), and the AUR package's dependencies were widened to the
+runtime libraries the published `.deb` actually links against, cross-checked by
+`tools/check-arch-deps.mjs`.
+
+**A long file card no longer drags the message list sideways.** A long file name
+or mime type is a single unbreakable token; the card is capped at
+`min(420px, 85vw)`, so on a phone the mime line widened the card past the column
+and the whole list got a horizontal scrollbar. `.file-name` and `.file-meta` now
+break with `overflow-wrap: anywhere`, pinned by a test that reproduces the
+overflow at 380px when the rule is removed.
+
+**Three bugs found while verifying the above, all fixed.** (1) `showVaultLockScreen`
+referenced an undefined `bioOk` (a leftover from the removed biometric unlock),
+so on the lock screen a `ReferenceError` aborted the entire `DOMContentLoaded`
+boot — nothing after it ran and the app looked half-booted. (2) The Icons panel
+was `id="icon-settings"`, which the page's SVG sprite *already* uses for its gear
+symbol; the tab switch resolves the panel with `getElementById(tab.dataset.tab)`,
+so it found the symbol and the Icons tab never opened. (3) Supplying a
+`progress_callback` to this vendored transformers build makes it read the model
+with a streaming reader that never settles — the model downloaded in full and
+then `pipeline()` hung forever, which is exactly the "stuck on Loading the offline
+speech model…" symptom. The callback is deliberately not passed.
+
+## In-app file copy, PDF editing, phone-proof document views, honest Copy Text (0.2.32)
+
+**Copying a file finally works inside the app.** The toast "Copying a file to the
+clipboard needs the app — this browser only allows images" appeared *while the
+user was in the app*. The real cause was not the platform API but the transport:
+the page is served with a **server-supplied** CSP (`connect-src 'self' ws: wss:`),
+so the engine blocks Tauri's custom-protocol IPC endpoint (`http://ipc.localhost`);
+Tauri falls back to its `postMessage` interface, and that interface serialises
+its payload as JSON and **cannot carry a request body at all** — which is exactly
+what the desktop half's raw-body file commands expected, so every one of them
+failed. Both file commands (`copyFileToClipboard`, `saveFile`) now take the bytes
+as **base64 inside a JSON argument on every platform**, which is the shape
+Android already used; the desktop half's `file_payload`/`decode_base64` helpers
+and the `base64` crate replace the raw-body reader, and the page's size checks
+(25 MB copy / 100 MB save) mirror the shell's caps so nothing is assembled only
+to be refused.
+
+**PDF editing was reading the page at the wrong address.** Every tool indexed a
+page by its *slot in the editor's array* while the renderer and the edits used the
+*page number of the document*; duplicating, deleting or merging shifted one and
+not the other, so a tool acted on the wrong page and the renderer was handed an
+`undefined` slot — the literal `Error rendering page: Cannot read properties of
+undefined (reading 'node')`. Slots and page numbers are now converted explicitly
+at every boundary (`pdfSlotToPage` / `pdfPageToSlot`), so duplicate/delete/
+drag-reorder/merge/crop/draw/white-out/add-text each hit the page you are looking
+at, a duplicate is a real page that can be edited on its own, and undo/redo and
+*Save & Download* operate on the array the renderer shows.
+
+**Every document view now works on a phone.** The views were laid out for a
+desktop page: a DOCX page carried its fixed 794px Word geometry, so on a phone it
+was cropped on the right, and the *Loading document…* placeholder was never
+cleared when the render finished (the "infinite loading page"). Below 700px each
+view now reflows to the device width — Word drops the fixed geometry, PPTX is
+scaled as a canvas, tables scroll inside their own box, the viewer takes the full
+screen — and the placeholder is cleared on every path, success or failure. Pinned
+by `tests/doc-view-phone.spec.ts` for docx/pdf/xlsx/csv/zip/pptx.
+
+**The archive and legacy-Office views were claims without readers.** `.tar`,
+`.gz`, `.tgz` and `.tar.gz` were listed as previewable, but `JSZip` is a *zip*
+reader: handed a tar or a gzip stream it refuses, the view fell into its error
+branch, and the file looked broken. Gzip is native to the engine
+(`DecompressionStream`), tar is a 512-byte-header format that carries its own
+checksum, and the two together list the whole family — plus a `.gz` of one file,
+which is listed as that file — with no new library. The other direction is the
+same principle: `.rar` and `.7z` need real codecs this app does not ship, so they
+are no longer *claimed* — they download instead of offering a Preview that fails
+(the old mime check matched on `"compressed"`, which is how `.7z` had been
+claimed all along). And a Word 97-2003 `.doc`/`.ppt` is OLE2, not OOXML, so it
+used to reach the renderer and die in it: a `.doc` that is really RTF shows its
+extracted text, and a genuine OLE2 file gets a card naming the format and the way
+out. The test's own fixtures caught a real bug in the tar sniffer while it was
+being written — a one-file tar (header + padding + the two zero blocks that end
+an archive) was being listed as a single gzipped file.
+
+**The rest of the PDF toolbar worked as little as duplicate did.** Two more real
+bugs, found in the same read: `pdfEditorCrop` called
+`setCropBox(x, y, width, height)` with `width - right` and `height - top` — the
+box's *size*, not its right/top edge — so every crop hung off the page and
+nothing visibly changed (and its size guard assumed US-Letter whatever the page
+was); and the draw overlay listened only for *mouse* events, so on a phone — or
+with a stylus — Draw could not draw a single stroke. Both are fixed, the tool
+refreshes the page thumbnail it changed, and Draw now records the page it was
+opened on instead of whatever page you had switched to by the time you pressed
+Apply.
+
+**Copy Text copies the text.** The timestamp and the *(edited)* marker live
+*inside* the message's text element in the DOM, so copying the element's text
+picked them up. Both are now cloned out (`.time-hover`, `.edited-label`) before
+the clipboard is written, so a paste is the words only.
+
+**Region snip removed.** It never worked in practice, so it was deleted outright
+— attach-menu entry, overlay code, CSS and test references — instead of being
+left as a button that lies. Share-into-app, drag-out and the rest of the attach
+menu are untouched.
+
+## Saving works inside the shells, editing covers more types, editors fit a phone
+
+**Save to disk.** Every save in the app — attachments, gallery "Download all",
+exports, themes, 2FA codes, QR codes, the PDF editor's Save & Download, the CSS
+export, the admin backup — was an `<a download>` click. A real browser turns
+that into a file; WebView2 and the Android WebView drop it on the floor, which
+is why "saving anything" worked only in the browser. All of it now funnels
+through one helper pair (`window.saveBlobToDisk` / `window.saveUrlAs` in
+box-shell.js) that hands the bytes to a new `plugin:box-shell|saveFile`
+command when a shell is present and falls back to the anchor when there is
+not: raw IPC body on desktop (`[u32 LE name length][name][bytes]`, written
+under the user's Downloads folder with a uniquified name — no new crate, no
+dialog plugin), base64 `{name,mime,data}` on Android (MediaStore Downloads
+with the `IS_PENDING` dance; API 29+ needs no storage permission for it).
+`downloadBlobAs`, `triggerBlobDownload`, `downloadFileById` and the export
+helpers all route through it, so a browser still gets its normal download.
+
+**More file types editable.** One list (`EDITABLE_TEXT_EXTS` +
+`isEditableTextFile`) now decides what the Edit button opens as text — all the
+text/code/config/data formats (yaml, toml, ini, env, csv, tsv, xml, svg, the
+c-family, shells, sql, srt… ) plus extensionless files like `Dockerfile` and
+`Makefile` — deliberately kept separate from `isTextFile`, which still lets
+message rendering treat CSV/TSV as a table preview.
+
+**Spreadsheets got a real editor.** `xls`/`xlsx`/`ods` open in a grid modal
+next to the text editor, built on the SheetJS build that already ships for the
+viewer: the workbook is read once, every sheet renders as a contenteditable
+grid (sticky column/row headers, tabs per sheet), and save writes **only the
+cells the user changed** back into the original workbook object — untouched
+sheets, number formats and formulas survive the round trip. Edited cells keep
+their original type (a number that gets "abc" becomes text; a new cell
+fuzzy-parses a number but keeps `007` as text). ODS joined the document list,
+so it previews and edits too. Deliberate ceiling: no insert row/column and no
+formula bar — the grid edits the range the file already has (`ponytail:`
+comments mark both).
+
+**Mobile pass on every editor.** The photo/video/audio headers put the title
+on its own row and the tools in a horizontally scrollable strip with 40px
+touch targets; Cancel/Confirm stay pinned inside the viewport. The text and
+new spreadsheet modals are viewport-sized (`min(96vw, …)`) with wrapping
+header/footer rows, and the PDF editor stacks thumb strip + tools under the
+page instead of beside it (its panels now carry ids/classes the media query
+can reach). Everything was written mobile-first, so the new grid needs no
+special-casing: the table scrolls inside its own pane, the footer never
+leaves the screen.
+
+**Verified:** `cargo check` for app + plugin, `cargo test -p
+tauri-plugin-box-shell` 4/4 (incl. the new save-module tests), release
+`cargo build --release` clean. Playwright: new `tests/save-and-editors.spec.ts`
+8/8 — the shell stub's desktop and Android `saveFile` body shapes byte for
+byte, downloads routing through the bridge, the six new text formats opening
+the editor, a two-sheet workbook edited and round-tripped through real
+serialized bytes (both the edited cells and the untouched sheet), and both
+editors fitting a 390×844 phone. Regressions: `doc-preview` 13/13,
+`photo-video-edit` Upload Modal Quick Actions 10/10, appearance export/import
+download 2/2. Two pre-existing failures confirmed red on the committed tree
+before this work (audio/video cut-preview playback in headless Chromium).
+
 ## Soundboard: resume / stop / disable correctness
 
 Root causes addressed, all in the soundboard playback/tracking path:
@@ -7538,3 +8548,1199 @@ platform's own runtime permission, and no app can suppress it; it is asked once 
 **Files:** `src-tauri/src/win_webview.rs`, `src-tauri/src/lib.rs`, `static/box-setup.html`,
 `tests/box-setup.spec.ts`, `tools/box/probe-box-live.mjs`
 
+
+### 136. Android screen share fix (v0.2.15)
+
+**Symptom:** pressing Share screen on Android did nothing — `getDisplayMedia()` either silently
+failed or the system picker never appeared.
+
+**Root cause:** wry's `RustWebChromeClient.onPermissionRequest` handles `AUDIO_CAPTURE` and
+`VIDEO_CAPTURE` by showing the Android permission dialog, but does **not** handle
+`MediaProjection` — which is what `getDisplayMedia()` needs. The previous override called
+`super.onPermissionRequest(request)` *first*, which auto-denied the MediaProjection request
+before the explicit `grant()` could run.
+
+**Fix:** the `onPermissionRequest` override in `.cargo/config.toml` now checks for
+MediaProjection **first** and grants it immediately (returning early), then delegates only
+audio/video capture to wry's default handler. This ensures the display-capture permission
+is never auto-denied.
+
+Additional changes:
+- `static/voice.js`: better error messaging when screen share fails (specific messages for
+  NotAllowedError, NotFoundError, AbortError instead of generic "denied")
+- `static/voice.js`: early guard when `getDisplayMedia` is unavailable on the device
+- Removed unused native `requestScreenCapture`/`stopScreenCapture` commands from
+  `CallServicePlugin.kt` (used `org.json.JSONObject` which is not in the Tauri plugin
+  classpath)
+
+**Files:** `.cargo/config.toml`, `static/voice.js`, `src-tauri/plugins/call-service/android/consumer-proguard-rules.pro`
+
+### 137. Clear WebView storage on setup save (v0.2.15)
+
+**Symptom:** after switching server addresses in the Android app, old cookies,
+encrypted keys, or session tokens from the previous server persisted in WebView
+storage, causing black screens, wrong identities, or stale data.
+
+**Fix:** `static/box-setup.html` now calls `localStorage.clear()`,
+`sessionStorage.clear()`, and wipes IndexedDB databases before invoking
+`save_config`. This ensures every Save & Launch starts from a clean slate.
+
+**For existing installs without the update:** use Settings → Security →
+"Clear All Data & Sign Out" to achieve the same effect without reinstalling.
+
+**Files:** `static/box-setup.html`
+
+### 138. Context-menu icons rendered as literal SVG text (v0.2.16)
+
+**Symptom:** right-clicking an image, file, emoji, sticker, or GIF showed the
+raw `<svg class="ui-icon" ...><use href="#icon-download"/></svg>` markup as
+menu text instead of the glyph.
+
+**Root cause:** `showContextMenuAt()` in `static/chat.js` inserts labels via
+`textContent` (deliberately, so filenames can't inject markup), but the
+attachment/emoji/sticker/GIF menus embedded inline `<svg>` in the label string.
+
+**Fix:** the renderer now accepts a dedicated `icon` field (rendered from the
+trusted local `icon()` sprite helper via `innerHTML`) and inserts the label as
+text inside a `.context-menu-label` span — the same pattern the channel context
+menu already used. The label stays text, so a filename like
+`<img src=x onerror=...>.png` is inert.
+
+**Tests:** `tests/context-menu-icons.spec.ts` (2 tests) — both fail against the
+pre-fix `chat.js` and pass with the fix.
+
+**Files:** `static/chat.js`, `static/index.html` (chat.js cache-buster), `tests/context-menu-icons.spec.ts`
+
+### 139. Android screen share, natively (v0.2.17)
+
+**Symptom:** pressing Share screen in the Android box said "screen sharing is not
+supported on this device" and nothing else ever happened.
+
+**Root cause:** `navigator.mediaDevices.getDisplayMedia()` is a **Chrome** API. The
+Android system WebView — which is what the box renders in — has never implemented
+the Screen Capture API. `navigator.mediaDevices` exists (camera and microphone work
+fine), but `getDisplayMedia` is simply `undefined`. Wry's `onPermissionRequest`
+override (§136) was therefore never reachable for screen capture: there is no
+display-capture request to grant. This is exactly why Discord's Android app captures
+the screen natively rather than through the WebView.
+
+**Fix — a native capture path, used only where `getDisplayMedia` is absent:**
+
+* `plugins/call-service/android/.../ScreenCapture.kt` (new) asks for the system
+  MediaProjection permission, mirrors the display into a `VirtualDisplay` +
+  `ImageReader`, and pushes JPEG frames to the page over a Tauri **channel**. The
+  API rules that are load-bearing: `registerCallback` must run *before*
+  `createVirtualDisplay` (API 34+ throws otherwise), the `mediaProjection`
+  foreground-service type must already be claimed before the picker opens, and
+  every `Image` must be closed or the reader's tiny buffer queue wedges.
+* `static/voice.js` paints each frame onto a canvas and exposes it as a real
+  `MediaStream` via `captureStream(0)` + `requestFrame()`. The shared
+  `_onScreenStream()` then runs the *existing* relay encode/encrypt path, tiles and
+  per-member volume — the browser and native paths cannot drift. A canvas stream is
+  an ordinary stream, which is why this needed no changes to the relay at all.
+* The plugin's `build.rs`/`permissions/default.toml` now declare the two new
+  commands, so the remote page's ACL (`call-service:default`) grants them.
+
+**Honest status:** verified by `cargo check` (host **and**
+`aarch64-linux-android`), `:tauri-plugin-call-service:compileReleaseKotlin`, and
+`tests/screen-share-fallback.spec.ts` (the branch: a browser uses `getDisplayMedia`
+and never touches the native path; without it the button takes the native branch and
+cannot throw). The capture itself is **not device-verified** — no Android device or
+emulator is attached to this machine. First device check: press Share screen and
+watch for the system picker, then
+`adb logcat | grep E2EScreenCapture`.
+
+### 140. The installed desktop icon stayed on old artwork (v0.2.17)
+
+**Symptom:** the desktop shortcut (and the installed app) kept showing the old
+blue chat-bubble icon while the Android launcher and the new installer showed the
+current rings artwork.
+
+**Root cause:** on Windows the icon Explorer shows comes from the icon resource
+compiled **into the .exe** by `tauri-build` → `tauri-winres` → `embed-resource`.
+`tauri-build` emits `cargo:rerun-if-changed` for `tauri.conf.json` (and any declared
+`bundle.resources`) but **never for the icons**. Because *some* rerun instruction is
+emitted, Cargo stops using its "re-run when any file in the package changes"
+fallback — so regenerating `icons/icon.ico` no longer re-ran the build script, and
+the embedded resource stayed on the previous drawing.
+
+**Fix:** `src-tauri/build.rs` declares the icon files with
+`cargo:rerun-if-changed`, so changing an icon re-embeds it.
+
+**Verified:** the freshly built `e2e-chat-app.exe` contains all six frames of the
+current `icons/icon.ico` byte-for-byte (checked against the .ico's own directory
+entries). A stale `target/release/resources/icon.ico` from an old build layout was
+also removed; nothing regenerates it, so it was never the cause.
+
+**If a shortcut still shows the old icon:** it is Windows' icon cache. Reinstalling
+from this release fixes it; `ie4uinit.exe -show` forces Explorer to rebuild the
+cache.
+
+**Files:** `src-tauri/build.rs`
+
+### 141. Android screen share is no longer gated on the user agent (v0.2.18)
+
+**Symptom:** after v0.2.17 shipped the native MediaProjection path, pressing
+Share screen on a phone still said *"screen sharing is not supported on this
+device"*.
+
+**Root cause:** that one message had three unrelated triggers, and the check
+that produced it **required** an Android user agent *in addition to* the Tauri
+bridge:
+
+```js
+if (!tauri || !tauri.core || !tauri.core.invoke || !tauri.core.Channel) return false;
+return /Android/i.test(navigator.userAgent || '');   // ← the gate
+```
+
+A user agent is a *hint about the platform*, never evidence that the bridge
+works. Making it a requirement meant any single flag that read `false` produced
+an identical, unfalsifiable refusal — with no way to tell "this page has no
+bridge" apart from "the bridge is there but one field is missing".
+
+**Fix:** the decision is now made on the bridge alone (`invoke` +
+`Channel`), and the UA is recorded, not enforced. `_screenProbe()` reports each
+capability separately; when the bridge really is absent the message says *which*
+thing was missing, and a rejection from the native side is surfaced with its own
+wording instead of being flattened into "not supported".
+
+**The `stopped` message is now handled too.** `ScreenCapture.kt` has always
+posted `{type:"stopped"}` when the user ends a share from the system chip, and
+the page ignored it — so the app went on believing it was still sharing (and kept
+its tile) until something else tore the capture down.
+
+**Files:** `static/voice.js`
+
+### 142. Releasing a screen share crashed the app (v0.2.18)
+
+**Symptom:** stopping a screen share, or the system ending it, closed the app.
+
+**Root cause:** `MediaProjection.stop()` invokes the registered
+`MediaProjection.Callback.onStop()`, and the callback's teardown called
+`stop()` on the projection again:
+
+```
+stop() → projection.stop() → onStop() → stop() → projection.stop() → …
+```
+
+with no base case. The chain ends as a `StackOverflowError` on the capture
+thread — an `Error`, so it is not catchable in any useful way, and it takes the
+whole process down. Nothing about the capture itself was wrong; only the way it
+was released was.
+
+**Fix — both halves, because either alone leaves a hole:**
+
+* a `stopping` flag makes teardown **idempotent**, so a re-entrant call returns
+  immediately instead of recursing; and
+* the callback is **unregistered before** the projection is stopped, so the
+  platform has nothing left to call back into.
+
+`prepare()` clears the flag, because a projection that has been stopped must be
+replaceable by the next share — otherwise screen sharing would work exactly once
+per app run. The page also drops its handle on the `stopped` path so it does not
+ask the native side to stop something it already released.
+
+**Also hardened in the same pass:**
+
+* `screenCaptureResult` (the `@ActivityCallback`) is fully wrapped, including
+  the final `invoke.resolve()`. It runs on the main thread, where an escaping
+  exception is not a failed screen share — it is a process crash.
+* `stopScreenCapture` **always resolves** and only logs. A rejection there would
+  leave the page convinced a share is still live, and stopping is the one
+  command that must never fail.
+* `begin()` turns the API 34 `SecurityException` from `createVirtualDisplay`
+  into a sentence that names the `mediaProjection` foreground-service type,
+  rather than surfacing a bare platform string (or a lie about "0.2.17").
+* Frame decoding is wrapped per-frame: a torn buffer during a rotation or the
+  final frame of a stop dropped a frame correctly before, but a bad `rowStride`
+  could still throw out of the reader callback. A zero/negative padded width is
+  now rejected outright.
+
+**Tests:** `tests/android-plugin-startup.spec.ts` gained three source-level
+guards (the re-entrancy flag + `unregisterCallback`, the contained callback,
+and the named foreground-service failure). They are source-level on purpose:
+every failure they describe happens on a device, in a minified release build.
+
+**Files:** `plugins/call-service/android/.../ScreenCapture.kt`,
+`.../CallServicePlugin.kt`, `tests/android-plugin-startup.spec.ts`
+
+### 143. Screen-share state is readable on a phone (v0.2.18)
+
+**Symptom:** when a share failed on a device, the only ways to find out why were
+`adb logcat` or guesswork. A phone has no console.
+
+**Fix:** the existing diagnostics panel (Settings → Voice → Advanced) now opens
+with a **Screen share** block: which capture path ran (`browser`/`native`), the
+state (`requested`/`capturing`/`stopped`/`error`), every capability the probe
+observed (`tauri`, `invoke`, `Channel`, `android-ua`, `getDisplayMedia`), whether
+the system picker was shown, frames captured / decoded / dropped, payload size,
+capture geometry, and the last error verbatim.
+
+It is written and never read — nothing in the capture path branches on it — so it
+cannot change behaviour. It renders even **outside** a call, because a failed
+share is exactly when you open the panel and by then the call may be over.
+
+**Tests:** `tests/screen-share-native.spec.ts` (8 tests) installs a stand-in
+Tauri bridge in the page, which makes the whole *page half* of native capture
+testable without a device: that a non-Android UA still takes the native path,
+that the no-bridge refusal names the real reason, that frames from the channel
+decode onto the canvas stream the pipeline consumes, and that both a failure and
+the screen-share block are readable in the panel.
+
+**Files:** `static/voice.js`, `static/index.html` (cache-buster), `static/sw.js`,
+`tests/screen-share-native.spec.ts`
+
+### 144. The Windows installer refreshes Explorer's icon cache (v0.2.18)
+
+**Symptom:** after an upgrade the desktop shortcut could still show the old
+artwork even though the new icon was embedded in the `.exe` correctly (§140).
+
+**Root cause:** Explorer paints a shortcut's icon from its **icon cache**, which
+is keyed by path. An upgrade replaces the `.exe` at the same path, so the cached
+entry stays valid as far as the shell is concerned and the old drawing survives.
+§140 fixed what is *inside* the `.exe`; this fixes what Explorer *displays*.
+
+**Fix:** `src-tauri/windows/installer-hooks.nsh` defines `NSIS_HOOK_POSTINSTALL`
+(and `POSTUNINSTALL`), wired through `bundle.windows.nsis.installerHooks`. It:
+
+1. calls `SHChangeNotify(SHCNE_ASSOCCHANGED)` to invalidate the running shell's
+   in-memory caches immediately, and `SHCNE_UPDATEDIR` for the install directory;
+2. runs `ie4uinit.exe -show` so Windows rebuilds the **persisted** cache, with
+   `-ClearIconCache` as a fallback for older shells.
+
+The hook runs *after* the shortcuts are created, which is what makes it
+effective. Every call is best-effort — results are popped and discarded — so a
+failure can never fail the installation. Deleting `iconcache_*.db` by hand is
+deliberately **not** attempted: Explorer holds those files open, so it either
+silently fails or races the shell.
+
+**Verified:** Tauri's generated `installer.nsi` `!include`s the hook file and
+inserts `NSIS_HOOK_POSTINSTALL` directly after `CreateOrUpdateDesktopShortcut`;
+`makensis` compiles it into `E2E Chat_0.2.18_x64-setup.exe`.
+
+**Note:** this covers the NSIS `-setup.exe`. The `.msi` (WiX) has no equivalent
+hook without a custom action, so a user installing only the MSI still needs the
+reinstall-or-`ie4uinit` route described in §140.
+
+**Files:** `src-tauri/windows/installer-hooks.nsh`, `src-tauri/tauri.conf.json`
+
+### 145. Mobile screen share can share app audio (v0.2.20)
+
+**Feature:** Discord's Android stream sheet has a "share app audio" switch; ours
+had none — a phone share was always video-only, and `ScreenCapture.kt` said so
+explicitly ("What this deliberately does not do: No audio").
+
+**Why a sheet and not a setting:** the system picker mints the `MediaProjection`
+token once per share, so the resolution *and* "share app audio" have to be
+answered **before** it runs — there is no live switch to flip afterwards that
+would not tear the share down. Pressing Share screen on the native path now opens
+a pre-share sheet (three streaming modes + the audio switch), and only *Start
+streaming* asks the native side for anything. A browser share is untouched:
+Chrome's own picker already offers "share tab audio", so the sheet would only be
+in the way.
+
+**Audio path:** `ScreenCapture.kt` builds an `AudioRecord` from an
+`AudioPlaybackCaptureConfiguration` on the same projection token, pushes 20 ms
+PCM16 chunks over the channel the frames already use (`{type:"audio"}`, plus
+`audioStarted` / `audioError`), and the page feeds them through the relay's
+existing playback worklet into a `MediaStreamAudioDestinationNode`. That track is
+added to the canvas stream **before** it is handed to the pipeline — the pipeline
+reads `getAudioTracks()` once when it picks relay vs mesh, so a track added later
+is silently ignored. Nothing downstream changes: relay capture, per-member volume
+and the mesh senders cannot tell app audio from tab audio.
+
+**Details that are load-bearing:**
+
+* Our own UID is **excluded** (`excludeUid`): the call's own playback would
+  otherwise be re-broadcast to the room, i.e. an echo loop.
+* Only `USAGE_MEDIA` / `USAGE_GAME` / `USAGE_UNKNOWN` are matched — Android
+  forbids combining `addMatchingUsage` with `excludeUsage`, and `addMatchingUid`
+  with `excludeUid`.
+* A refusal degrades to video only: `audioError` detaches the (silent) track and
+  closes the graph, and the reason is readable in Settings → Voice → Advanced
+  rather than a toast that hides the video.
+* The audio context is created at 48 kHz (the capture rate) inside the click that
+  starts the share — one created outside a gesture starts suspended, and one at
+  the device's own rate would detune everything.
+* The answer is persisted in `voice_settings.shareScreenAudio`, so the sheet
+  reopens on the last choice.
+
+**Verified:** `tests/screen-share-audio-mobile.spec.ts` (the sheet gates the
+native call, the switch reaches `withAudio`, the mode becomes `maxHeight`, native
+PCM lands as an audio track on the screen stream, a refusal keeps the video
+running, the diag panel names the audio state); the existing native/fallback
+screen-share specs now go through the sheet; the desktop screen-audio specs are
+unchanged and green. Local release builds: the APK's dex carries the new capture,
+plus the Windows MSI and NSIS installers.
+
+**Files:** `static/voice.js`, `static/style.css`,
+`src-tauri/plugins/call-service/android/…/ScreenCapture.kt`,
+`src-tauri/plugins/call-service/android/…/CallServicePlugin.kt`,
+`tests/screen-share-*.spec.ts`
+
+### 146. The mobile stream sheet no longer asks for a resolution (v0.2.21)
+
+**Symptom:** pressing *Share screen* on a phone asked two questions: "share app
+audio" (right) and a resolution (wrong). The resolution it offered was not the
+one in Settings → Voice → Video Quality, and answering it silently overwrote the
+stored setting — so the value the user had actually chosen was never the value
+the app captured at. The same held in reverse: some capture paths read the
+setting and others kept their own copy.
+
+**Fix:** the sheet asks about audio only. The streaming resolution and frame
+rate are Settings values that every capture path now reads: the browser
+`getDisplayMedia` constraints, the native Android capture (`mode` / `maxHeight` /
+frame rate over the bridge), the per-receiver mesh senders
+(`scaleResolutionDownBy` + `maxFramerate` + the matching bitrate) and the relay
+capture loop's encoder target. `toggleScreen()` chooses between the sheet and
+`startScreen()` from one place, so a phone share can never mint a
+`MediaProjection` token without the audio answer, and a desktop share still goes
+straight to Chrome's own picker.
+
+**Verified:** `tests/screen-share-audio-mobile.spec.ts` asserts the sheet has no
+resolution control and that the Settings resolution/frame rate are what the
+native side is asked for; `tests/settings-fps-wiring.spec.ts` walks the settings
+through the capture and sender paths.
+
+**Files:** `static/voice.js`, `static/style.css`,
+`tests/screen-share-audio-mobile.spec.ts`, `tests/settings-fps-wiring.spec.ts`
+
+### 147. One logo, everywhere (v0.2.21)
+
+**Symptom:** the desktop bundle carried the real artwork, but every *web*
+surface — the browser tab, the installed PWA, the home-screen icon, the push
+notification — showed a generic placeholder. `tools/box-icon.mjs` already
+rasterised the Android launcher mipmaps from
+`src-tauri/icons/source/box-icon.png`; nothing else was generated from it.
+
+**Two faults, and fixing either alone changed nothing:**
+
+1. **The references were wrong or missing.** `index.html` had no
+   `<link rel="icon">` at all, the manifest declared an SVG (which Android
+   ignores for installs), and both `sw.js` (push notification `icon`/`badge`) and
+   `chat.js` (in-app notifier) pointed at `/icons/icon-192.png`, which did not
+   exist.
+2. **The server would not serve the files as images.** The static handler knew
+   html/js/css/json and sent everything else as `application/octet-stream`;
+   with the response's `X-Content-Type-Options: nosniff` the browser downloads a
+   mislabelled icon and then ignores it. So even once the files existed, the tab
+   stayed on its placeholder. The handler now names png/ico/svg/webp/jpeg/wasm/
+   woff2/txt and `.webmanifest` too.
+
+**Fix:** `npm run icon` emits the web set as well — `static/favicon.ico`,
+`static/icons/icon-192.png`, `-512.png`, `-maskable-512.png`,
+`apple-touch-icon.png`, `badge-96.png` — from that one source, and the
+hand-drawn `icon-192.svg` is gone. The head, the manifest (with a `maskable`
+entry, or Android crops the mark), the service worker and the in-app notifier
+all point at the generated files. On Android the *notification* icon is now a
+real silhouette (`ic_notification.xml`, the two rings on transparent at 24dp):
+Android draws a small icon as a mask over its alpha, so the full-colour launcher
+artwork the call notifications used to pass came out as a shapeless white blob.
+
+**Verified:** `tests/app-icons.spec.ts` fetches every icon the app references
+through the real server — status, content type and PNG/ICO magic bytes — and
+walks the manifest, the head and the push handler for dead paths;
+`tests/notification-privacy.spec.ts` covers the Android drawable name.
+
+**Files:** `tools/box-icon.mjs`, `static/index.html`, `static/login.html`,
+`static/admin.html`, `static/pair.html`, `static/manifest.json`, `static/sw.js`,
+`static/chat.js`, `static/icons/*`, `server/src/main.rs`,
+`src-tauri/plugins/call-service/android/…/IncomingCallNotifier.kt`,
+`…/CallForegroundService.kt`, `tests/app-icons.spec.ts`
+
+### 148. Notifications carry nothing end-to-end encrypted (v0.2.21)
+
+**Why this matters:** a notification is handed to the *operating system*. Windows
+files it in its notification database, Android paints it in the shade and on the
+lock screen, and it outlives the app. Anything named there has left the
+end-to-end boundary, which is how an OS has been able to hand over another
+messenger's messages from its own store rather than from the app.
+
+**What changed:** the sender in a notification is the plaintext `@username` the
+server already knows — never the display name / nickname, which is encrypted
+(and is looked up in `userDisplayNameCache`, so a nickname was one field away
+from being painted on a lock screen). A notification also never names a server,
+channel or category: those names are encrypted too, and a name is enough to link
+a notification to a room. Mentions and replies read "You were mentioned in a
+channel" / "New reply in a channel", and an unknown sender degrades to "Someone".
+With *hide message content in notifications* on, the sender is blanked as
+well — the switch on the Settings screen is the same one the notifier reads.
+The in-app inbox is untouched: it never leaves the app, so it still shows
+nicknames and channel names.
+
+**Verified:** `tests/notification-privacy.spec.ts` (a nickname that exists only
+as decrypted data never appears in the title or body, channel/server/category
+names are absent, the hide switch blanks the sender, and the Android path passes
+the silhouette drawable rather than the launcher icon).
+
+**Files:** `static/chat.js`, `static/index.html`,
+`src-tauri/plugins/call-service/android/…/ic_notification.xml`,
+`tests/notification-privacy.spec.ts`
+
+### 149. A freshly started camera or screen is visible without the off/on workaround (v0.2.21)
+
+**Symptom:** a camera or screen share arrived black for a while on the other
+side, and toggling the feed off and on made it appear instantly.
+
+**Root cause:** two encrypted transforms are attached at different times. The
+sender encrypts from the moment its track is added, but the receiver only
+attaches its decrypt transform once the new m-line reaches it — and the frames in
+between are decoded as ciphertext, which fails silently. The opening keyframe is
+usually one of them, and a decoder with no reference frame cannot render any of
+the delta frames that follow, so the tile stays black until the next keyframe
+arrives. Nothing else could rescue it: the transform drops frames at the RTP
+layer, so the decoder never sees the loss and never asks for a keyframe of its
+own. Toggling the feed "fixed" it only because by then both transforms existed.
+
+**Fix:**
+
+* **Ask on start.** A fresh camera/screen start re-kicks a keyframe from our own
+  encoders immediately and twice more over the next second
+  (`kickVideoKeyframes()`), so the receiver's first decodable frame does not wait
+  out the periodic 2.5s keyframe timer. It is gated on actually sending video, so
+  an audio-only call stays quiet.
+* **Ask on attach.** Attaching a *decrypt* transform to a remote **video**
+  receiver asks the peer's encoder for a keyframe right there (a
+  `generateKeyFrame()` on a receiver transform becomes an RTCP keyframe request
+  to the remote sender) — the receiving half of the fix, and the path that
+  covers a slow renegotiation.
+* A peer created while a feed is already live gets the same kick.
+
+**Also fixed here:** `setSenderPriority()` wrapped the **synchronous**
+`RTCRtpSender.getParameters()` in `.then(...)`, so the call threw on its own
+result and the surrounding `try/catch` swallowed it — a freshly added sender
+never got its `networkPriority` or audio `maxBitrate` until the per-peer tuners
+ran.
+
+**Verified:** `tests/video-first-frame.spec.ts` counts the keyframe requests in
+the page (none in an audio-only call, at least two immediately on a camera start
+and on a screen-share start) and measures the peer's first decoded frame off
+`getStats()`. `voice-video-quality`, `voice-blackfeed-watchdog`,
+`voice-e2ee-loopback` and `voice-server-latekey` (17 tests) stay green.
+
+**Files:** `static/voice.js`, `static/e2ee-worker.js`,
+`tests/video-first-frame.spec.ts`
+
+---
+
+### 150. Arch Linux installs from the AUR (next release)
+
+**Why:** Linux shipped as `.AppImage` / `.deb` / `.rpm` only — nothing a
+pacman user can install without hand-wrapping a `.deb` themselves. The AUR is
+the standard Arch channel, and its rules are satisfied by an artifact the
+release already publishes: a `-bin` package that repacks the published `.deb`
+(the `-bin` suffix is mandatory for prebuilt deliverables per the AUR
+submission guidelines).
+
+**What:**
+* `packaging/aur/PKGBUILD.template` — downloads
+  `E2E.Chat_<ver>_amd64.deb` from the release pinned by sha256, unwraps the
+  `ar` container with bsdtar (Arch has no dpkg) and unpacks `data.tar.*`
+  straight into `$pkgdir` so pacman owns every file. `noextract` keeps
+  makepkg's own auto-extraction away from the `.deb`. Runtime depends follow
+  Tauri's AUR guide (`webkit2gtk-4.1`, gtk3 stack, …) plus
+  `libayatana-appindicator` for the tray, plus an `.install` scriptlet that
+  refreshes the icon cache and desktop database.
+* `tools/aur-render.mjs` — fills `@PKGVER@`/`@SHA256@` and derives the
+  `.SRCINFO` the AUR rejects pushes without *from the rendered PKGBUILD
+  itself*. The official producer is `makepkg --printsrcinfo`, which does not
+  exist on the Ubuntu release runners; deriving both outputs from the one
+  template makes drift impossible. It fails loudly on anything questionable:
+  a checksum that is not 64 hex, a missing header field, a multi-line array,
+  a source URL not pinned to the version, `install=` not matching `pkgname`,
+  or `webkit2gtk-4.1` dropping out of depends.
+* `release.yml` — a new step on the Linux leg, after the checksums are
+  attached: renders this tag's package and pushes it to
+  `ssh://aur@aur.archlinux.org/e2e-chat-bin.git`. The hash is taken from
+  `SHA256SUMS-linux-x64.txt` (the file users verify) and a missing `.deb`
+  entry aborts the push. Gated on the new `AUR_SSH_KEY` secret exactly like
+  the Windows certificate: step `if:` cannot read `secrets`, so it is
+  surfaced as job env — absent → skipped, release unaffected. Tag-only,
+  Linux-leg-only. Per the ArchWiki, cloning a package name that does not
+  exist yet yields an empty repo, so the first push creates the package —
+  no manual bootstrap. The release notes now name the install line too
+  (`yay -S e2e-chat-bin`).
+
+**One-time setup:** an AUR account, a dedicated SSH key registered on it,
+and that private key stored as the `AUR_SSH_KEY` repo secret — full steps in
+`packaging/aur/README.md`. Known gap closed in the same cycle: the repo
+carries the ISC `LICENSE` file `package.json` has always declared, under the
+author's own name — the AUR's "upstream must ship a license" requirement is
+met, and the spec asserts package.json's SPDX id, the file's text and the
+copyright line stay in agreement.
+
+**Verified:** `tests/arch-packaging.spec.ts` renders a package with a fake
+version/checksum and asserts the PKGBUILD pins the real asset name, the
+.SRCINFO mirrors it field-for-field with no `$` or placeholder residue, bad
+input exits non-zero, and the workflow step is wired tag-only + secret-gated
+with the install line in the release notes. ArchWiki checked for the two
+mechanics that could sink a push: `-bin` naming and first-push-creates-repo.
+
+**Files:** `packaging/aur/PKGBUILD.template`,
+`packaging/aur/e2e-chat-bin.install`, `packaging/aur/README.md`,
+`tools/aur-render.mjs`, `.github/workflows/release.yml`,
+`tests/arch-packaging.spec.ts` (renamed from `aur-packaging` by §151),
+`.gitignore`
+
+---
+
+### 151. Arch Linux ships as a pacman package on the release page (v0.2.22)
+
+**Why:** §150's AUR push could never run — there is no AUR account to push
+with, so on every tag the step would silently skip and Arch users would get
+nothing. The account-less way to release for Arch is the one the community
+uses when GitHub has no Arch runner: build the `.pkg.tar.zst` in CI inside the
+official `archlinux:base-devel` container and attach it to the release —
+users install with `sudo pacman -U <file>`: no account, no key, no
+`pacman.conf` edits.
+
+**What:**
+* Same recipe, new consumer: `release.yml` renders `PKGBUILD.template` for the
+  tag and runs `makepkg` in the container. makepkg fetches the `.deb` from its
+  **release URL** — the identical download an Arch user performs — so the step
+  doubles as proof the published asset exists (the dot-normalised
+  `E2E.Chat_<ver>_amd64.deb` name, verified 200 against v0.2.21).
+* **pacman validates its own artifact**: `pacman -Qp` must report
+  `e2e-chat-bin <tag>-1` and `pacman -Qlp` prints the file list into the job
+  log. Version drift — the v0.2.19 phantom-re-update bug — now fails the
+  release instead of shipping, on the Arch artifact too.
+* The package joins `SHA256SUMS-linux-x64.txt` (the file the release notes
+  tell users to verify) and is attached next to .deb/.rpm/AppImage; the notes
+  now say `pacman -U` instead of the AUR line.
+* The AUR push step and `AUR_SSH_KEY` are **deleted** — with no account it
+  could only ever skip, and a reintroduced push would fail every release on
+  the missing key. The spec was renamed `tests/aur-packaging.spec.ts` →
+  `tests/arch-packaging.spec.ts` and now asserts the build step is wired
+  (container, makepkg, pacman read-back, tag+Linux gates, checksums, release
+  notes) **and** that `aur.archlinux.org` / `AUR_SSH_KEY` / `yay` never creep
+  back. The template stays AUR-shaped (the renderer still emits `.SRCINFO`),
+  so an account appearing later is a one-step flip.
+* Version bumped to 0.2.22 — tag, installer names and package version must
+  agree (the rule §…v0.2.19→v0.2.20 taught; this release exercises it on four
+  artifacts at once: msi/exe, deb/rpm/AppImage, apk, pkg.tar.zst).
+
+**Verified locally** (this machine has no Docker/WSL for a full makepkg):
+rendered the template against the real published v0.2.21 `.deb` checksum and
+ran the exact `package()` extraction chain with Windows bsdtar (ar → data.tar
+→ file list, binary + .desktop + icons present); workflow YAML parses; spec
+5/5 green. The container half runs in CI, where it is the authoritative
+build — watched end-to-end on the v0.2.22 tag.
+
+**Files:** `.github/workflows/release.yml`, `packaging/aur/README.md`,
+`tests/arch-packaging.spec.ts`, `src-tauri/tauri.conf.json`,
+`src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`
+
+### 152. v0.2.22's Arch CI step failed: makepkg ran in `/`, not the build dir
+
+The container block shipped in §151 had two bugs that only a real CI run
+could reach (no Docker on the dev machine, whose local proof therefore only
+covered render + download + the `package()` extraction chain):
+
+* **`sudo -u builder makepkg` ran in the container's default WORKDIR `/`**,
+  while the rendered `PKGBUILD` had been copied to `/home/builder/` — and
+  makepkg only ever reads `./PKGBUILD`. It died with "PKGBUILD does not
+  exist" before downloading anything. Now an explicit `cd /home/builder`.
+* **`pacman -Sy`** synced without upgrading — the partial-upgrade
+  transaction failure waiting to happen against a stale image snapshot.
+  Now `-Syu`.
+
+Signature of the failure: every leg except the Linux job published (exe,
+msi, deb, rpm, AppImage via tauri-action; apk plus the Windows/Android
+checksum files), while everything *after* the container — the checksums
+step, `SHA256SUMS-linux-x64.txt`, the `.pkg.tar.zst` attach — never ran,
+i.e. precisely the two assets v0.2.22's release was missing.
+
+Job logs 403 for anonymous readers even on public repos (android.yml already
+carries this lesson), so the container output is now teed and its tail
+re-emitted as a single `::error::` annotation on failure — the one failure
+surface that is publicly readable, and the one this diagnosis had to infer
+around.
+
+Re-tag pending: force-moving `v0.2.22` to this commit re-triggers both
+workflows; release-complete verification (the `pkg.tar.zst` plus its
+`SHA256SUMS-linux-x64.txt` line present) follows once they finish.
+
+**Files:** `.github/workflows/release.yml`, `packaging/aur/PKGBUILD.template`
+
+### 153. Second v0.2.22 run: makepkg's dependency check, and a release that cannot be re-run
+
+Force-moving `v0.2.22` onto the §152 fix did re-trigger both workflows — and
+both failed again, this time legibly. The `::error::` tail added in §152 was
+the whole diagnosis, because job logs are still 403 to anonymous readers:
+
+* The Arch step got past the `cd` bug and as far as
+  `==> Making package: e2e-chat-bin 0.2.22-1` before dying on its dependency
+  check — `Missing dependencies: cairo, desktop-file-utils, gdk-pixbuf2,
+  gtk3, hicolor-icon-theme, libayatana-appindicator, libsoup3, pango,
+  webkit2gtk-4.1` / `ERROR: Could not resolve all dependencies.` The container
+  is `archlinux:base-devel`: it has no GTK/webkit2gtk runtime stack, and
+  installing that whole desktop tree just to repack a prebuilt `.deb` is
+  pointless. `makepkg` now runs `--nodeps`; the `depends` stay declared for the
+  machine that installs the package, and `pacman -Qp` / `-Qlp` still read the
+  artifact back. (The §152 `pacman -Syu` was clean — it upgraded
+  bash/readline/gzip and moved straight on.)
+* `Attach APK + checksums to release` (Android) and `Attach checksums to
+  release` (Windows) both failed with `Resource not accessible by integration`
+  on `update-a-release`. Not an asset-name collision — `overwrite_files`
+  defaults to true — and not something fixable from here: a release that
+  already exists cannot be completed by re-running its tag, and deleting a
+  release needs API auth this project does not have. Only a **fresh tag**
+  publishes cleanly, which is why the next release is `v0.2.23`; the v0.2.22
+  release stays as it is (every installer, Android + Windows checksums; no
+  `SHA256SUMS-linux-x64.txt` and no `.pkg.tar.zst`).
+
+Version bumped to 0.2.23 (`tauri.conf.json` plus `versionCode` 222,
+`Cargo.toml`, `Cargo.lock`) so the tag, the release name and every installer
+agree — the spec's version checks are format-based and unaffected.
+
+**Files:** `.github/workflows/release.yml`, `packaging/aur/README.md`,
+`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`
+
+### 154. v0.2.23 ships green, Arch package included
+
+The fresh tag did what the forced re-tag could not. `Build Desktop Box`
+(linux-x64 and windows-x64) and `Build Android APK` all completed
+successfully on attempt 1, and the release carries every asset:
+
+    e2e-chat-bin-0.2.23-1-x86_64.pkg.tar.zst   <- the Arch package
+    E2E-Chat-v0.2.23-android.apk
+    E2E.Chat-0.2.23-1.x86_64.rpm
+    E2E.Chat_0.2.23_amd64.AppImage / _amd64.deb
+    E2E.Chat_0.2.23_x64-setup.exe / _x64_en-US.msi
+    SHA256SUMS-android.txt / -linux-x64.txt / -windows-x64.txt
+
+Verified against the published bytes rather than the job status: the
+`pkg.tar.zst` downloads, is a real zstd stream (magic `28b52ffd`), unpacks to
+`usr/bin/e2e-chat-app` plus the `.desktop` and the hicolor icon, and its
+`.PKGINFO` reads `pkgname = e2e-chat-bin` / `pkgver = 0.2.23-1` /
+`pkgarch = x86_64`. Its sha256 equals the line in `SHA256SUMS-linux-x64.txt`,
+and so does the `.deb`'s. The release notes carry the `sudo pacman -U` line.
+
+Leftover: the v0.2.22 release stays partial (no `SHA256SUMS-linux-x64.txt`, no
+`.pkg.tar.zst`) — a release cannot be completed by re-running its tag, and
+deleting one needs a token this project does not have. v0.2.23 supersedes it;
+delete v0.2.22 from the releases UI if it should not linger.
+
+**Files:** none (verification only)
+
+### 155. Android haptics actually buzz now, and notifications stop lingering
+
+**Why no haptic cue ever worked in the app.** Every cue — incoming call,
+ring→waiting, notification, and the Settings → "Test pattern" buttons — was
+`navigator.vibrate(...)`. Chromium **disabled the Vibration API on Android in
+v79** and left the interface in place: inside the WebView the call is defined, is
+not blocked, returns `true` while the page is visible, and does nothing. So the
+cues worked in a browser and were silently dead in the app, and the Test buttons
+sat exactly where a user would go to check. The permission was never the
+problem (there was no `VIBRATE` at all) — but the permission alone would not have
+fixed it either.
+
+**The fix** is the `box-shell` plugin (already registered, already granted to the
+remote origin) growing a `vibrate` command: `VibrationEffect.createWaveform`
+plays the app's existing `[buzz, pause, buzz, …]` arrays as one hardware
+waveform, through `VibratorManager` on API 31+ and `Vibrator` below it. `VIBRATE`
+ships in the plugin manifest (install-time — no prompt); `allow-vibrate` and
+`allow-clearNotifications` joined its `default.toml`. On the page,
+`window.boxHaptic` / `window.boxBuzz` (`static/box-shell.js`) are now the single
+entry point for all eight call sites, falling back to `navigator.vibrate` in a
+browser and on desktop so those behave exactly as before.
+
+**Notifications.** Two behaviours, both Android-only:
+
+* While the app is **in front** it posts no system notification — the badge,
+toast and sound already said it, and one posted anyway outlived the visit (the
+notification plugin's shim posts a plain object with no `close()`), which is why
+read notifications piled up in the shade.
+* Coming **back** to the app calls `clearNotifications`, which cancels every
+active notification except the ongoing call's (`4711`, owned by
+`CallForegroundService`; kept in step by a documented constant in the plugin).
+The in-app unread state is deliberately untouched — the notification box and the
+badges are cleared by *opening that channel or DM*, which is exactly the state a
+user returns to the app to see. `tests/box-device.spec.ts` pins that.
+
+**Verified locally, not by the release.** The Android APK was built on this
+machine (~4 min): the merged manifest carries `android.permission.VIBRATE` and
+the release dex still contains `vibrate` / `clearNotifications` / `BoxShellPlugin`
+after R8 — i.e. the Kotlin compiles and survives minification. The desktop bundle
+was built locally the same way. `tests/box-device.spec.ts` adds 10 tests (the
+bridge in isolation, plus on the real page: the Test-pattern button buzzes the
+phone, nothing is posted while in front and one is posted while hidden, coming
+back clears the shade, and the unread inbox survives the clear); the existing
+`call-haptics-battery` + `call-indicators-live` suites stay green (10/10).
+
+**Research: "stay alive after I close it"** (§3c of `android-templates/README.md`).
+A foreground service is the only way to keep the socket alive with the app
+closed — permanent undismissable notification, continuous battery, cannot be
+started from the background (Android 12+), a platform-approved type plus Play's
+use-case declaration (Android 14+), and OEM battery managers kill it anyway. Push
+(FCM) is the sanctioned way to be woken while dead, and needs the one thing this
+project cannot create: a Firebase project plus a server-side sender. The
+credential-free middle ground is an opt-in `dataSync` service.
+
+**Files:** `src-tauri/plugins/box-shell/android/src/main/java/com/e2echat/boxshell/BoxShellPlugin.kt`,
+`src-tauri/plugins/box-shell/android/src/main/AndroidManifest.xml`,
+`src-tauri/plugins/box-shell/permissions/default.toml`,
+`src-tauri/plugins/box-shell/permissions/autogenerated/commands/{vibrate,clearNotifications}.toml`,
+`src-tauri/plugins/box-shell/permissions/autogenerated/reference.md`,
+`src-tauri/plugins/box-shell/src/lib.rs`, `static/box-shell.js`, `static/voice.js`,
+`static/chat.js`, `static/roles.js`, `static/thread_categories_shortcuts.js`,
+`static/{index,login,box-setup}.html`, `tests/box-device.spec.ts`,
+`src-tauri/android-templates/README.md`
+
+### 156. v0.2.24 published only the Windows bundles: one release, two racing publishers
+
+**What failed.** The v0.2.24 tag run built on both legs and then left the release
+holding two assets — `E2E.Chat_0.2.24_x64-setup.exe` and `.msi`. No `.deb`, no
+`.AppImage`, no `.rpm`, no checksums. The Linux leg's Arch step then died, and
+for exactly that reason: `makepkg` downloads the `.deb` *from that same
+release*, so it 404'd on a file its own run was supposed to have published. The
+Android leg failed too, on its attach step. Nothing about the apps was wrong.
+
+**Why, precisely.** The release object was created by `tauri-action` at the
+*start* of the build — its `created_at` precedes the jobs, and the notes on it
+are release.yml's `releaseBody` — so publishing is claimed before any artifact
+exists. Both matrix legs then race to create/update that single release, and the
+losing leg's uploads vanish while its job still reports success. This is not a
+transient: it is what `softprops/action-gh-release` cannot repair either, since
+on an existing release it fails with `already_exists` and the retry path is
+`Resource not accessible by integration ... update-a-release`. That same wall is
+why the v0.2.22 release could never be completed afterwards, and why the fix
+had to ship as a new tag (v0.2.23) rather than a re-run.
+
+**Fix.** `gh release upload --clobber` is now the only uploader, in both
+workflows, and in release.yml it runs *before* the Arch step — the ordering is
+the point: the `.deb` is on the release by the time `makepkg` asks for it. It
+uploads the bundle directory this leg just built ("Verify installers were
+produced" has already proven those files exist), so it cannot silently lose
+them, and `--clobber` is idempotent, so an unfinished tag can simply be re-run
+instead of cut again. The release notes moved into that step
+(`gh release create ... || gh release edit ...`), which also repairs a release
+whose notes some other actor left empty. The Android leg keeps the APK and its
+checksums together or fails loudly rather than attaching half of them.
+
+**Verified locally.** The new scripts were extracted from the YAML and run
+against fake bundle trees with a stubbed `gh`: the Linux leg uploads
+AppImage/deb/rpm, the Windows leg only msi/exe, the checksums step carries the
+`.pkg.tar.zst`, the "release already exists" path falls back to `edit`, and an
+APK-less `dist/` is a hard error. Plus `bash -n` on all three scripts, a YAML
+parse of both workflows, and `tests/release-publishing.spec.ts` (3 tests) which
+pins the single publisher, the tag-only gate, and the publish-before-Arch
+ordering. No app code changed since the local Android + desktop builds of
+0.2.24, so those artifacts still stand.
+
+**Files:** `.github/workflows/release.yml`, `.github/workflows/android.yml`,
+`tests/release-publishing.spec.ts`
+
+### 157. Android: picture-in-picture, a Decline that declines, and a phone that decides when to ring
+
+Three v0.2.25 fixes, all of them the same shape: a feature that worked in a
+browser or the desktop box and quietly did nothing inside the phone's WebView.
+
+**1. Picture-in-picture on Android.** The desktop box pops a tile out with
+`HTMLVideoElement.requestPictureInPicture()`. The Android system WebView
+implements neither that nor `document.pictureInPictureEnabled` (Chrome-for-Android
+got it in 105; that is a different embedding), so the PiP button answered "PiP not
+supported in this browser". The phone now uses the platform's *activity* PiP —
+`Activity.enterPictureInPictureMode()` shrinks the whole window — and the page
+decides what that window shows by lifting the chosen tile into the same
+`.voice-fs-wrap` the app's own fullscreen button uses, with everything else hidden
+by a `body.e2e-pip-active` class. Reusing that wrapper is what keeps rotation and
+mirror correct for free: the transform rules, the contain-fit and
+`applyTileTransform` are literally the fullscreen path, so PiP cannot drift from
+it. No canvas and no per-frame JS either, which matters because PiP *pauses* the
+activity — the compositor keeps drawing the live video where a JS loop would stop.
+`visibility` (not `display:none`) is what hides the rest, so nothing that measures
+a tile or a canvas sees a zero-sized world while the window is up, and the tile is
+re-fitted on resize because entering and leaving PiP resizes the activity and
+otherwise the picture would be cropped to the top-left corner. Leaving PiP has no
+public API, so the page asks the native side to raise the task and *polls*
+`pipState` (400 ms) — the user closes the window with the system's own button,
+which never arrives as a callback, and the activity is paused at that moment
+anyway. The activity's `supportsPictureInPicture` is contributed by the plugin's
+manifest and merged in, because `gen/android/` is generated and wiped by
+`tauri android init`.
+
+**2. Decline from the call notification.** The action only dismissed the
+notification, which is exactly why it looked like it worked while the caller kept
+ringing: the socket — and therefore the whole call — lives in the WebView. The
+receiver now forwards the decline to the page through `evaluateJavascript`
+(`window.__e2eDeclineIncomingCall`), which runs without the app being foregrounded
+and which the page guards on there actually being an incoming call for that
+channel id (carried in the intent's extra), so a tap on a dead notification cannot
+end a live call. The plugin instance is reached through a `WeakReference` — a
+receiver has no plugin reference, and a strong one would keep a dead plugin and
+its activity alive. The channel id is escaped into a JS string literal by hand
+rather than via a JSON dependency, so a hostile id cannot break out of it.
+
+**3. The phone's ringer mode, not just the app's toggles.** The system already
+honours silent/vibrate/DND for the *notification*, because it owns that channel —
+but the app also rings **itself** through WebAudio and buzzes through the native
+vibrator, and neither knows a phone can be muted. An incoming call used to ring out
+loud on a silenced phone while the notification beside it stayed politely quiet.
+`getAudioProfile` now reads the ringer mode and the interruption filter, and the
+page consults it before playing the WebAudio ringtone (sound off in
+vibrate/silent, both off under DND), for every haptic cue, and again at the moment
+a ring starts — the state can change while the app is backgrounded, and ringing
+loud and silencing a beat later beats missing a call. Settings' "Test pattern"
+buttons bypass the gate on purpose: the user is asking for the cue right now.
+Unknown state (a browser, the desktop box, the setup screen) means *allow*. And
+because a notification channel's vibration pattern is **fixed when the channel is
+created**, the live pattern from Settings → Voice → Haptics is now sent with every
+ring and the channel is keyed by it (the previous pattern's channel is deleted so
+the list does not grow one entry per slider edit). Off means a channel with no
+vibration at all.
+
+**Verified locally.** `:tauri-plugin-call-service:compileReleaseKotlin`,
+`:app:minifyUniversalReleaseWithR8` (R8 runs with the new keep rules — the mapping
+file shows every `com.e2echat.callservice.*` class unrenamed), the manifest merge
+(one `MainActivity`, now with `supportsPictureInPicture="true"`; the activity
+already declares the `configChanges` that keep it from being recreated on entering
+PiP), `cargo check` for both the host and `aarch64-linux-android`, and a rebuilt
+desktop box driven over CDP. Tests: `tests/box-pip-ringer.spec.ts` (8, brand new —
+the aspect-ratio clamp, a refused request putting the tile back, the system-button
+close, leaving the call with no window left behind, the ringer gate, the channel's
+pattern, and the decline only ending the matching call),
+`tests/android-plugin-startup.spec.ts` (14, the Kotlin constraints that no browser
+test can reach). Regression-checked: `box-shell`/`box-device`/`screen-share-native`/
+`screen-share-fallback`/`app-background` (34 pass), `soundboard-mute-disable` +
+`call-indicators*` (21), `ringtone*`/`notif-sound-trim`/`notification-sound`,
+`voice-smoke`/`dm-call-*`. Two failures in `voice-fullscreen.spec.ts` and one in
+`dm-call-volume.spec.ts` are pre-existing — each reproduced with `voice.js` and
+`style.css` stashed to HEAD.
+
+**Files:** `src-tauri/plugins/call-service/android/src/main/java/com/e2echat/callservice/{Pip,AudioProfile,IncomingCallNotifier,CallServicePlugin}.kt`,
+`src-tauri/plugins/call-service/android/src/main/AndroidManifest.xml`,
+`src-tauri/plugins/call-service/permissions/{default.toml,autogenerated/**}`,
+`src-tauri/plugins/call-service/build.rs`, `static/voice.js`, `static/style.css`,
+`static/index.html`, `tests/{box-pip-ringer,android-plugin-startup,box-device,call-indicators,call-indicators-live,soundboard-mute-disable}.spec.ts`
+
+## Session: notification-privacy audit (F1–F3), call comfort, voice activation, tray + PTT — v0.2.28
+
+A feature-plan audit (`FEATURE_PLAN.md`, `FEATURE_RESEARCH.md`) found three live
+violations of the rule that only server-known metadata may reach an OS surface,
+plus a menu of features. This session closed the violations first and then built
+from the ✅ half of the menu.
+
+**The three leaks.** (F1) The ongoing Android call card showed the *decrypted*
+E2EE channel name for a call's whole lifetime — the Signal/FBI notification-DB
+pattern, on the shade, the lock screen and Android's notification history. The
+label is now derived from the room **type** only (`Voice call` / `Direct call`),
+and `_boxCallService` ignores the name it is handed rather than trusting callers.
+(F2) The native ring ignored the "hide message content" preference and was
+`VISIBILITY_PUBLIC`, so a locked phone named the caller; the page now sends
+`hideIdentity` and Kotlin posts a name-free card at visibility PRIVATE (with its
+own channel, because a channel's lockscreen visibility is fixed at creation).
+(F3) Desktop auto-close was a no-op — the plugin registers no close on desktop —
+so toasts accumulated in the Windows Action Center database; desktop toasts now
+go through `src-tauri/src/toast.rs` (WinRT, fixed tag so a new toast *replaces*
+the old, plus an `ExpirationTime` so Windows removes it), and Android cards are
+cancelled by an explicit id after their time is up.
+
+**Features.** 1.1 call-notification actions (Mute/Unmute · Deafen/Undeafen ·
+Hang up) via a manifest receiver that forwards verb names to the page; 1.4 audio
+focus (`GAIN_TRANSIENT`, abandoned on teardown); 6.1 battery-exemption prompt
+(asked once per 30 days, never when already exempt); 6.2 keep-screen-on; 5.2
+per-channel `FLAG_SECURE` with a channel-menu toggle; 1.6 voice activation
+("only transmit while you speak" rides the existing RNNoise energy gate, plus
+hold-to-talk that gates the outbound track instead of muting); 1.8 per-peer
+ping/rtt/jitter in the diagnostics panel (from the nominated candidate pair and
+RTCP receiver reports — no probe traffic); 2.6 the phone's ringer/DND now governs
+our own WebAudio chime, not just the system notification; 3.2 the screen-share
+picker asks for the Android 14+ user-choice config so a single app can be shared;
+4.6 the desktop tray mirrors call state and unread counts; 4.1 a global
+push-to-talk hotkey that runs the same gate as the in-app button; 7.1 TURN REST
+credentials minted per session (`TURN_SECRET`) with the static pair still
+supported, and 7.2 a documented coturn recipe (`COTURN.md`).
+
+**Every feature here is metadata-only by construction**, and the payload shapes
+are pinned by tests rather than by intent: the call-service label, the
+hide-preview flag, the toast payload, the tray event (`in_call`/`muted`/
+`deafened`/`unread` and nothing else), the PTT event (a boolean and one
+accelerator) and the notification chime.
+
+**Verified locally.** `cargo check` + `cargo test` for the box (10, including
+new tray-wording and shortcut-parsing tests), `cargo test` for the server (9,
+including TURN credential vectors), a full `cargo build --release` and a launch
+of the built exe (opens, stays up, no stderr), and the Android side compiled
+earlier than CI: `:tauri-plugin-call-service:compileReleaseKotlin`,
+`:tauri-plugin-box-shell:compileReleaseKotlin`,
+`:app:compileUniversalReleaseKotlin`, the merged Universal release manifest, and
+`:app:minifyUniversalReleaseWithR8` — the mapping file shows every
+`com.e2echat.callservice.*` class (including the new `CallActionReceiver`)
+unrenamed. Tests: 50 across `notification-privacy` (8, incl. the three native
+paths), `call-comfort` (5), `secure-capture` (4), `voice-turn` (2),
+`android-plugin-startup` (16), `voice-activation` (4), `quiet-hours` (2),
+`voice-diag` (3), `tray-parity` (3), `ptt-hotkey` (3) — all green.
+
+**Files:** `src-tauri/src/{lib.rs,toast.rs}`, `src-tauri/Cargo.toml`,
+`src-tauri/plugins/{call-service,box-shell}/android/**`,
+`src-tauri/plugins/{call-service,box-shell}/{build.rs,permissions/**}`,
+`server/src/{config.rs,handlers.rs}`, `static/{voice.js,chat.js,index.html,sw.js}`,
+`COTURN.md`, `FEATURE_PLAN.md`, `FEATURE_RESEARCH.md`,
+`tests/{notification-privacy,call-comfort,secure-capture,voice-turn,android-plugin-startup,voice-activation,quiet-hours,voice-diag,tray-parity,ptt-hotkey}.spec.ts`
+
+---
+
+## Session: the rest of the plan verified — tile, vault, biometrics, captions, search, deep links — v0.2.29
+
+FEATURE_PLAN.md §5 had been written against a working tree nobody finished
+verifying: the whole remaining batch sat uncommitted, and the release turn died
+before it could run anything. This session reconciled the plan's checklist
+against the actual tree item by item (grep for evidence, not trust), then took
+the batch through the same gate as every release.
+
+**What was already shipped before this session:** F1–F3 and the notification-
+privacy extension plus most Sprint S items landed in 0.2.26–0.2.28 (call
+notification actions, audio focus, battery prompt, keep-screen-on, DND-aware
+chime, voice activation, per-peer ping/rtt/jitter, per-app capture, tray parity,
+push-to-talk hotkey, TURN REST credentials, the coturn recipe). What sat in the
+tree: the Quick Settings tile, drag-out, panic wipe / auto-lock, network
+awareness, the audio-routing picker, snip + share-into-app, the mini call
+window, biometric unlock, device verification, encrypted export, the
+Stronghold-style vault, on-device FTS5 search, offline-only captions, deep
+links, and the owner-requested removal of the per-channel FLAG_SECURE flag.
+
+**One real defect found and fixed by the compile gate:** `CallTileService.kt`
+reached for `com.e2echat.app.MainActivity` by class — the standalone plugin
+module has no dependency on the app module, so `compileReleaseKotlin` failed
+with `Unresolved reference: app`. The ringing branch now opens through
+`getLaunchIntentForPackage`, the same path the notification and the idle branch
+already use. Everything else compiled first try.
+
+**7.3 (LiveKit SFU) stays deferred — owner decision this session**, matching
+the plan's own note: it needs its own session for the key-derivation ↔
+FrameCryptor check and the fail-closed signalling guarantee.
+
+**Verified locally.** `cargo check` host + `aarch64-linux-android` (exit 0),
+box `cargo test` (10/10), Gradle `:tauri-plugin-call-service` +
+`:tauri-plugin-box-shell` + `:app:compileUniversalReleaseKotlin` +
+`:app:minifyUniversalReleaseWithR8` BUILD SUCCESSFUL with every
+`com.e2echat.callservice.*` class (including the new `CallTileService` and
+`CallActionReceiver`) unrenamed in the mapping. Playwright: **205 passed**
+across 8 runs — batch-b (12), captions (7), biometric-unlock, panic-wipe,
+key-vault (8), local-search (8), device-verify, encrypted-export,
+network-awareness, drag-out, notification-privacy, secure-storage,
+session-persistence, the auth/blob/backup family (42), multidevice + soundboard
++ indicators + ringtone family (40), box-shell/box-device/box-pip-ringer/
+android-plugin-startup (42), voice smoke (5) — plus one new static assertion:
+the call takes transient audio focus and abandons it (1.4, previously the only
+plan item with no spec).
+
+**Known red, proven pre-existing:** `voice-fullscreen` (2) and
+`dm-call-volume` "reset buttons restore 100%" (1) fail on a checkout of HEAD
+as well — re-proven this session by stashing `static/` + `src-tauri/` to HEAD
+and re-running: the same three tests fail, then the stash popped clean.
+`profile-sharing` SV1–SV3 remain red at HEAD too (documented in FEATURE_PLAN
+§5). Nothing else failed.
+
+**Files:** `src-tauri/{tauri.conf.json,Cargo.toml,Cargo.lock,src/lib.rs}`,
+`src-tauri/plugins/{call-service,box-shell}/**` (tile, share trampoline, audio
+routes, captions/biometric commands, FLAG_SECURE removal),
+`static/{chat.js,voice.js,auth.js,secure-storage.js,captions.js,keyvault.js,index.html,login.html,style.css}`,
+`MANUAL_TESTING.md`, `FEATURE_PLAN.md`,
+`tests/{batch-b,captions,biometric-unlock,panic-wipe,key-vault,local-search,device-verify,encrypted-export,network-awareness,drag-out,android-plugin-startup}.spec.ts`
++ the auth/blob/backup spec updates.
+
+## Session: copy *any* file type to the clipboard — v0.2.30
+
+**The report:** right-clicking an attachment and choosing *Copy file* answered
+**"Could not copy that file type — this browser only allows images"**. The
+message was accurate, which is exactly why it could not be fixed inside the page:
+Chromium's async Clipboard API accepts `text/plain`, `text/html` and `image/png`
+and refuses every other type *in the engine*. A file on the clipboard is a
+**path** on every platform, so the copy has to leave the WebView.
+
+**What shipped:** one command, `plugin:box-shell|copyFileToClipboard`, with a
+native half per platform.
+
+* **Windows** — a real `CF_HDROP`: a `DROPFILES` header (`fWide`, so UTF-16
+  paths) plus a double-null-terminated list, `GlobalAlloc`ed and handed to
+  `SetClipboardData`. No process is spawned.
+* **macOS** — the file pasteboard via `osascript`
+  (`set the clipboard to (POSIX file …)`), unelevated, one literal path argument.
+* **Linux** — `wl-copy --type text/uri-list`, else
+  `xclip -selection clipboard -t text/uri-list`. A machine with neither gets an
+  error that names *Save a copy* rather than a silent no-op.
+* **Android** — `ClipData.newUri` with a `FileProvider` URI (the provider and its
+  `cache-path` are already in the generated manifest), which is what an Android
+  paste reads.
+
+**The cost, stated plainly:** a clipboard entry points at a file that must still
+exist when the user pastes, so the decrypted bytes are written into
+`<app cache>/clipboard/`. Contained on purpose: the app's **own cache dir** (not a
+shared temp folder), **one entry at a time** (each copy deletes the previous
+file; startup empties the folder), a **sanitised** name (`safe_name` strips
+separators, traversal and control characters and bounds the length — the name
+comes from a message, so it is untrusted input, and a property test pins it), and
+**no read path at all**: there is no "paste a file" command, so a page in the
+WebView cannot use the clipboard to read back what the host copied.
+
+**Payload:** desktop sends one raw IPC body,
+`[u32 LE name length][name][bytes]` — otherwise a 25 MB attachment would be
+base64'd, JSON-parsed and copied three times on its way to disk. Android has no
+request-body IPC, so it sends base64 (`{name,mime,data}`) and the Kotlin half
+decodes it. Both shapes are the same command name under the same ACL entry.
+
+**Verified:** `cargo test -p tauri-plugin-box-shell` 3/3, including a
+**real-clipboard round trip** on Windows (`SetClipboardData` → `GetClipboardData`
++ `DragQueryFileW`, the format Explorer pastes from), confirmed independently with
+`Get-Clipboard -Format FileDropList`, which returned the exact copied path.
+Kotlin `compileReleaseKotlin` for both plugins. New
+`tests/clipboard-file.spec.ts` (5): the page hands a non-image file to the shell
+with its name and *exact* bytes, a plain browser gets an honest refusal that names
+the file, images keep the page clipboard path (so a sticker still pastes as a
+picture), both plugin halves plus the ACL declare the command, and the clipboard
+stays write-only.
+
+### 158. v0.2.33's Arch step failed: the container script was truncated by its own quotes
+
+**Why:** the tag went red on the Linux leg's last step, *after* makepkg had
+succeeded — the log tail showed the package built correctly (`pacman -Qp`
+reading back `e2e-chat-bin 0.2.33-1`, `pacman -Qlp` listing
+`/usr/bin/e2e-chat-app`) and then bash dying with `unexpected EOF while
+looking for matching `)'`, exit 2. The package was never the problem. The STEP
+was: it passed the whole container script to `bash -ec '<script>'`, and the
+`grep 'not found'` in the dependency-closure `ldd` check added in this release
+closed the wrapper's quote. Everything after that line became a *positional
+argument* instead of script text, so the container received a truncated script
+(2625 bytes of 4418) and ran the part it had. Running the original step text
+against a `docker` shim reproduces it exactly: `ARG[11]` 2625 bytes, the rest
+(`found || true)"…`) arriving as `ARG[12]`.
+
+**What:**
+* The container script is now `packaging/aur/build-in-container.sh`, mounted at
+  `/build.sh` and run as `bash /build.sh`. A file cannot be mangled by its
+  caller's quoting.
+* The step copies it through `tr -d '\r'` before mounting, because this repo is
+  checked out with `core.autocrlf=true` and a `\r` at the end of every line is
+  fatal in the container (`set -euo pipefail` becomes an *invalid option
+  name*). Inline `run:` blocks never hit this — YAML parses CRLF as a newline —
+  which is exactly why the hazard only appeared once the script became a file.
+  `.gitattributes` pins the file to `eol=lf` as well.
+* `rc=${PIPESTATUS[0]}`: the step's failure detection was riding entirely on
+  `pipefail`, since a bare `$?` after `… | tee` is *tee's* status and therefore
+  always 0. It still fails loudly — with a shim returning 3 the step exits 3
+  and re-emits the container log tail as an annotation.
+
+**Verified locally:** `bash -n packaging/aur/build-in-container.sh` clean;
+`tests/arch-packaging.spec.ts` 7/7. Two of those tests are new and both are
+non-vacuous: one parses the container script with bash, the other asserts the
+step mounts the file (`tr -d` swept the CR out first) and that no workflow
+hands bash a multi-line single-quoted script again — the guard matches the old
+`bash -ec '` shape in `git show HEAD:.github/workflows/release.yml` and is
+silent on the fix. The step text itself was executed against a `docker` shim:
+13 clean args, mounted script 4418 bytes byte-identical to the source, 0 CR
+bytes. The full makepkg/`pacman -U`/`ldd` run happens on CI (no Docker here),
+where it is the authoritative check.
+
+**Files:** `.github/workflows/release.yml`,
+`packaging/aur/build-in-container.sh`,
+`tests/arch-packaging.spec.ts`, `.gitattributes`
+
+### 159. Security work: findings status, the key-blob race, every limit tunable, CSS extracted
+
+**The 12 findings:** 1 (security headers), 2 (Tauri shell CSP), 3 (nonce-signed
+logins), 4 (derived HMAC key), 6 (cross-site/null-Origin + DNS-rebinding
+defence), 7 (rate/size limits), 9 (pinned actions + provenance), 12 (HSTS +
+logout eviction) are done and covered by tests. 8 is done for `.docx` only
+(XLSX/PPTX/PDF previews still open). **5, 10 and 11 were never implemented and
+their text is nowhere in the repo** — recorded as open in
+`SECURITY_REVIEW_FIXES.md` §6 rather than guessed at.
+
+**Every rate and size limit is now admin-tunable.** The gaps left were the
+*halves* of limits and three bare literals: all 16 rate-limit **windows** (a
+"10 per 5 min" is not tunable while the 5 min is fixed; 0 seconds is rejected),
+the per-username registration budget, the per-account server-join budget, the
+voice-media budget, the icon-pack slot cap (now served through
+`/api/client-config`, so `icon-packs.js` checks the same number the server
+enforces) and the per-chunk upload bound. That is 21 new fields on top of the
+existing 32, all rendered from one schema in `admin.js` with db/env/default
+source badges and applied live.
+
+**Password change could still lose the re-wrapped key blob** — three separate
+holes, all closed. `loadDecryptedPassword()` reads `window._vaultSessionPassword`
+first and nothing updated it on a change, so every save after the change was
+wrapped with the OLD password; the first save of a page load was blind
+(`base_rev: null`) and the server must accept blind writes, so a save composed
+before the change landed after it and won; and the change itself did not bump
+`user_key_blobs.rev`. Fixes: the session password is swapped (and the change
+response's revision adopted) before any queued save can run, the pending blob
+debounce is cancelled before the POST, the mirror reads the blob once to learn
+the revision so every write is optimistic, and `change_password_credentials()`
+bumps `rev` in the same transaction and returns it. `tests/password-change.spec.ts`
+4/4 (was 3/4) after a probe that showed the clobbering PUT directly.
+
+**Hardcoded CSS:** `tools/inline-style-to-class.mjs` has now been applied to
+every app file — `index.html`, `admin.html`, `login.html`, `pair.html`, and the
+JS that builds markup (204 more attributes → 134 classes), and `admin.html`'s two
+`<style>` blocks plus the `css-spin` keyframes moved into `style.css` verbatim.
+Left in place deliberately: `display:` values (both app code and 347 test
+assertions read `element.style.display` as a visibility flag — needs an
+accessor refactor first), runtime-built values (concatenation and `${}`, which
+cannot be a static class), the standalone
+pages that never load `style.css` (`box-setup.html`, `test-secure-*`), and
+`doc-preview.js`'s sandboxed frame.
+
+**Multi-device:** the security work added no session or device cap — sessions
+remain unlimited per account (only same-device rows collapse), and a second
+device still logs in with just the password. The one deliberate sign-out is a
+password change revoking *other* sessions (pre-existing behaviour, in the same
+transaction), which the suite covers.
+
+**Verified:** `password-change` 4/4, `admin-runtime-config` 11/11,
+`custom-css` 10/10, `security-review-fixes` + `security-headers` +
+`security-hardening-f` + `markdown-xss` in the same run; `cargo test --release`
+for the server. Not committed — the whole security effort is still uncommitted
+on `test`.
+
+**Files:** `server/src/{main,handlers,ws,db}.rs`, `static/{chat,admin,icon-packs,
+secure-storage,style}.{js,css}`, `static/{index,admin,login,pair}.html`,
+`tools/inline-style-to-class.mjs`, `SECURITY_REVIEW_FIXES.md`,
+`tests/{password-change,admin-runtime-config,custom-css}.spec.ts`
+
+
+**The "erase everything" control is a native window now, not page chrome (ask C).**
+`static/app-overlay.js` drew it inside the main WebView, which is exactly the
+control that disappears when the WebView cannot run a page: Chromium's own error
+page (dead host), a blank/grey boot after an update, a failed script load. The
+watchdog (`watch_closed_host` / `watch_page_alive`) rescued those by navigating
+back to the address screen, but it moved the user and still needed a page.
+Desktop now owns a separate always-on-top window: `src-tauri/src/wipe_overlay.rs`
+creates `static/box-wipe.html` at launch, anchors it to the bottom-left of the
+main (or setup) window, follows it on Moved/Resized/Focused plus a 1 s backstop,
+hides with it when minimized / hidden to the tray, and never navigates it. The
+page half of the wipe is still the page's (`box:wipe-requested` -> logout + the
+JS wipe); the shell half runs always and needs no page
+(`clear_all_browsing_data()` — HttpOnly cookies, every origin's localStorage,
+IndexedDB, caches — then the saved address + pin, then the address screen).
+"Hide this button" hides it for the run only (memory flag). The overlay page's
+capability grants `core:event:default` and nothing else. Android keeps the
+page-drawn button (there is no second window there) and its
+`box:clear-connection` path now also runs the native clearing. Files:
+`src-tauri/src/wipe_overlay.rs`, `src-tauri/capabilities/wipe-overlay.json`,
+`static/box-wipe.{html,js}`, `static/app-overlay.js` (stops drawing when
+`__E2E_NATIVE_WIPE_OVERLAY__` is set), `src-tauri/src/lib.rs` (init script on the
+main/setup windows, window-event sync, AppState flags). Tests:
+`tests/box-wipe-overlay.spec.ts` (a real build over CDP: the window exists with
+its button while the main window is blanked, panel arming, and an opt-in
+destructive erase), the desktop rules in `tests/app-wipe-overlay.spec.ts`, and
+the anchor-geometry unit test in `cargo test` (15/15).
+
+**Security findings, second pass.** Findings 4/6/7/9/12 and the TURN half of
+V17 were re-checked against the review text and are all in place (per-purpose
+derived HMAC key; Host allow-list + Fetch Metadata + null-Origin rejection; every
+rate/size limit live in the admin panel — 52 values, verified field-by-field
+against the server's payload; SHA-pinned actions + provenance; CSP, HSTS without
+`preload`, COOP/COEP/CORP, Permissions-Policy, X-Robots-Tag, Clear-Site-Data;
+per-session TURN credentials from `TURN_SECRET` with a TTL). Findings 5/10/11 are
+design/documentation items: §6 of `SECURITY_REVIEW_FIXES.md` now carries the
+review's wording plus the padding/jitter plan, the MLS/ratchet direction and the
+written crypto-agility + hybrid X25519/ML-KEM migration plan (ASVS 11.1.4). The
+docx preview was already sandboxed; XLSX/PPTX/PDF were checked sink-by-sink
+(CSV/PPTX use `textContent`, PDF renders to canvas, XLSX output is escaped by
+SheetJS) and the remaining XLSX-in-a-frame work is scoped in §6.2.
+
+**Files:** `src-tauri/src/{wipe_overlay,lib}.rs`,
+`src-tauri/capabilities/wipe-overlay.json`, `static/box-wipe.{html,js}`,
+`static/{app-overlay.js,index,login,box-setup}.html`, `static/sw.js`,
+`tests/{app-wipe-overlay,box-wipe-overlay}.spec.ts`, `SECURITY_REVIEW_FIXES.md`

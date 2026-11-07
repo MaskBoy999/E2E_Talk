@@ -1,3 +1,14 @@
+# ── The Kotlin plugin classes are reached by NAME, so R8 cannot see them ──
+#
+# Rust resolves this plugin with `find_class("com/e2echat/callservice/…")` from
+# a string, and PluginHandle then invokes the `@Command` / `@ActivityCallback`
+# methods by reflection. R8 sees no reference to any of it, which makes both the
+# class names and the annotated methods fair game for renaming and stripping in
+# a minified release — and the failure is not a broken feature but a launch that
+# dies while building the plugin (`find_class` throws). That is a release-only
+# crash you cannot reproduce from a debug build, so the names are pinned here.
+-keep class com.e2echat.callservice.** { *; }
+
 # Consumer rules for the generated Android app.
 #
 # These are merged into the app module's R8/ProGuard configuration automatically
@@ -32,5 +43,17 @@
 # WebView clients are instantiated from Kotlin/Java, but keep the constructor too
 # so obfuscation cannot break the `RustWebViewClient(this, context)` call site.
 -keepclassmembers class * extends android.webkit.WebViewClient {
+    <init>(...);
+}
+
+# ── WebChromeClient: screen capture (getDisplayMedia) ──────────────────
+#
+# The onPermissionRequest override injected by .cargo/config.toml must survive
+# R8/ProGuard in release builds, otherwise screen sharing (getDisplayMedia) fails
+# silently on Android because the MediaProjection request is auto-denied.
+-keepclassmembers class * extends android.webkit.WebChromeClient {
+    public void onPermissionRequest(android.webkit.PermissionRequest);
+}
+-keepclassmembers class * extends android.webkit.WebChromeClient {
     <init>(...);
 }

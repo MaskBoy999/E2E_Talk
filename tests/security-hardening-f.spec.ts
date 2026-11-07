@@ -84,6 +84,18 @@ function api(port: number, method: string, path: string, token: string | null, b
     });
 }
 
+// A structurally valid v2 login key (Ed25519 + ML-DSA-65 halves). These tests
+// register accounts only to exercise limiters and admin paths — they never log
+// in — so synthetic bytes are enough: registration validates the key shape
+// (32-byte Ed25519, 1952-byte ML-DSA-65) and never checks ownership.
+function syntheticHybridLoginKey(): string {
+    return JSON.stringify({
+        v: 2,
+        ed25519: Buffer.alloc(32, 7).toString('base64'),
+        ml_dsa_65: Buffer.alloc(1952, 11).toString('base64'),
+    });
+}
+
 async function adminLogin(password: string) {
     let { status, json } = await api(HTTPS_PORT, 'POST', '/api/admin/login', null, { password });
     if (status !== 200 || !json || !json.token) {
@@ -176,6 +188,7 @@ test.describe('F-series security hardening', () => {
             const r = await api(HTTPS_PORT, 'POST', '/api/register', null, {
                 username: `f2user_${i}_${Date.now()}`,
                 password: 'x'.repeat(64),
+                login_public_key: syntheticHybridLoginKey(),
             });
             return r.status;
         };
@@ -290,7 +303,7 @@ test.describe('F-series hardening (main server)', () => {
         const pageRes = await req({ host: 'localhost', port: 3443, path: '/', rejectUnauthorized: false });
         const cspPage = pageRes.headers['content-security-policy'] || '';
         expect(cspPage).toContain("object-src 'none'");
-        expect(cspPage).toContain("frame-src 'none'");
+        expect(cspPage).toContain('frame-src blob:');
         expect(cspPage).toContain("frame-ancestors 'none'");
         expect(pageRes.headers['x-content-type-options']).toBe('nosniff');
         expect(pageRes.headers['x-frame-options']).toBe('DENY');
@@ -301,34 +314,62 @@ test.describe('F-series hardening (main server)', () => {
         expect(apiRes.status).toBe(404);
         const cspApi = apiRes.headers['content-security-policy'] || '';
         expect(cspApi).toContain("object-src 'none'");
-        expect(cspApi).toContain("frame-src 'none'");
+        expect(cspApi).toContain('frame-src blob:');
     });
 
     test('F9: path traversal is blocked (static handler + API)', async () => {
         const attempts = [
             '/../../etc/passwd',
             '/../server/.env',
+            // Windows treats '\' as a separator; a split('/')-only check let
+            // this single segment resolve into the live server/.env.
+            '/..\\server\\.env',
+            '/..\\..\\server\\.env',
             '/..%2f..%2fetc%2fpasswd',
+            // Percent-encoded form of the same backslash escape.
+            '/%2e%2e%5cserver%5c.env',
             '/static/../server/.env',
             '/api/../../../etc/passwd',
         ];
         for (const p of attempts) {
             const r = await rawPathGet(3443, p);
             expect(r.status, `traversal attempt ${p} must not succeed`).toBe(404);
-            expect(r.data.toLowerCase()).not.toContain('jwt_secret');
+            const body = r.data.toLowerCase();
+            expect(body, `attempt ${p} leaked a secret`).not.toContain('jwt_secret');
+            expect(body, `attempt ${p} leaked a secret`).not.toContain('hmac_key');
         }
     });
 
-    test('F3: CDN scripts carry SRI integrity attributes', async () => {
+    test('F3: no third-party script origin, in the HTML or in the CSP', async () => {
+        // This used to assert the CDN tags carried SRI. SRI is not the property
+        // that matters: a third-party origin in `script-src` is a party that can
+        // serve code into an origin holding decrypted messages and the session
+        // token, and it makes the app unable to start offline. The scanner is
+        // vendored now (static/vendor/jsqr/jsQR.js, fetched with its SRI hash
+        // verified by tools/fetch-qr-assets.mjs), so the rule is stronger and
+        // simpler: the app names NO external origin anywhere.
         const r = await req({ host: 'localhost', port: 3443, path: '/index.html', rejectUnauthorized: false });
         const html = r.data;
-        const jsqr = html.match(/<script[^>]*src="https:\/\/cdn\.jsdelivr\.net\/npm\/jsqr@[^"]*"[^>]*>/);
-        expect(jsqr).toBeTruthy();
-        expect(jsqr![0]).toContain('integrity="sha384-');
-        expect(jsqr![0]).toContain('crossorigin="anonymous"');
-        const qrgen = html.match(/<script[^>]*src="https:\/\/cdn\.jsdelivr\.net\/npm\/qrcode-generator@[^"]*"[^>]*>/);
-        expect(qrgen).toBeTruthy();
-        expect(qrgen![0]).toContain('integrity="sha384-');
+
+        // Every <script src> is same-origin (a relative path or nothing at all).
+        const scriptSrcs = [...html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)].map((m) => m[1]);
+        expect(scriptSrcs.length).toBeGreaterThan(5);
+        const external = scriptSrcs.filter((s) => /^(https?:)?\/\//i.test(s));
+        expect(external, `external script origins are not allowed any more: ${external.join(', ')}`).toEqual([]);
+        expect(scriptSrcs).toContain('vendor/jsqr/jsQR.js');
+
+        // …and the CSP names no origin either (no scheme-host, only 'self' and
+        // the ws: schemes the app connects with).
+        const csp = r.headers['content-security-policy'] as string;
+        expect(csp).toBeTruthy();
+        expect(csp, 'the CSP must not allow a CDN').not.toMatch(/https?:\/\//);
+        expect(csp).toContain("script-src 'self'");
+
+        // The vendored scanner is actually served, as JavaScript.
+        const js = await req({ host: 'localhost', port: 3443, path: '/vendor/jsqr/jsQR.js', rejectUnauthorized: false });
+        expect(js.status).toBe(200);
+        expect(String(js.headers['content-type'])).toContain('javascript');
+        expect(js.data).toContain('jsQR');
     });
 
     test('F3: message content is escaped — no XSS from user text (DM)', async ({ page, context }) => {

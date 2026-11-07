@@ -34,9 +34,9 @@ function toggleAutoRefresh() {
         clearInterval(autoRefreshInterval);
         autoRefreshInterval = null;
         btn.textContent = 'Auto-Refresh: OFF';
-        btn.style.background = '#555';
-        btn.style.color = '#aaa';
-        btn.style.borderColor = '#777';
+        btn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), btn.classList.add('u-65bf9e94');
+        btn.style.color = '', btn.classList.remove('u-1d85e1b4', 'u-729d2fa4', 'u-a1b79af8', 'u-a86fac23'), btn.classList.add('u-1d85e1b4');
+        btn.classList.remove('u-9940d12f', 'u-5edb21aa'), btn.classList.add('u-9940d12f');
     } else {
         autoRefreshInterval = setInterval(function() {
             loadAllData().then(function() {
@@ -45,17 +45,21 @@ function toggleAutoRefresh() {
             });
         }, 5000);
         btn.textContent = 'Auto-Refresh: ON';
-        btn.style.background = '#2e7d32';
-        btn.style.color = '#fff';
-        btn.style.borderColor = '#4caf50';
+        btn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), btn.classList.add('u-7c48d376');
+        btn.style.color = '', btn.classList.remove('u-1d85e1b4', 'u-729d2fa4', 'u-a1b79af8', 'u-a86fac23'), btn.classList.add('u-729d2fa4');
+        btn.classList.remove('u-9940d12f', 'u-5edb21aa'), btn.classList.add('u-5edb21aa');
     }
 }
 document.addEventListener('DOMContentLoaded', () => {
     const arBtn = document.getElementById('auto-refresh-btn');
     if (arBtn) arBtn.addEventListener('click', toggleAutoRefresh);
 
-    // Clear stale HttpOnly token cookie that might interfere with admin password setup
-    fetch('/api/logout', { method: 'POST' }).catch(function() {});
+    // Clear stale HttpOnly token cookie that might interfere with admin password setup.
+    // Housekeeping, not a sign-out: `cookie_only=1` suppresses the server's
+    // `Clear-Site-Data` reply, which would otherwise wipe this origin's
+    // localStorage (including a regular user session) as a side effect of
+    // merely opening the admin page.
+    fetch('/api/logout?cookie_only=1', { method: 'POST' }).catch(function() {});
 
     // Invalidate any existing admin session so the user must re-enter the password
     invalidateAdminSession();
@@ -155,16 +159,16 @@ function updateAdmin2faButton() {
         .then(function (data) {
             if (data.enabled) {
                 btn.textContent = '2FA: ON';
-                btn.style.background = '#2e7d32';
+                btn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), btn.classList.add('u-7c48d376');
             } else {
                 btn.textContent = '2FA: OFF';
-                btn.style.background = '#555';
+                btn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), btn.classList.add('u-65bf9e94');
             }
         })
         .catch(function (e) {
             console.error('2FA status check failed:', e);
             btn.textContent = '2FA: OFF (err)';
-            btn.style.background = '#555';
+            btn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), btn.classList.add('u-65bf9e94');
         });
 }
 
@@ -196,10 +200,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     codesWrap.style.display = 'none';
                     codeInput.placeholder = 'Enter 6-digit code';
                     codeInput.maxLength = 6;
-                    codeInput.style.letterSpacing = '2px';
-                    codeInput.style.fontFamily = 'monospace';
+                    codeInput.classList.remove('u-db32c452', 'u-baf97e0d'), codeInput.classList.add('u-db32c452');
+                    codeInput.classList.remove('u-72126da2', 'u-eb3d076e'), codeInput.classList.add('u-72126da2');
                     submitBtn.textContent = 'Disable';
-                    submitBtn.style.background = 'linear-gradient(135deg,#c62828,#b71c1c)';
+                    submitBtn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), submitBtn.classList.add('u-e7883a5c');
                 } else {
                     _admin2faMode = 'enroll';
                     modal.dataset.step = '';
@@ -210,10 +214,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     codesWrap.style.display = 'none';
                     codeInput.placeholder = 'Enter admin password';
                     codeInput.maxLength = 128;
-                    codeInput.style.letterSpacing = '0';
-                    codeInput.style.fontFamily = 'inherit';
+                    codeInput.classList.remove('u-db32c452', 'u-baf97e0d'), codeInput.classList.add('u-baf97e0d');
+                    codeInput.classList.remove('u-72126da2', 'u-eb3d076e'), codeInput.classList.add('u-eb3d076e');
                     submitBtn.textContent = 'Start Enrollment';
-                    submitBtn.style.background = 'linear-gradient(135deg,#4caf50,#388e3c)';
+                    submitBtn.classList.remove('u-65bf9e94', 'u-7c48d376', 'u-e7883a5c', 'u-50173f01'), submitBtn.classList.add('u-50173f01');
                 }
                 modal.style.display = 'flex';
             })
@@ -314,8 +318,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     codeInput.value = '';
                     codeInput.placeholder = 'Enter 6-digit code';
                     codeInput.maxLength = 6;
-                    codeInput.style.letterSpacing = '2px';
-                    codeInput.style.fontFamily = 'monospace';
+                    codeInput.classList.remove('u-db32c452', 'u-baf97e0d'), codeInput.classList.add('u-db32c452');
+                    codeInput.classList.remove('u-72126da2', 'u-eb3d076e'), codeInput.classList.add('u-72126da2');
                     btnPass.textContent = 'Verify';
                     modal.dataset.step = 'verify-code';
                 })
@@ -440,7 +444,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 btn.textContent = 'Access Panel';
                 document.getElementById('admin-password').value = '';
                 showError('Password set! Now login with it.');
-                document.getElementById('error-message').style.color = '#4caf50';
+                document.getElementById('error-message').style.color = '', document.getElementById('error-message').classList.remove('u-1d85e1b4', 'u-729d2fa4', 'u-a1b79af8', 'u-a86fac23'), document.getElementById('error-message').classList.add('u-a1b79af8');
                 btn.disabled = false;
                 return;
             }
@@ -745,7 +749,7 @@ function showError(msg) {
     const errDiv = document.getElementById('error-message');
     errDiv.textContent = msg;
     errDiv.style.display = 'block';
-    errDiv.style.color = '';
+    errDiv.style.color = '', errDiv.classList.remove('u-1d85e1b4', 'u-729d2fa4', 'u-a1b79af8', 'u-a86fac23');
 }
 
 function showPanel() {
@@ -894,8 +898,8 @@ function renderUsers(users) {
             '<td class="blob-cell">' + escapeHtml(truncate(u.profile_banner_file_key || '', 20)) + '</td>' +
             '<td>' + (u.friend_requests_disabled ? 'Yes' : 'No') + '</td>' +
             (u.two_factor_enabled
-                ? '<td><span style="color:#43b581;font-weight:600;">ON</span> <button class="btn-delete-sm" data-2fa-uid="' + escapeHtml(u.id) + '" data-2fa-uname="' + escapeHtml(u.username) + '">Disable</button></td>'
-                : '<td style="color:#666;">Off</td>') +
+                ? '<td><span class="u-481b67c4" >ON</span> <button class="btn-delete-sm" data-2fa-uid="' + escapeHtml(u.id) + '" data-2fa-uname="' + escapeHtml(u.username) + '">Disable</button></td>'
+                : '<td class="u-6a8c41db" >Off</td>') +
             '<td class="blob-cell">' + escapeHtml(truncate(u.encrypted_profile_data || '', 30)) + '</td>' +
             '<td class="blob-cell">' + escapeHtml(truncate(u.friend_code_hash || '', 20)) + '</td>' +
             '<td class="blob-cell">' + escapeHtml(truncate(u.encrypted_hash_key || '', 20)) + '</td>' +
@@ -1197,7 +1201,129 @@ function renderFiles(rows) {
 // --- Admin Config ---
 async function loadAdminConfig() { await loadTabData("/api/admin/admin-config", "adminConfig", renderAdminConfig); }
 
-// --- Runtime limits (G2) — live-tunable without a restart ---
+// --- Runtime limits (G2 + finding 7) — live-tunable without a restart ---
+// Every formerly hardcoded limit is declared here once: the fields are rendered
+// from this schema and load/save read the same list, so the UI cannot drift
+// from the payload shape. Size fields carry a KB/MB/GB unit selector.
+const RT_SIZE_FIELDS = [
+    { key: 'ws_max_message_bytes', label: 'WebSocket: max message size' },
+    { key: 'ws_max_frame_bytes', label: 'WebSocket: max frame size' },
+    { key: 'ws_socket_budget_bytes', label: 'WebSocket: per-socket inbound budget' },
+    { key: 'body_limit_default_bytes', label: 'Request body: default limit' },
+    { key: 'body_limit_import_bytes', label: 'Request body: admin import limit' },
+    { key: 'body_limit_vault_bytes', label: 'Request body: vault upload limit' },
+];
+// Size caps that are not request bodies: the icon-pack slot cap is served to
+// the client through /api/client-config, so raising it here is enough. The
+// chunk cap is the server's per-write bound for file uploads.
+const RT_MISC_SIZE_FIELDS = [
+    { key: 'icon_slot_max_bytes', label: 'Icon pack: max encrypted slot size' },
+    { key: 'upload_chunk_max_bytes', label: 'File upload: max chunk size' },
+];
+const RT_SECONDS_FIELDS = [
+    { key: 'ws_socket_budget_window_secs', label: 'WebSocket: inbound budget window (seconds)' },
+    { key: 'request_timeout_secs', label: 'Whole-request timeout (seconds)' },
+    { key: 'login_nonce_ttl_secs', label: 'Login nonce lifetime (seconds)' },
+    { key: 'max_session_secs', label: 'Max session lifetime (seconds, min 60)' },
+];
+// Every rate limit is a (max, window) pair; the window half is tunable too, so
+// a "10 per 5 min" can become "10 per hour" without a rebuild.
+const RT_WINDOW_FIELDS = [
+    { key: 'mutation_window_secs', label: 'Mutation budget window (default 10s)' },
+    { key: 'login_window_secs', label: 'Login / 2FA window (default 300s)' },
+    { key: 'kill_switch_window_secs', label: 'Kill-switch window (default 300s)' },
+    { key: 'reauth_window_secs', label: 'Re-auth window (default 300s)' },
+    { key: 'auth_params_window_secs', label: 'auth-params window (default 60s)' },
+    { key: 'register_ip_window_secs', label: 'Registration per-IP window (default 600s)' },
+    { key: 'join_server_window_secs', label: 'Server-join window (default 600s)' },
+    { key: 'friend_request_window_secs', label: 'Friend-request window (default 600s)' },
+    { key: 'hmac_key_window_secs', label: 'hmac-key window (default 60s)' },
+    { key: 'client_config_window_secs', label: 'client-config window (default 60s)' },
+    { key: 'search_window_secs', label: 'Search window (default 60s)' },
+    { key: 'ws_auth_window_secs', label: 'WS auth window (default 60s)' },
+    { key: 'voice_media_window_secs', label: 'Voice media window (default 10s)' },
+    { key: 'create_server_window_secs', label: 'Server-creation window (default 3600s)' },
+    { key: 'admin_login_window_secs', label: 'Admin login window (default 300s)' },
+    { key: 'login_fail_notify_window_secs', label: 'Failed-login notify window (default 600s)' },
+    { key: 'login_user_fail_window_secs', label: 'Failed-password window (default 900s)' },
+    { key: 'voice_signal_window_secs', label: 'Voice signal window (default 10s)' },
+];
+const RT_COUNT_FIELDS = [
+    { key: 'ws_auth_max', label: 'WS auth attempts / IP / minute' },
+    { key: 'login_ip_max', label: 'Login attempts / IP / 5 min' },
+    { key: 'login_user_max', label: 'Login attempts / username / 5 min' },
+    { key: 'login_user_fail_max', label: 'Failed passwords / username / 15 min' },
+    { key: 'register_ip_max', label: 'Registrations / IP / 10 min' },
+    { key: 'kill_switch_ip_max', label: 'Kill-switch attempts / IP / 5 min' },
+    { key: 'kill_switch_user_max', label: 'Kill-switch attempts / account / 5 min' },
+    { key: 'login_2fa_ip_max', label: '2FA code attempts / IP / 5 min' },
+    { key: 'login_fail_notify_max', label: 'Failed-login notifications / account / 10 min' },
+    { key: 'auth_params_ip_max', label: 'auth-params fetches / IP / minute' },
+    { key: 'reauth_ip_max', label: 'Re-auth attempts / IP / 5 min' },
+    { key: 'reauth_user_max', label: 'Re-auth attempts / account / 5 min' },
+    { key: 'create_server_max', label: 'Server creations / account / hour' },
+    { key: 'admin_login_ip_max', label: 'Admin logins / IP / 5 min' },
+    { key: 'hmac_key_ip_max', label: 'hmac-key fetches / IP / minute' },
+    { key: 'client_config_ip_max', label: 'client-config fetches / IP / minute' },
+    { key: 'search_ip_max', label: 'Search requests / IP / minute' },
+    { key: 'friend_request_ip_max', label: 'Friend requests / IP / 10 min' },
+    { key: 'friend_request_user_max', label: 'Friend requests / account / 10 min' },
+    { key: 'register_user_max', label: 'Registrations / username / 5 min' },
+    { key: 'join_server_user_max', label: 'Server joins / account / 10 min' },
+    { key: 'voice_media_max', label: 'Voice media frames / account / 10 s' },
+    { key: 'voice_signal_max', label: 'Voice signal frames / account / 10 s' },
+    { key: 'login_nonce_max_per_user', label: 'Live login nonces / account' },
+];
+// Seconds + windows + counts all render as plain number inputs.
+const RT_GENERIC_FIELDS = RT_SECONDS_FIELDS.concat(RT_WINDOW_FIELDS, RT_COUNT_FIELDS);
+const RT_UNITS = ['B', 'KB', 'MB', 'GB'];
+
+function rtBytesToUnit(bytes) {
+    const b = Number(bytes) || 0;
+    if (b > 0 && b % (1024 * 1024 * 1024) === 0) return { value: b / (1024 * 1024 * 1024), unit: 'GB' };
+    if (b > 0 && b % (1024 * 1024) === 0) return { value: b / (1024 * 1024), unit: 'MB' };
+    if (b > 0 && b % 1024 === 0) return { value: b / 1024, unit: 'KB' };
+    return { value: b, unit: 'B' };
+}
+
+function rtUnitToBytes(value, unit) {
+    const factor = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 }[unit] || 1;
+    return Math.max(0, Math.round((Number(value) || 0) * factor));
+}
+
+function rtFieldHtml(field, kind) {
+    const label = '<label for="rt-f-' + field.key + '" style="display:block;margin-bottom:6px;color:var(--text-muted);font-size:13px">' +
+        escapeHtml(field.label) + ' <span id="rt-src-' + field.key + '" class="rt-source"></span></label>';
+    if (kind === 'size') {
+        return '<div>' + label +
+            '<div class="u-33fcd4c3" style="display:flex">' +
+            '<input type="number" id="rt-f-' + field.key + '" min="0" class="modal-input" style="flex:1;box-sizing:border-box;" />' +
+            '<select id="rt-u-' + field.key + '" class="modal-input" style="width:72px;">' +
+            RT_UNITS.map((u) => '<option value="' + u + '">' + u + '</option>').join('') + '</select></div></div>';
+    }
+    return '<div>' + label +
+        '<input type="number" id="rt-f-' + field.key + '" min="0" class="modal-input" style="width:100%;box-sizing:border-box;" /></div>';
+}
+
+function rtSectionHtml(title, fields, kind) {
+    return '<div class="u-b794d9f8" >' +
+        '<div class="u-d6be19aa" >' + escapeHtml(title) + '</div>' +
+        '<div class="u-1afe1b33" style="display:grid">' +
+        fields.map((f) => rtFieldHtml(f, kind)).join('') + '</div></div>';
+}
+
+(function rtBuildDynamicFields() {
+    const host = document.getElementById('rt-dynamic-fields');
+    if (!host) return;
+    host.innerHTML =
+        rtSectionHtml('WebSocket protection', RT_SIZE_FIELDS.slice(0, 3), 'size') +
+        rtSectionHtml('Request bodies', RT_SIZE_FIELDS.slice(3), 'size') +
+        rtSectionHtml('Icons & upload chunks', RT_MISC_SIZE_FIELDS, 'size') +
+        rtSectionHtml('Timeouts & session lifetimes', RT_SECONDS_FIELDS, 'count') +
+        rtSectionHtml('Auth rate limits', RT_COUNT_FIELDS, 'count') +
+        rtSectionHtml('Rate-limit windows', RT_WINDOW_FIELDS, 'count');
+})();
+
 async function loadRuntimeConfig() {
     try {
         const res = await fetch('/api/admin/runtime-config', { headers: { 'Authorization': 'Bearer ' + sessionStorage.getItem('admin_token') } });
@@ -1214,6 +1340,22 @@ async function loadRuntimeConfig() {
         document.getElementById('rt-src-file-size').textContent = '(' + (src.max_file_size_mb || 'db') + ')';
         const redactEl = document.getElementById('rt-redact-ips');
         if (redactEl) redactEl.checked = !!cfg.admin_audit_redact_ips;
+        // Finding 7 — schema-driven fields (sizes in KB/MB/GB, seconds, counts).
+        RT_SIZE_FIELDS.forEach((f) => {
+            const v = rtBytesToUnit(cfg[f.key]);
+            const input = document.getElementById('rt-f-' + f.key);
+            const unit = document.getElementById('rt-u-' + f.key);
+            if (input) input.value = v.value;
+            if (unit) unit.value = v.unit;
+        });
+        RT_GENERIC_FIELDS.forEach((f) => {
+            const input = document.getElementById('rt-f-' + f.key);
+            if (input) input.value = cfg[f.key] != null ? cfg[f.key] : 0;
+        });
+        RT_SIZE_FIELDS.concat(RT_MISC_SIZE_FIELDS, RT_GENERIC_FIELDS).forEach((f) => {
+            const badge = document.getElementById('rt-src-' + f.key);
+            if (badge) badge.textContent = '(' + ((src && src[f.key]) || 'default') + ')';
+        });
         setRtStatus('Loaded');
     } catch (e) {
         setRtStatus('Load failed: ' + e.message, true);
@@ -1236,6 +1378,16 @@ async function saveRuntimeConfig() {
         max_file_size_mb: parseInt(document.getElementById('rt-max-file-size-mb').value, 10) || 0,
         ...(redactEl ? { admin_audit_redact_ips: redactEl.checked } : {}),
     };
+    // Finding 7 — include every schema-driven limit (sizes converted to bytes).
+    RT_SIZE_FIELDS.concat(RT_MISC_SIZE_FIELDS).forEach((f) => {
+        const input = document.getElementById('rt-f-' + f.key);
+        const unit = document.getElementById('rt-u-' + f.key);
+        if (input) payload[f.key] = rtUnitToBytes(input.value, unit ? unit.value : 'B');
+    });
+    RT_GENERIC_FIELDS.forEach((f) => {
+        const input = document.getElementById('rt-f-' + f.key);
+        if (input) payload[f.key] = parseInt(input.value, 10) || 0;
+    });
     try {
         const res = await fetch('/api/admin/runtime-config', {
             method: 'PUT',
@@ -1305,14 +1457,14 @@ function rtTimeAgo(unixTs) {
 
 function renderUsageBucket(el, rows, limit, nameKey) {
     if (!rows || rows.length === 0) {
-        el.innerHTML = '<span style="color:var(--text-muted);opacity:.6">No active buckets</span>';
+        el.innerHTML = '<span class="u-8c82a048" >No active buckets</span>';
         return;
     }
     el.innerHTML = rows.map((r) => {
         const name = r[nameKey] || r.username || r.user_id || '?';
         const pct = limit > 0 ? Math.round((r.count / limit) * 100) : 100;
         const color = pct >= 90 ? '#f04747' : (pct >= 60 ? '#faa61a' : 'inherit');
-        return '<div style="display:flex;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid var(--border,#2a2a3a);">' +
+        return '<div class="u-f8294a14" style="display:flex">' +
             '<span title="' + escapeHtml(r.user_id || '') + '" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px;">' + escapeHtml(name) + '</span>' +
             '<span style="color:' + color + ';white-space:nowrap;">' + r.count + '/' + limit + ' · ' + r.window_remaining_s + 's</span></div>';
     }).join('');
@@ -1330,12 +1482,12 @@ async function loadRateLimitUsage() {
         renderUsageBucket(usersEl, data.users, data.users && data.users.length ? data.users[0].limit : 0, 'username');
         renderUsageBucket(ipsEl, data.ips, data.ips && data.ips.length ? data.ips[0].limit : 0, 'ip');
         if (!data.recent_429s || data.recent_429s.length === 0) {
-            hitsEl.innerHTML = '<span style="color:var(--text-muted);opacity:.6">No 429s in the last ' + data.window_seconds + 's window</span>';
+            hitsEl.innerHTML = '<span class="u-8c82a048" >No 429s in the last ' + data.window_seconds + 's window</span>';
         } else {
             hitsEl.innerHTML = data.recent_429s.map((h) =>
-                '<div style="display:flex;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid var(--border,#2a2a3a);">' +
-                '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px;">' + escapeHtml(h.username) + '</span>' +
-                '<span style="color:#8a8fa3;white-space:nowrap;">' + escapeHtml(h.ip) + ' · ' + rtTimeAgo(h.ts) + '</span></div>'
+                '<div class="u-f8294a14" style="display:flex">' +
+                '<span class="u-804e7a6f" >' + escapeHtml(h.username) + '</span>' +
+                '<span class="u-b3052253" >' + escapeHtml(h.ip) + ' · ' + rtTimeAgo(h.ts) + '</span></div>'
             ).join('');
         }
         if (updatedEl) updatedEl.textContent = 'updated ' + rtTimeAgo(data.last_updated);
@@ -1649,14 +1801,21 @@ async function doExport(password) {
             combined.set(new Uint8Array(data2), 1);
             finalBlob = new Blob([combined], { type: 'application/octet-stream' });
         }
-        const url = URL.createObjectURL(finalBlob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'e2e_chat_' + new Date().toISOString().slice(0, 10) + '.dbpack';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        const name = 'e2e_chat_' + new Date().toISOString().slice(0, 10) + '.dbpack';
+        // Inside a shell an <a download> writes nothing; go through the native
+        // save bridge when it is there (box-shell.js), else download plainly.
+        if (typeof window.saveBlobToDisk === 'function') {
+            window.saveBlobToDisk(finalBlob, name);
+        } else {
+            const url = URL.createObjectURL(finalBlob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
     } catch (err) {
         alert('Export failed: ' + err.message);
     } finally {
@@ -1929,7 +2088,7 @@ function showImportResults(data, allowImport, uploadsData) {
         const upOk = uploadsData.ok && missing === 0;
         summaryText += ' · Uploaded files: ' + (uploadsData.files || 0) + ' (' + formatBytes(uploadsData.bytes || 0) + ')' +
             (missing > 0 ? ' · ' + icon('warning') + ' ' + missing + ' file(s) have no DB row (would be swept)' : '');
-        if (!upOk) summary.style.color = '#faa61a';
+        if (!upOk) summary.style.color = '', summary.classList.remove('u-1d85e1b4', 'u-729d2fa4', 'u-a1b79af8', 'u-a86fac23'), summary.classList.add('u-a86fac23');
     }
     summary.textContent = summaryText;
     summary.style.color = (data.integrity_ok && (!uploadsData || (uploadsData.ok && (uploadsData.missing_rows || 0) === 0))) ? 'var(--text-primary)' : '#faa61a';
@@ -1959,7 +2118,7 @@ function showImportResults(data, allowImport, uploadsData) {
 
     // Each table row is clickable → preview its columns + rows.
     body.querySelectorAll('tr[data-import-preview]').forEach(tr => {
-        tr.style.cursor = 'pointer';
+        tr.classList.add('u-3b6a3a65');
         tr.title = 'Click to preview rows';
         tr.addEventListener('click', () => openImportPreview(tr.getAttribute('data-import-preview')));
     });
@@ -2008,7 +2167,7 @@ async function openImportPreview(table) {
                     const col = cols[i] || '';
                     const isId = /_id$|^id$|key|nonce|salt|token|hash|blob|payload|cipher/i.test(col);
                     const cls = isId ? 'id-cell' : 'blob-cell';
-                    const txt = v === null ? '<i style="color:#777">NULL</i>' : String(v);
+                    const txt = v === null ? '<i class="u-ac34f065" >NULL</i>' : String(v);
                     const long = txt.length > 60;
                     return '<td class="' + cls + '"' + (long ? ' title="' + escapeHtml(txt) + '"' : '') + '>' +
                         (long ? escapeHtml(truncate(txt, 60)) : escapeHtml(txt)) + '</td>';
@@ -2016,7 +2175,7 @@ async function openImportPreview(table) {
             ).join('');
         }
     } catch (err) {
-        if (bodyEl) bodyEl.innerHTML = '<tr><td class="empty-state" style="color:#ed4245">Failed: ' + escapeHtml(err.message) + '</td></tr>';
+        if (bodyEl) bodyEl.innerHTML = '<tr><td class="empty-state u-66b6af1c" >Failed: ' + escapeHtml(err.message) + '</td></tr>';
         if (subEl) subEl.textContent = '';
     }
 }
@@ -2032,7 +2191,7 @@ async function loadRawTables() {
         if (countEl) countEl.textContent = rows.length + ' tables';
         renderRawTablesList();
     } catch (err) {
-        if (listEl) listEl.innerHTML = '<span style="color:#ed4245">Failed to load tables: ' + escapeHtml(err.message) + '</span>';
+        if (listEl) listEl.innerHTML = '<span class="u-66b6af1c" >Failed to load tables: ' + escapeHtml(err.message) + '</span>';
     }
 }
 function renderRawTablesList() {
@@ -2043,8 +2202,8 @@ function renderRawTablesList() {
     const filtered = rows.filter(t => !q || t.name.toLowerCase().includes(q) || String(t.count).includes(q));
     listEl.innerHTML = filtered.map(t =>
         '<button type="button" class="tab-btn" data-raw-table="' + escapeHtml(t.name) + '" style="font-size:12px;padding:6px 12px;border:1px solid #444;">' +
-        escapeHtml(t.name) + ' <span style="color:#999">(' + t.count + ')</span></button>'
-    ).join('') || '<span style="color:var(--text-muted)">No tables match.</span>';
+        escapeHtml(t.name) + ' <span class="u-d9fe14b1" >(' + t.count + ')</span></button>'
+    ).join('') || '<span class="u-5872de20" >No tables match.</span>';
     listEl.querySelectorAll('[data-raw-table]').forEach(btn => {
         btn.addEventListener('click', () => openRawTable(btn.getAttribute('data-raw-table')));
     });
@@ -2073,7 +2232,7 @@ async function openRawTable(name) {
                     const col = cols[i] || '';
                     const isId = /_id$|^id$|key|nonce|salt|token|hash|blob|payload|cipher/i.test(col);
                     const cls = isId ? 'id-cell' : 'blob-cell';
-                    const txt = v === null ? '<i style="color:#777">NULL</i>' : String(v);
+                    const txt = v === null ? '<i class="u-ac34f065" >NULL</i>' : String(v);
                     const long = txt.length > 60;
                     return '<td class="' + cls + '"' + (long ? ' title="' + escapeHtml(txt) + '"' : '') + '>' +
                         (long ? escapeHtml(truncate(txt, 60)) : escapeHtml(txt)) + '</td>';
@@ -2081,7 +2240,7 @@ async function openRawTable(name) {
             ).join('');
         }
     } catch (err) {
-        if (bodyEl) bodyEl.innerHTML = '<tr><td class="empty-state" style="color:#ed4245">Failed: ' + escapeHtml(err.message) + '</td></tr>';
+        if (bodyEl) bodyEl.innerHTML = '<tr><td class="empty-state u-66b6af1c" >Failed: ' + escapeHtml(err.message) + '</td></tr>';
         if (countEl) countEl.textContent = '';
     }
 }
@@ -2104,3 +2263,14 @@ function renderAuditLog(rows) {
         'No admin actions logged yet');
     renderPaginationControls('audit-log');
 }
+
+// The search boxes used inline `oninput=` handlers (`searchTab('users')`, …).
+// script-src no longer allows 'unsafe-inline', which blocks inline handlers
+// outright, so wire the same events here. admin.js loads at the end of <body>,
+// so every input already exists.
+document.querySelectorAll('input[id^="search-"]').forEach(function (el) {
+    el.addEventListener('input', function () {
+        if (el.id === 'search-raw-tables') { filterRawTables(); return; }
+        searchTab(el.id.slice('search-'.length));
+    });
+});

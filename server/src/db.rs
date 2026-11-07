@@ -1383,6 +1383,47 @@ impl Database {
         let _ = conn.execute_batch(include_str!("../migrations/089_everyone_drop_invite.sql"));
         let _ = conn.execute_batch(include_str!("../migrations/090_key_blob_rev.sql"));
         let _ = conn.execute_batch(include_str!("../migrations/091_push_devices.sql"));
+        let _ = conn.execute_batch(include_str!("../migrations/092_user_icon_slots.sql"));
+        // Migration 093: separately encrypted 360x360 profile-picture thumbnail.
+        let _ = conn.execute_batch(include_str!("../migrations/093_profile_picture_thumb.sql"));
+        // Repair path: re-apply each ALTER on its own, because a multi-statement
+        // batch aborts at the first statement that already applied (058/059).
+        for col in [
+            "profile_picture_thumb_file_id TEXT",
+            "profile_picture_thumb_file_id_hash TEXT",
+            "encrypted_pic_thumb_key BLOB",
+            "pic_thumb_key_nonce BLOB",
+        ] {
+            let _ = conn.execute_batch(&format!("ALTER TABLE users ADD COLUMN {}", col));
+        }
+
+        // Migration 094 (F3): replay-resistant login. login_public_key holds the
+        // base64 Ed25519 public key derived by the client from the same secret
+        // as the login credential. Login accepts only a fresh server nonce +
+        // signature, so a captured credential can never be replayed. The key is
+        // required at registration and rotated on every password change.
+        let _ = conn.execute_batch("ALTER TABLE users ADD COLUMN login_public_key TEXT");
+
+        // Migration 095 (PQ): ML-KEM-768 identity public key (1184 bytes, FIPS
+        // 203) published by the client, used to hybridize the offline
+        // notification escrow. NULL until a client publishes one; while it is
+        // NULL the escrow stays on the v1 X25519-only path, so accounts that
+        // have not signed in since the upgrade keep working.
+        let _ = conn.execute_batch("ALTER TABLE users ADD COLUMN identity_pq_public_key BLOB");
+
+        // Migration 096 (B5 follow-up): scrub raw IPs from admin_audit rows
+        // written by older builds, before log_admin_action switched to
+        // server-keyed HMAC pseudonyms. Those rows still hold the client
+        // address verbatim; the audit log itself is worth keeping, the raw
+        // address is not. Anything that is not already a pseudonym (`h1_` +
+        // 32 hex chars) or the constant mask is rewritten to the mask — the
+        // log's display contract. Idempotent: scrubbed rows match no branch
+        // of the WHERE, so every boot is a no-op after the first.
+        let _ = conn.execute_batch(
+            "UPDATE admin_audit SET ip = '*.*.*.*' \
+             WHERE ip IS NOT NULL AND ip <> '*.*.*.*' \
+               AND ip NOT LIKE 'h1\\_%' ESCAPE '\\';",
+        );
 
         // Data migration: normalize legacy space-separated CURRENT_TIMESTAMP values
         // ("YYYY-MM-DD HH:MM:SS") to fixed-width RFC3339 ("YYYY-MM-DDTHH:MM:SS.000000Z")
@@ -1454,13 +1495,18 @@ impl Database {
 
     // --- Users ---
 
-    pub fn create_user(&self, username: &str, password_hash: &str, identity_public_key: Option<&[u8]>, friend_code_hash: Option<&str>, friend_code_hash_salt: Option<&str>, encrypted_friend_code: Option<&str>, friend_code_salt: Option<&str>, friend_code_nonce: Option<&str>, encrypted_hash_key: Option<&str>, hash_key_salt: Option<&str>, hash_key_nonce: Option<&str>) -> Result<User, String> {
+    /// `login_public_key` (F3): base64 Ed25519 public key derived by the client
+    /// from the same secret as the login credential. When present, /api/login
+    /// only accepts a nonce-bound signature made with the matching private key —
+    /// the transmitted credential can never be replayed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_user(&self, username: &str, password_hash: &str, identity_public_key: Option<&[u8]>, identity_pq_public_key: Option<&[u8]>, friend_code_hash: Option<&str>, friend_code_hash_salt: Option<&str>, encrypted_friend_code: Option<&str>, friend_code_salt: Option<&str>, friend_code_nonce: Option<&str>, encrypted_hash_key: Option<&str>, hash_key_salt: Option<&str>, hash_key_nonce: Option<&str>, login_public_key: Option<&str>) -> Result<User, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let id = Uuid::new_v4().to_string();
 
         conn.execute(
-            "INSERT INTO users (id, username, password_hash, identity_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![id, username, password_hash, identity_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce],
+            "INSERT INTO users (id, username, password_hash, identity_public_key, identity_pq_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![id, username, password_hash, identity_public_key, identity_pq_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key],
         )
         .map_err(|e| {
             if e.to_string().contains("UNIQUE") {
@@ -1572,6 +1618,44 @@ impl Database {
         conn.execute(
             "UPDATE users SET profile_updated_at = datetime('now') WHERE id = ?1",
             params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The 360x360 thumbnail belonging to the current profile picture:
+    /// (thumb_file_id, thumb_file_id_hash, encrypted_thumb_key, thumb_key_nonce).
+    /// All NULL for accounts that never uploaded one — clients then fall back to
+    /// the full-resolution file. Returns NULLs if migration 093 hasn't run yet.
+    pub fn get_profile_thumb(&self, id: &str) -> Result<(Option<String>, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let has_col: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'profile_picture_thumb_file_id'",
+                [],
+                |row| row.get::<_, i32>(0),
+            )
+            .map(|c| c > 0)
+            .unwrap_or(false);
+        if !has_col {
+            return Ok((None, None, None, None));
+        }
+        conn.query_row(
+            "SELECT profile_picture_thumb_file_id, profile_picture_thumb_file_id_hash,
+                    encrypted_pic_thumb_key, pic_thumb_key_nonce
+             FROM users WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| "User not found".to_string())
+    }
+
+    pub fn update_profile_thumb(&self, user_id: &str, file_id: Option<&str>, encrypted_key: Option<&[u8]>, key_nonce: Option<&[u8]>) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let hash = file_id.map(|fid| sha256_hex(fid));
+        conn.execute(
+            "UPDATE users SET profile_picture_thumb_file_id = ?1, profile_picture_thumb_file_id_hash = ?2, encrypted_pic_thumb_key = ?3, pic_thumb_key_nonce = ?4 WHERE id = ?5",
+            params![file_id, hash, encrypted_key, key_nonce, user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -1810,9 +1894,26 @@ impl Database {
     // This matches the notification sound pattern: data encrypted with identity key.
     // The server generates a fresh ephemeral key pair per notification.
 
+    /// Encapsulate a shared secret to a published ML-KEM-768 public key
+    /// (FIPS 203). Returns (ciphertext, shared_secret) — 1088 and 32 bytes.
+    fn ml_kem_encapsulate(pq_pub: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        use ml_kem::kem::Encapsulate;
+        use ml_kem::{EncapsulationKey, MlKem768};
+        let key_ref = <&ml_kem::Key<EncapsulationKey<MlKem768>>>::try_from(pq_pub)
+            .map_err(|_| "ML-KEM public key must be 1184 bytes".to_string())?;
+        let ek = EncapsulationKey::<MlKem768>::new(key_ref)
+            .map_err(|_| "Invalid ML-KEM public key".to_string())?;
+        let (ct, ss) = ek.encapsulate();
+        Ok((ct.as_slice().to_vec(), ss.as_slice().to_vec()))
+    }
+
     /// Encrypt a notification payload using ECDH + XChaCha20-Poly1305
     /// Returns "epk_b64:nonce_b64:ciphertext_b64" composite string
-    fn encrypt_notification_payload(payload: &str, identity_pub_key: &[u8]) -> Result<String, String> {
+    pub(crate) fn encrypt_notification_payload(
+        payload: &str,
+        identity_pub_key: &[u8],
+        identity_pq_pub_key: Option<&[u8]>,
+    ) -> Result<String, String> {
         // Generate ephemeral X25519 key pair
         let mut rng = OsRng;
         let ephemeral_secret = EphemeralSecret::random_from_rng(&mut rng);
@@ -1825,8 +1926,40 @@ impl Database {
         
         // ECDH: shared secret = ephemeral_private * user_public
         let shared_secret = ephemeral_secret.diffie_hellman(&user_pub);
+
+        // Hybrid v2 whenever the account has published an ML-KEM-768 identity
+        // key: encapsulate to it and bind both halves into the KDF. The KEM
+        // ciphertext travels inside the existing payload string, so no schema
+        // change was needed for the PQ half and v1 payloads stay readable.
+        let hybrid = identity_pq_pub_key.and_then(|pq| Self::ml_kem_encapsulate(pq).ok());
         
-        // Derive XChaCha20 key: SHA-256(shared_secret)
+        // v2 key: SHA-256(label || dh || ss || kem_ct || epk || recipient_pub)
+        // — the exact expression the client computes in
+        // E2ECrypto.decryptEscrowPayload, and the reason both halves are bound
+        // together (a mixed-and-matched KEM ciphertext fails the AEAD tag).
+        if let Some((kem_ct, ss)) = hybrid.as_ref() {
+            let mut hasher = Sha256::new();
+            hasher.update(b"e2e-escrow-v2|");
+            hasher.update(shared_secret.as_bytes());
+            hasher.update(ss);
+            hasher.update(kem_ct);
+            hasher.update(ephemeral_pub.as_bytes());
+            hasher.update(&user_pub_bytes);
+            let key_bytes = hasher.finalize();
+            let cipher = XChaCha20Poly1305::new(GenericArray::<u8, U32>::from_slice(&key_bytes));
+            let nonce_bytes = XChaCha20Poly1305::generate_nonce(&mut rng);
+            let ciphertext = cipher
+                .encrypt(&nonce_bytes, payload.as_bytes())
+                .map_err(|e| format!("XChaCha20Poly1305 encrypt failed: {:?}", e))?;
+            let epk_b64 = base64::engine::general_purpose::STANDARD.encode(ephemeral_pub.as_bytes());
+            let kem_b64 = base64::engine::general_purpose::STANDARD.encode(kem_ct);
+            let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce_bytes);
+            let ct_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+            return Ok(format!("v2:{}:{}:{}:{}", epk_b64, kem_b64, nonce_b64, ct_b64));
+        }
+
+        // v1 key: SHA-256(shared_secret) — unchanged for accounts that have not
+        // published a PQ key yet (their client would not be able to decrypt v2).
         let chacha_key_bytes = Sha256::digest(shared_secret.as_bytes());
         let chacha_key = GenericArray::<u8, U32>::from_slice(&chacha_key_bytes);
         let cipher = XChaCha20Poly1305::new(chacha_key);
@@ -1913,7 +2046,9 @@ impl Database {
         let identity_pub = self.get_identity_public_key(user_id)
             .map_err(|_| "User has no identity public key".to_string())?;
         
-        let encrypted_payload = Self::encrypt_notification_payload(payload, &identity_pub)?;
+        let identity_pq_pub = self.get_identity_pq_public_key(user_id).ok().flatten();
+        let encrypted_payload =
+            Self::encrypt_notification_payload(payload, &identity_pub, identity_pq_pub.as_deref())?;
         // B4: blind the notification_type column — the real type already rides
         // inside the encrypted payload (mention/reply/friend payloads carry
         // "type"; dm_new is wrapped with one at the save site), so the client
@@ -1935,7 +2070,8 @@ impl Database {
     pub fn encrypt_notification_for_user(&self, user_id: &str, payload: &str) -> Result<String, String> {
         let identity_pub = self.get_identity_public_key(user_id)
             .map_err(|_| "User has no identity public key".to_string())?;
-        Self::encrypt_notification_payload(payload, &identity_pub)
+        let identity_pq_pub = self.get_identity_pq_public_key(user_id).ok().flatten();
+        Self::encrypt_notification_payload(payload, &identity_pub, identity_pq_pub.as_deref())
     }
 
     pub fn get_and_delete_pending_notifications(&self, user_id: &str) -> Result<Vec<(String, String)>, String> {
@@ -2462,71 +2598,17 @@ impl Database {
         Ok(members)
     }
 
-    pub fn kick_member(&self, server_id: &str, target_user_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM server_members WHERE server_id = ?1 AND user_id = ?2 AND role != 'owner'",
-            params![server_id, target_user_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM server_keys WHERE server_id = ?1 AND user_id = ?2",
-            params![server_id, target_user_id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn leave_server(&self, server_id: &str, user_id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let is_owner = Self::is_server_owner_c(&conn, user_id, server_id)?;
-
-        if is_owner {
-            // Owner leaving: delete the entire server and everything in it.
-            // messages/dm-ish rows cascade their reactions/votes/acks/pins/
-            // search tokens via message_id FKs; voice_sessions cascade their
-            // participants via channel_id. Tables with NO FK to servers need
-            // explicit cleanup: conversation_profile_data (keyed by server id),
-            // pending_events (server_id is a plain column) and voice_sanctions.
-            conn.execute("DELETE FROM server_keys WHERE server_id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
-                params![server_id],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM server_members WHERE server_id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM server_bans WHERE server_id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM voice_sanctions WHERE server_id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM pending_events WHERE server_id = ?1",
-                params![server_id],
-            )
-            .map_err(|e| e.to_string())?;
-            // Per-server profile snapshots must be removed BEFORE channels are
-            // deleted (the channel-scoped rows match by channel id).
-            conn.execute(
-                "DELETE FROM conversation_profile_data WHERE conversation_type = 'channel' AND (conversation_id = ?1 OR conversation_id IN (SELECT id FROM channels WHERE server_id = ?1))",
-                params![server_id],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM channels WHERE server_id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM servers WHERE id = ?1", params![server_id])
-                .map_err(|e| e.to_string())?;
-            return Ok(true); // true = server was deleted
-        }
-
-        // Non-owner leaving: delete their messages in the server, then remove
-        // membership. Message rows cascade their OWN reactions/votes/acks/pins
-        // via message_id FKs, but the leaver's rows on OTHER members' messages
-        // (and every other user-scoped row in this server) must be wiped too so
-        // no member can still see any trace of them: reactions, poll votes, read
-        // acks, pins, per-server profile snapshots, voice state + sanctions, and
-        // pending events about them.
+    /// Delete every server-scoped trace of a member: their messages (which
+    /// cascade their OWN reactions/votes/acks/pins via message_id FKs), their
+    /// rows on OTHER members' messages, per-server profile snapshots, voice
+    /// state and sanctions, pending events about them, and finally the
+    /// membership and key rows.
+    ///
+    /// Shared by leave, kick and ban so all three leave the same clean slate —
+    /// a kicked or banned member must not linger in a server's history any more
+    /// than one who left. (Before this, only leave purged; kick and ban left the
+    /// messages, reactions and votes behind.)
+    fn purge_server_member_data(conn: &Connection, server_id: &str, user_id: &str) -> Result<(), String> {
         conn.execute(
             "DELETE FROM messages WHERE sender_id = ?1 AND channel_id IN (SELECT id FROM channels WHERE server_id = ?2)",
             params![user_id, server_id],
@@ -2573,7 +2655,7 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
-            "DELETE FROM server_members WHERE server_id = ?1 AND user_id = ?2",
+            "DELETE FROM server_members WHERE server_id = ?1 AND user_id = ?2 AND role != 'owner'",
             params![server_id, user_id],
         )
         .map_err(|e| e.to_string())?;
@@ -2582,23 +2664,49 @@ impl Database {
             params![server_id, user_id],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn kick_member(&self, server_id: &str, target_user_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // Kick == leave minus the choice: wipe everything the member left in the
+        // server, then drop the membership (the shared helper does both).
+        Self::purge_server_member_data(&conn, server_id, target_user_id)
+    }
+
+    pub fn leave_server(&self, server_id: &str, user_id: &str) -> Result<bool, String> {
+        // The owner check needs the lock, but the deletion below takes it again,
+        // so it runs in its own scope (see delete_server_inner).
+        let is_owner = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            Self::is_server_owner_c(&conn, user_id, server_id)?
+        };
+
+        if is_owner {
+            // Owner leaving: delete the entire server and everything in it —
+            // one shared path with the admin delete and account deletion, so a
+            // server can never be half-deleted again. Messages cascade their
+            // reactions/votes/acks/pins/search tokens via message_id FKs; the
+            // tables with NO FK to servers (files on disk, voice state,
+            // per-conversation profiles, pending events) are handled there.
+            self.delete_server_inner(server_id)?;
+            return Ok(true); // true = server was deleted
+        }
+
+        // Non-owner leaving: wipe every server-scoped trace of them, exactly as
+        // kick and ban now do, then drop the membership (the shared helper does
+        // all of it).
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::purge_server_member_data(&conn, server_id, user_id)?;
         Ok(false) // false = only member removed
     }
 
     pub fn ban_member(&self, server_id: &str, target_user_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        // Remove from server_keys
-        conn.execute(
-            "DELETE FROM server_keys WHERE server_id = ?1 AND user_id = ?2",
-            params![server_id, target_user_id],
-        )
-        .map_err(|e| e.to_string())?;
-        // Remove from server_members
-        conn.execute(
-            "DELETE FROM server_members WHERE server_id = ?1 AND user_id = ?2 AND role != 'owner'",
-            params![server_id, target_user_id],
-        )
-        .map_err(|e| e.to_string())?;
+        // Ban purges exactly like leave/kick (messages, reactions, votes, pins,
+        // profile snapshots, voice state, pending events, membership + keys),
+        // then records the ban so they cannot rejoin.
+        Self::purge_server_member_data(&conn, server_id, target_user_id)?;
         // Add to server_bans (INSERT OR IGNORE if already banned)
         conn.execute(
             "INSERT OR IGNORE INTO server_bans (server_id, user_id) VALUES (?1, ?2)",
@@ -2649,16 +2757,11 @@ impl Database {
         Ok(bans)
     }
 
-    /// Delete a channel. Permission (MANAGE_CHANNELS) is enforced by the caller.
+    /// Delete a channel and everything inside it (messages, their attachments,
+    /// per-channel profiles, voice sessions). Permission (MANAGE_CHANNELS) is
+    /// enforced by the caller.
     pub fn delete_channel_by_owner(&self, channel_id: &str, _user_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM messages WHERE channel_id = ?1", params![channel_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM role_overwrites WHERE target_type = 'channel' AND target_id = ?1", params![channel_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.delete_channel_inner(channel_id)
     }
 
     // --- Channels ---
@@ -3145,6 +3248,31 @@ impl Database {
         .map_err(|_| "User not found or no public key".to_string())
     }
 
+    /// Published ML-KEM-768 identity key (1184 bytes). Ok(None) when the
+    /// account has never published one — the escrow then uses the v1 path.
+    pub fn get_identity_pq_public_key(&self, user_id: &str) -> Result<Option<Vec<u8>>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT identity_pq_public_key FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Store/replace the published ML-KEM-768 identity key (idempotent; clients
+    /// derive it deterministically from their identity private key, so every
+    /// device of one account publishes the same bytes).
+    pub fn set_identity_pq_public_key(&self, user_id: &str, key: &[u8]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET identity_pq_public_key = ?1 WHERE id = ?2",
+            params![key, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn update_identity_public_key(&self, user_id: &str, key: &[u8]) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -3319,7 +3447,7 @@ impl Database {
         encrypted_blob: Option<&str>,
         blob_salt: Option<&str>,
         blob_nonce: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<i64, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         // All writes land in ONE transaction: a partial password change (new
         // hash stored but blobs still wrapped with the old password) would
@@ -3364,7 +3492,37 @@ impl Database {
 
         if let (Some(b), Some(s), Some(n)) = (encrypted_blob, blob_salt, blob_nonce) {
             upsert_user_key_blob(&tx, user_id, b, s, n)?;
+            // The change is a NEW authoritative revision of the blob: it is
+            // wrapped with the new password, so it has to be newer than every
+            // save composed under the old one. Bump `rev` here, in the same
+            // transaction — otherwise the revision still matches what a
+            // client had in hand, and a save that was already in flight
+            // (built from the OLD password) was accepted a moment later and
+            // silently replaced this blob with an unopenable one; every other
+            // device then pulled a blob the new password could not decrypt.
+            if key_blob_has_column(&tx, "rev") {
+                tx.execute(
+                    "UPDATE user_key_blobs SET rev = COALESCE(rev, 0) + 1 WHERE user_id = ?1",
+                    params![user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
+        // Hand the resulting revision back to the caller: the client's blob
+        // mirror should continue from the authoritative copy instead of
+        // retrying on the revision it had before the change (which now 409s).
+        let new_rev: i64 = if key_blob_has_column(&tx, "rev") {
+            tx.query_row(
+                "SELECT COALESCE(rev, 0) FROM user_key_blobs WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0)
+        } else {
+            0
+        };
         // A password change revokes EVERY other signed-in session in the same
         // transaction: the new password may be required to re-enter, so old
         // sessions must not keep running. The current device (keep_session_id)
@@ -3375,7 +3533,8 @@ impl Database {
             params![user_id, keep_session_id],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(new_rev)
     }
 
     pub fn get_user_key_blob(&self, user_id: &str) -> Result<Option<(String, String, String, bool, Option<String>, i64)>, String> {
@@ -4322,17 +4481,15 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        // Also delete any DM channel between these two users (including any
-        // DM-call waiting row — the call can't linger after unfriending).
+        // Also delete any DM channel between these two users — the whole
+        // conversation: messages, members, the channel row, the call-waiting
+        // row, every per-conversation profile row, and (below, once the lock is
+        // released) the attachments those messages carried. NOTE the files here
+        // can belong to EITHER user, which is why unfriending must shred them
+        // explicitly instead of relying on one uploader's cleanup.
+        let mut dm_refs: Vec<String> = Vec::new();
         if let Ok(Some(dm_id)) = Self::find_dm_channel_c(&conn, user_id, other_user_id) {
-            conn.execute("DELETE FROM dm_messages WHERE dm_channel_id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM dm_members WHERE dm_channel_id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM dm_channels WHERE id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM dm_call_waiting WHERE dm_channel_id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
+            dm_refs = Self::delete_dm_channel_rows_c(&conn, &dm_id)?;
         }
 
         // Also delete any pending friend requests between them
@@ -4342,6 +4499,8 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
+        drop(conn);
+        self.shred_file_refs(&dm_refs);
         Ok(())
     }
 
@@ -4756,35 +4915,31 @@ impl Database {
     }
 
     fn delete_message_inner(&self, message_id: &str, requiring_sender: Option<&str>) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let existing: (String, Option<String>) = conn
-            .query_row(
-                "SELECT sender_id, file_id FROM messages WHERE id = ?1",
-                params![message_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .map_err(|_| "Message not found".to_string())?;
-        if let Some(sender_id) = requiring_sender {
-            if existing.0 != sender_id {
-                return Err("Not authorized to delete this message".to_string());
-            }
-        }
-        // Save the file_id_hash before deleting the message row
-        let file_id_hash = existing.1.clone();
-        conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])
-            .map_err(|e| e.to_string())?;
-        // Clean up associated file if present — resolve hash to actual file_id from files table
-        if let Some(hash) = file_id_hash {
-            if let Ok(fid) = self.get_file_id_by_hash_from_files(&hash) {
-                if let Ok(info) = self.delete_file_record(&fid) {
-                    let dir = format!("{}/{}", self.upload_dir, fid);
-                    for i in 0..info.chunk_count {
-                        let chunk_path = format!("{}/{}.enc", dir, i);
-                        let _ = std::fs::remove_file(&chunk_path);
-                    }
-                    let _ = std::fs::remove_dir(&dir);
+        // Scope the lock: the file cleanup below re-takes it (through
+        // get_file_id_by_hash_from_files / delete_file_record), and holding the
+        // guard across those calls deadlocked the whole server — every other DB
+        // operation, from every connection, blocked behind this mutex forever.
+        let file_id_ref = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let existing: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT sender_id, file_id FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(|_| "Message not found".to_string())?;
+            if let Some(sender_id) = requiring_sender {
+                if existing.0 != sender_id {
+                    return Err("Not authorized to delete this message".to_string());
                 }
             }
+            conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])
+                .map_err(|e| e.to_string())?;
+            existing.1
+        };
+        // Clean up the attached file (record + on-disk chunks) if there was one.
+        if let Some(file_ref) = file_id_ref {
+            self.shred_file_ref(&file_ref);
         }
         Ok(())
     }
@@ -4848,33 +5003,26 @@ impl Database {
     }
 
     pub fn delete_dm_message(&self, message_id: &str, sender_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let existing: (String, Option<String>) = conn
-            .query_row(
-                "SELECT sender_id, file_id FROM dm_messages WHERE id = ?1",
-                params![message_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .map_err(|_| "Message not found".to_string())?;
-        if existing.0 != sender_id {
-            return Err("Not authorized to delete this message".to_string());
-        }
-        // Save the file_id_hash before deleting the message row
-        let file_id_hash = existing.1.clone();
-        conn.execute("DELETE FROM dm_messages WHERE id = ?1", params![message_id])
-            .map_err(|e| e.to_string())?;
-        // Clean up associated file if present — resolve hash to actual file_id from files table
-        if let Some(hash) = file_id_hash {
-            if let Ok(fid) = self.get_file_id_by_hash_from_files(&hash) {
-                if let Ok(info) = self.delete_file_record(&fid) {
-                    let dir = format!("{}/{}", self.upload_dir, fid);
-                    for i in 0..info.chunk_count {
-                        let chunk_path = format!("{}/{}.enc", dir, i);
-                        let _ = std::fs::remove_file(&chunk_path);
-                    }
-                    let _ = std::fs::remove_dir(&dir);
-                }
+        // Same lock discipline as delete_message_inner: the guard is dropped
+        // before the attached file is shredded, or this deadlocks.
+        let file_id_ref = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let existing: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT sender_id, file_id FROM dm_messages WHERE id = ?1",
+                    params![message_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(|_| "Message not found".to_string())?;
+            if existing.0 != sender_id {
+                return Err("Not authorized to delete this message".to_string());
             }
+            conn.execute("DELETE FROM dm_messages WHERE id = ?1", params![message_id])
+                .map_err(|e| e.to_string())?;
+            existing.1
+        };
+        if let Some(file_ref) = file_id_ref {
+            self.shred_file_ref(&file_ref);
         }
         Ok(())
     }
@@ -4882,16 +5030,252 @@ impl Database {
     /// Delete a file record + its chunks on disk from a stored file_id_hash.
     /// Shared by normal message deletion and disappearing-message shredding.
     fn shred_file_by_hash(&self, file_id_hash: &str) {
-        if let Ok(fid) = self.get_file_id_by_hash_from_files(file_id_hash) {
-            if let Ok(info) = self.delete_file_record(&fid) {
-                let dir = format!("{}/{}", self.upload_dir, fid);
-                for i in 0..info.chunk_count {
-                    let chunk_path = format!("{}/{}.enc", dir, i);
-                    let _ = std::fs::remove_file(&chunk_path);
-                }
-                let _ = std::fs::remove_dir(&dir);
+        self.shred_file_ref(file_id_hash);
+    }
+
+    /// Delete ONE file — looked up by file id or by its blind hash — and drop
+    /// its whole on-disk chunk directory.
+    ///
+    /// MUST be called with the connection lock RELEASED: it takes the lock
+    /// itself through `delete_file_record`, and calling a second locking method
+    /// while holding `self.conn` deadlocks the server (std::sync::Mutex is not
+    /// reentrant, and the whole database is one mutex). That is exactly what
+    /// used to happen when an attachment's message was deleted.
+    fn shred_file_ref(&self, file_ref: &str) {
+        if file_ref.is_empty() { return; }
+        if let Ok(fid) = self.get_file_id_by_hash_from_files(file_ref) {
+            if let Ok(_info) = self.delete_file_record(&fid) {
+                // remove_dir_all, never remove_dir: a cancelled or crashed
+                // upload can leave chunk files the row never counted, and
+                // remove_dir then fails on the non-empty directory and the
+                // ciphertext leaks on disk forever.
+                let _ = std::fs::remove_dir_all(format!("{}/{}", self.upload_dir, fid));
             }
         }
+    }
+
+    /// Shred a batch of file references (ids or blind hashes), each once.
+    /// Every recursive delete funnels through here so an attachment can never
+    /// outlive the message, channel, server or account that owned it.
+    fn shred_file_refs(&self, refs: &[String]) {
+        let mut seen = std::collections::HashSet::new();
+        for r in refs {
+            if !seen.insert(r.as_str()) { continue; }
+            self.shred_file_ref(r);
+        }
+    }
+
+    /// Every file reference owned by ONE channel: the attachments of its
+    /// messages plus the per-conversation profile pictures/banners stored by
+    /// any member for it. Must run BEFORE the rows are deleted. `conn` is
+    /// already locked by the caller (the `_c` convention in this file).
+    fn file_refs_for_channel_c(conn: &Connection, channel_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT file_id FROM messages WHERE channel_id = ?1 AND file_id IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![channel_id], |row| row.get::<_, String>(0)) {
+                for r in rows.flatten() { out.push(r); }
+            }
+        }
+        Self::push_profile_file_refs_c(conn, "channel", channel_id, &mut out);
+        out
+    }
+
+    /// Same, for one DM conversation.
+    fn file_refs_for_dm_c(conn: &Connection, dm_channel_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT file_id FROM dm_messages WHERE dm_channel_id = ?1 AND file_id IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![dm_channel_id], |row| row.get::<_, String>(0)) {
+                for r in rows.flatten() { out.push(r); }
+            }
+        }
+        Self::push_profile_file_refs_c(conn, "dm", dm_channel_id, &mut out);
+        out
+    }
+
+    /// Same, for a whole server: every message attachment in every channel, the
+    /// per-conversation profiles held for the server and its channels (by any
+    /// member — the conversation is about to stop existing), and the server's
+    /// own picture.
+    fn file_refs_for_server_c(conn: &Connection, server_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT m.file_id FROM messages m
+             WHERE m.file_id IS NOT NULL
+               AND m.channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![server_id], |row| row.get::<_, String>(0)) {
+                for r in rows.flatten() { out.push(r); }
+            }
+        }
+        Self::push_profile_file_refs_c(conn, "server", server_id, &mut out);
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT cpd.profile_picture_file_id, cpd.profile_banner_file_id
+               FROM conversation_profile_data cpd
+              WHERE cpd.conversation_type = 'channel'
+                AND cpd.conversation_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![server_id], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            }) {
+                for (pic, banner) in rows.flatten() {
+                    if let Some(p) = pic { out.push(p); }
+                    if let Some(b) = banner { out.push(b); }
+                }
+            }
+        }
+        if let Ok(pic) = conn.query_row(
+            "SELECT server_picture_file_id FROM servers WHERE id = ?1",
+            params![server_id],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            if let Some(p) = pic { out.push(p); }
+        }
+        out
+    }
+
+    /// Append the profile picture/banner file references held for one
+    /// conversation (any member's row).
+    fn push_profile_file_refs_c(conn: &Connection, conv_type: &str, conv_id: &str, out: &mut Vec<String>) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT profile_picture_file_id, profile_banner_file_id FROM conversation_profile_data
+              WHERE conversation_type = ?1 AND conversation_id = ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![conv_type, conv_id], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            }) {
+                for (pic, banner) in rows.flatten() {
+                    if let Some(p) = pic { out.push(p); }
+                    if let Some(b) = banner { out.push(b); }
+                }
+            }
+        }
+    }
+
+    /// Delete one DM conversation completely: messages (their reactions, votes,
+    /// acks, pins and search tokens cascade on message_id), members, the channel
+    /// row itself, the call-waiting row and every per-conversation profile row.
+    /// Returns the file references the caller must shred. Caller holds the lock.
+    fn delete_dm_channel_rows_c(conn: &Connection, dm_channel_id: &str) -> Result<Vec<String>, String> {
+        let refs = Self::file_refs_for_dm_c(conn, dm_channel_id);
+        conn.execute("DELETE FROM dm_messages WHERE dm_channel_id = ?1", params![dm_channel_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM dm_members WHERE dm_channel_id = ?1", params![dm_channel_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM dm_channels WHERE id = ?1", params![dm_channel_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM dm_call_waiting WHERE dm_channel_id = ?1", params![dm_channel_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM conversation_profile_data WHERE conversation_type = 'dm' AND conversation_id = ?1",
+            params![dm_channel_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(refs)
+    }
+
+    /// Delete every row that makes up one server, in an FK-safe order, and
+    /// return the file references to shred. Caller holds the lock.
+    ///
+    /// Tables with no FK to `servers` need explicit cleanup — this is the list
+    /// that used to be missing from the admin path: voice_sessions.channel_id and
+    /// voice_sanctions and pending_events carry the server id as a plain column
+    /// (so voice_participants never cascaded either), and
+    /// conversation_profile_data is keyed by conversation id.
+    fn delete_server_rows_c(conn: &Connection, server_id: &str) -> Result<Vec<String>, String> {
+        let refs = Self::file_refs_for_server_c(conn, server_id);
+        let m = |e: rusqlite::Error| e.to_string();
+        conn.execute("DELETE FROM server_keys WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM server_members WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM server_bans WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM voice_sanctions WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM pending_events WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM soundboard_mutes WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM soundboard_user_disabled WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute(
+            "DELETE FROM conversation_profile_data WHERE conversation_type = 'server' AND conversation_id = ?1",
+            params![server_id],
+        ).map_err(m)?;
+        // Older clients stored the server-level profile snapshot with
+        // conversation_type='channel' and the SERVER id as the conversation id,
+        // so filter by id as well — a row keyed to a dead server must never
+        // survive, whatever its type claims.
+        conn.execute(
+            "DELETE FROM conversation_profile_data WHERE conversation_id = ?1",
+            params![server_id],
+        ).map_err(m)?;
+        conn.execute(
+            "DELETE FROM conversation_profile_data WHERE conversation_type = 'channel'
+               AND conversation_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+            params![server_id],
+        ).map_err(m)?;
+        conn.execute(
+            "DELETE FROM voice_participants WHERE voice_session_id IN (
+                 SELECT id FROM voice_sessions WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1))",
+            params![server_id],
+        ).map_err(m)?;
+        conn.execute(
+            "DELETE FROM voice_sessions WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+            params![server_id],
+        ).map_err(m)?;
+        // role_overwrites.target_id is a plain column (channel or category id).
+        conn.execute(
+            "DELETE FROM role_overwrites WHERE target_id IN (
+                 SELECT id FROM channels WHERE server_id = ?1
+                 UNION SELECT id FROM channel_categories WHERE server_id = ?1)",
+            params![server_id],
+        ).map_err(m)?;
+        conn.execute(
+            "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+            params![server_id],
+        ).map_err(m)?;
+        conn.execute("DELETE FROM channels WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM channel_categories WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM server_roles WHERE server_id = ?1", params![server_id]).map_err(m)?;
+        conn.execute("DELETE FROM servers WHERE id = ?1", params![server_id]).map_err(m)?;
+        Ok(refs)
+    }
+
+    /// Delete a whole server (owner leaving, admin delete, account deletion).
+    /// Must be called WITHOUT the lock held.
+    fn delete_server_inner(&self, server_id: &str) -> Result<(), String> {
+        let refs = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            Self::delete_server_rows_c(&conn, server_id)?
+        };
+        self.shred_file_refs(&refs);
+        Ok(())
+    }
+
+    /// Delete a channel and everything that ever lived inside it. Must be
+    /// called WITHOUT the lock held.
+    fn delete_channel_inner(&self, channel_id: &str) -> Result<(), String> {
+        let refs = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let m = |e: rusqlite::Error| e.to_string();
+            let refs = Self::file_refs_for_channel_c(&conn, channel_id);
+            conn.execute(
+                "DELETE FROM conversation_profile_data WHERE conversation_type = 'channel' AND conversation_id = ?1",
+                params![channel_id],
+            ).map_err(m)?;
+            conn.execute(
+                "DELETE FROM voice_participants WHERE voice_session_id IN (SELECT id FROM voice_sessions WHERE channel_id = ?1)",
+                params![channel_id],
+            ).map_err(m)?;
+            conn.execute("DELETE FROM voice_sessions WHERE channel_id = ?1", params![channel_id]).map_err(m)?;
+            conn.execute(
+                "DELETE FROM role_overwrites WHERE target_type = 'channel' AND target_id = ?1",
+                params![channel_id],
+            ).map_err(m)?;
+            conn.execute("DELETE FROM messages WHERE channel_id = ?1", params![channel_id]).map_err(m)?;
+            conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id]).map_err(m)?;
+            refs
+        };
+        self.shred_file_refs(&refs);
+        Ok(())
     }
 
     // --- Disappearing messages (server-enforced TTL + shredding) ---
@@ -6817,48 +7201,41 @@ impl Database {
         }))
     }
 
+    /// Admin delete of one server: identical to an owner leaving — the same
+    /// shared path, so the admin route can no longer leave half the data behind.
     pub fn delete_server_admin(&self, server_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM server_keys WHERE server_id = ?1", params![server_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
-            params![server_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM channels WHERE server_id = ?1", params![server_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM server_members WHERE server_id = ?1",
-            params![server_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM servers WHERE id = ?1", params![server_id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.delete_server_inner(server_id)
     }
 
+    /// Admin delete of one channel: same shared path as the owner delete.
     pub fn delete_channel_admin(&self, channel_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM messages WHERE channel_id = ?1",
-            params![channel_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM role_overwrites WHERE target_type = 'channel' AND target_id = ?1",
-            params![channel_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.delete_channel_inner(channel_id)
     }
 
     /// Deletes every trace of the user and returns the list of their file ids
     /// so the caller can remove the on-disk chunk dirs (uploads/{file_id}).
+    ///
+    /// Three passes, in this order: drop every row (delete_user_rows), delete
+    /// the user's own chunk directories (their `files` rows are already gone,
+    /// so nothing else could resolve them), then shred the files the deleted
+    /// conversations referenced — including files uploaded by OTHER users, which
+    /// no uploader-scoped cleanup would ever have collected (a DM partner's
+    /// pictures, another member's attachment in a server this user owned).
     pub fn delete_user(&self, user_id: &str) -> Result<Vec<String>, String> {
+        let (user_file_ids, file_refs) = self.delete_user_rows(user_id)?;
+        for fid in &user_file_ids {
+            let _ = std::fs::remove_dir_all(format!("{}/{}", self.upload_dir, fid));
+        }
+        self.shred_file_refs(&file_refs);
+        Ok(user_file_ids)
+    }
+
+    /// Every row-level deletion of an account (no disk work, no second lock).
+    /// Returns (the user's own file ids, every other file reference that must
+    /// be shredded).
+    fn delete_user_rows(&self, user_id: &str) -> Result<(Vec<String>, Vec<String>), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut file_refs: Vec<String> = Vec::new();
 
         // 0. Collect the user's file ids BEFORE deleting the rows so the caller
         //    can clean up the on-disk chunks (uploads/{file_id}/).
@@ -6891,21 +7268,9 @@ impl Database {
             rows
         };
         for sid in &owned_server_ids {
-            conn.execute("DELETE FROM server_keys WHERE server_id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
-                params![sid],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM server_members WHERE server_id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM channels WHERE server_id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM server_bans WHERE server_id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM servers WHERE id = ?1", params![sid])
-                .map_err(|e| e.to_string())?;
+            // Same shared server deletion the owner-leave and admin paths use,
+            // so an account deletion removes exactly as much as leaving does.
+            file_refs.extend(Self::delete_server_rows_c(&conn, sid)?);
         }
 
         // 3. Clean up remaining memberships and keys in other servers
@@ -6915,7 +7280,11 @@ impl Database {
             .map_err(|e| e.to_string())?;
         // Legacy delete removed
 
-        // 4a. Clean up DM channels where user is a member (removes dm_messages, dm_keys, dm_members via CASCADE)
+        // 4a. Delete every DM conversation the user was part of — messages,
+        //     members, keys, pins, call-waiting and per-conversation profiles —
+        //     and collect the attachments of BOTH sides for shredding (the other
+        //     user's files would otherwise stay on disk with no conversation left
+        //     to reach them).
         let dm_channel_ids: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT dm_channel_id FROM dm_members WHERE user_id = ?1")
@@ -6928,12 +7297,7 @@ impl Database {
             rows
         };
         for dm_id in &dm_channel_ids {
-            conn.execute("DELETE FROM dm_messages WHERE dm_channel_id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM dm_members WHERE dm_channel_id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM dm_channels WHERE id = ?1", params![dm_id])
-                .map_err(|e| e.to_string())?;
+            file_refs.extend(Self::delete_dm_channel_rows_c(&conn, dm_id)?);
         }
 
         // 4b. Clean up DM + friend data. dm_messages/dm_members cascade on user delete,
@@ -7004,6 +7368,16 @@ impl Database {
         conn.execute("DELETE FROM shared_profile_data_keys WHERE owner_user_id = ?1", params![user_id])
             .map_err(|e| e.to_string())?;
 
+        // 4h2. Custom CSS + custom icon slots (migration 067 / 092).
+        conn.execute("DELETE FROM user_css_slots WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM user_css_prefs WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM user_icon_slots WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM user_icon_prefs WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+
         // 4i. Notifications, pending events, pins, sounds.
         conn.execute("DELETE FROM pending_notifications WHERE user_id = ?1", params![user_id])
             .map_err(|e| e.to_string())?;
@@ -7033,7 +7407,7 @@ impl Database {
         // 5. Delete the user
         conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])
             .map_err(|e| e.to_string())?;
-        Ok(user_file_ids)
+        Ok((user_file_ids, file_refs))
     }
 
     // --- Files (Phase 5) ---
@@ -7065,6 +7439,52 @@ impl Database {
         // Returns the deleted file info so caller can clean up chunks
         let info = self.get_file_info(file_id)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])
+            .map_err(|e| e.to_string())?;
+        Ok(info)
+    }
+
+    /// Is this file already referenced by a channel or DM message? `file_ref`
+    /// may be the file id or its blind hash (both are how messages store it).
+    pub fn is_file_referenced(&self, file_ref: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages WHERE file_id = ?1)
+                      + (SELECT COUNT(*) FROM dm_messages WHERE file_id = ?1)",
+                params![file_ref],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count > 0)
+    }
+
+    /// Abort a cancelled upload: drop the file record the caller owns, but only
+    /// while nothing references it yet. Returns the record so the caller can
+    /// delete the chunk directory on disk.
+    ///
+    /// A file that a message already points at is NOT cancellable — that is a
+    /// sent attachment, and removing it is the message's job (or the channel's,
+    /// server's or account's recursive delete). This is what makes the client's
+    /// Cancel button real instead of cosmetic: whatever chunks reached the
+    /// server before the user gave up are thrown away here.
+    pub fn cancel_file_upload(&self, file_id: &str, uploader_id: &str) -> Result<FileRecord, String> {
+        let info = self.get_file_info(file_id)?;
+        if info.uploader_id != uploader_id {
+            return Err("Not your file".to_string());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let referenced: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages WHERE file_id = ?1 OR file_id = ?2)
+                      + (SELECT COUNT(*) FROM dm_messages WHERE file_id = ?1 OR file_id = ?2)",
+                params![file_id, sha256_hex(file_id)],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if referenced > 0 {
+            return Err("File is attached to a message".to_string());
+        }
         conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])
             .map_err(|e| e.to_string())?;
         Ok(info)
@@ -7118,13 +7538,25 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
-    /// H3: replace the stored password verifier (used by the self-healing
-    /// upgrade when a legacy bare client-hash credential verifies successfully).
-    pub fn update_password_hash(&self, user_id: &str, new_hash: &str) -> Result<(), String> {
+    /// F3: the account's Ed25519 login public key (base64). Registration and
+    /// password change both require one, so a NULL here is a dead account:
+    /// /api/login accepts nothing else.
+    pub fn get_login_public_key(&self, username: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT login_public_key FROM users WHERE username = ?1",
+            params![username],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(|_| "User not found".to_string())
+    }
+
+    /// F3: store the account's login public key (registration + password change).
+    pub fn set_login_public_key(&self, user_id: &str, public_key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-            params![new_hash, user_id],
+            "UPDATE users SET login_public_key = ?1 WHERE id = ?2",
+            params![public_key, user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -7159,13 +7591,27 @@ impl Database {
         match result {
             Ok(fid) => Ok(fid),
             Err(_) => {
-                // Try banner hash
-                conn.query_row(
-                    "SELECT profile_banner_file_id FROM users WHERE (profile_banner_file_id_hash = ?1 OR profile_banner_file_id = ?1) AND profile_banner_file_id IS NOT NULL LIMIT 1",
-                    params![hash],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(|_| "File not found by hash".to_string())
+                // Try the profile-picture thumbnail (it is a separate file with
+                // its own hash, and avatars are downloaded by hash).
+                let thumb: Result<String, String> = conn
+                    .query_row(
+                        "SELECT profile_picture_thumb_file_id FROM users WHERE (profile_picture_thumb_file_id_hash = ?1 OR profile_picture_thumb_file_id = ?1) AND profile_picture_thumb_file_id IS NOT NULL LIMIT 1",
+                        params![hash],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|_| "File not found by hash".to_string());
+                match thumb {
+                    Ok(fid) => Ok(fid),
+                    Err(_) => {
+                        // Try banner hash
+                        conn.query_row(
+                            "SELECT profile_banner_file_id FROM users WHERE (profile_banner_file_id_hash = ?1 OR profile_banner_file_id = ?1) AND profile_banner_file_id IS NOT NULL LIMIT 1",
+                            params![hash],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .map_err(|_| "File not found by hash".to_string())
+                    }
+                }
             }
         }
     }
@@ -8064,6 +8510,61 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO user_css_prefs (user_id, active_slot) VALUES (?1, ?2)",
+            rusqlite::params![user_id, active],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ── F15: custom UI icons (2 encrypted slots, same shape as the CSS slots) ──
+
+    pub fn get_icon_slots(&self, user_id: &str) -> Result<(String, String, String, String, i64), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let (s1, s1n) = conn
+            .query_row(
+                "SELECT encrypted_icons, nonce FROM user_icon_slots WHERE user_id = ?1 AND slot = 1",
+                rusqlite::params![user_id],
+                |row| Ok((row.get::<_, String>(0).unwrap_or_default(), row.get::<_, String>(1).unwrap_or_default())),
+            )
+            .unwrap_or_default();
+        let (s2, s2n) = conn
+            .query_row(
+                "SELECT encrypted_icons, nonce FROM user_icon_slots WHERE user_id = ?1 AND slot = 2",
+                rusqlite::params![user_id],
+                |row| Ok((row.get::<_, String>(0).unwrap_or_default(), row.get::<_, String>(1).unwrap_or_default())),
+            )
+            .unwrap_or_default();
+        let active = conn
+            .query_row(
+                "SELECT active_slot FROM user_icon_prefs WHERE user_id = ?1",
+                rusqlite::params![user_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        Ok((s1, s1n, s2, s2n, active))
+    }
+
+    pub fn save_icon_slot(&self, user_id: &str, slot: i64, encrypted_icons: &str, nonce: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO user_icon_slots (user_id, slot, encrypted_icons, nonce) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![user_id, slot, encrypted_icons, nonce],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_icon_slot(&self, user_id: &str, slot: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM user_icon_slots WHERE user_id = ?1 AND slot = ?2",
+            rusqlite::params![user_id, slot],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_icon_active_slot(&self, user_id: &str, active: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO user_icon_prefs (user_id, active_slot) VALUES (?1, ?2)",
             rusqlite::params![user_id, active],
         ).map_err(|e| e.to_string())?;
         Ok(())
@@ -9018,4 +9519,466 @@ impl Database {
         Ok(members)
     }
 
+}
+
+// ── Recursive-deletion contract ──────────────────────────────────────────
+// Every "delete X" must take EVERYTHING that lived inside X — rows in tables
+// that have no foreign key back to X, and the encrypted attachments on disk,
+// which nothing else would ever collect. These tests drive the real Database
+// against a real SQLite file: they are the check the release notes point at
+// when they say a deleted server leaves nothing behind.
+#[cfg(test)]
+mod recursive_delete_tests {
+    use super::*;
+
+    /// A throwaway database with its own upload directory.
+    struct Fx {
+        db: Database,
+        root: String,
+    }
+
+    impl Fx {
+        fn new(tag: &str) -> Fx {
+            let root = std::env::temp_dir()
+                .join(format!("e2e-db-{}-{}", tag, Uuid::new_v4()))
+                .to_string_lossy()
+                .to_string();
+            std::fs::create_dir_all(&root).unwrap();
+            let db = Database::new(&format!("{}/test.db", root), &format!("{}/uploads", root)).unwrap();
+            Fx { db, root }
+        }
+
+        fn exec<P: rusqlite::Params>(&self, sql: &str, p: P) {
+            self.db.conn.lock().unwrap().execute(sql, p).unwrap();
+        }
+
+        fn count<P: rusqlite::Params>(&self, sql: &str, p: P) -> i64 {
+            self.db.conn.lock().unwrap().query_row(sql, p, |r| r.get(0)).unwrap()
+        }
+
+        fn user(&self, id: &str) {
+            self.exec(
+                "INSERT INTO users (id, username, password_hash) VALUES (?1, ?2, 'x')",
+                params![id, format!("user-{}", id)],
+            );
+        }
+
+        /// A file row plus real chunk files on disk — exactly what an upload
+        /// leaves behind. Returns the file id (what messages store).
+        fn file(&self, uploader: &str, chunks: usize) -> String {
+            let id = sha256_hex(&Uuid::new_v4().to_string());
+            self.exec(
+                "INSERT INTO files (id, uploader_id, original_size, file_id_hash, chunk_count, upload_complete)\r
+                 VALUES (?1, ?2, 4096, ?3, ?4, 1)",
+                params![id, uploader, sha256_hex(&id), chunks as i32],
+            );
+            let dir = format!("{}/uploads/{}", self.root, id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..chunks {
+                std::fs::write(format!("{}/{}.enc", dir, i), b"ciphertext").unwrap();
+            }
+            id
+        }
+
+        fn file_dir(&self, id: &str) -> String {
+            format!("{}/uploads/{}", self.root, id)
+        }
+
+        fn channel_msg(&self, id: &str, channel_id: &str, sender: &str, file_ref: Option<&str>) {
+            self.exec(
+                "INSERT INTO messages (id, channel_id, sender_id, encrypted_content, nonce, file_id)\r
+                 VALUES (?1, ?2, ?3, x'00', x'00', ?4)",
+                params![id, channel_id, sender, file_ref],
+            );
+        }
+
+        fn dm_msg(&self, id: &str, dm_id: &str, sender: &str, file_ref: Option<&str>) {
+            self.exec(
+                "INSERT INTO dm_messages (id, dm_channel_id, sender_id, encrypted_content, nonce, file_id)\r
+                 VALUES (?1, ?2, ?3, x'00', x'00', ?4)",
+                params![id, dm_id, sender, file_ref],
+            );
+        }
+
+        fn voice_call(&self, channel_id: &str, user_id: &str) {
+            self.exec(
+                "INSERT INTO voice_sessions (id, channel_id) VALUES (?1, ?2)",
+                params![format!("vs-{}", channel_id), channel_id],
+            );
+            self.exec(
+                "INSERT INTO voice_participants (voice_session_id, user_id) VALUES (?1, ?2)",
+                params![format!("vs-{}", channel_id), user_id],
+            );
+        }
+
+        /// One message inside `channel_id` with everything a member can attach
+        /// to it: a file, a reaction, a poll vote-free ack, a pin and a search
+        /// token. Returns (message_id, file_id).
+        fn populated_message(&self, channel_id: &str, sender: &str, reactor: &str) -> (String, String) {
+            let file = self.file(sender, 2);
+            let msg = format!("msg-{}", Uuid::new_v4());
+            self.channel_msg(&msg, channel_id, sender, Some(&file));
+            self.db.add_reaction(&msg, reactor, "thumbsup", "enc", "nonce").unwrap();
+            self.db.record_message_ack(&msg, reactor, "read", "token").unwrap();
+            self.db.pin_message(channel_id, &msg, sender).unwrap();
+            self.db.index_message_tokens(&msg, &["hello".to_string()]).unwrap();
+            (msg, file)
+        }
+    }
+
+    /// Assert a file record and its whole chunk directory are gone.
+    fn assert_shredded(fx: &Fx, file_id: &str) {
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM files WHERE id = ?1", params![file_id]),
+            0,
+            "file row must be deleted"
+        );
+        assert!(
+            !std::path::Path::new(&fx.file_dir(file_id)).exists(),
+            "chunk directory {} must be removed",
+            fx.file_dir(file_id)
+        );
+    }
+
+    /// Owner leaves => the server, its channels, messages, voice state, roles,
+    /// categories, per-conversation profiles and every attachment are gone.
+    #[test]
+    fn leaving_as_owner_deletes_everything_in_the_server() {
+        let fx = Fx::new("server");
+        fx.user("owner");
+        fx.user("member");
+        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let channels = fx.db.list_server_channels(&srv.id).unwrap();
+        let text = channels.iter().find(|c| c.channel_type == "text").unwrap().id.clone();
+
+        let (_msg, msg_file) = fx.populated_message(&text, "member", "owner");
+        fx.voice_call(&text, "member");
+        // A per-channel profile by another member, with its own picture file.
+        let pfp = fx.file("member", 1);
+        fx.db.upsert_conversation_profile("member", "channel", &text, "enc", "nonce", Some(&pfp), None).unwrap();
+        // And the server's own picture.
+        let srv_pic = fx.file("owner", 1);
+        fx.exec(
+            "UPDATE servers SET server_picture_file_id = ?1 WHERE id = ?2",
+            params![srv_pic, srv.id],
+        );
+        // A custom role + an overwrite that targets a channel id (no FK to the
+        // channel, so only the deletion path can clean it up).
+        let role = fx.db.create_role(&srv.id, None, 1, 5, None, None).unwrap();
+        fx.exec(
+            "INSERT INTO role_overwrites (role_id, target_type, target_id, allow, deny) VALUES (?1, 'channel', ?2, 1, 0)",
+            params![role.id, text],
+        );
+
+        assert!(fx.db.leave_server(&srv.id, "owner").unwrap(), "owner leave deletes the server");
+
+        for (table, id) in [
+            ("servers", srv.id.as_str()),
+            ("channels", text.as_str()),
+            ("server_members", srv.id.as_str()),
+            ("server_keys", srv.id.as_str()),
+            ("server_roles", srv.id.as_str()),
+            ("channel_categories", srv.id.as_str()),
+            ("conversation_profile_data", text.as_str()),
+            ("voice_sessions", text.as_str()),
+        ] {
+            let col = match table {
+                "servers" => "id",
+                "channels" => "id",
+                "server_members" => "server_id",
+                "server_keys" => "server_id",
+                "server_roles" => "server_id",
+                "channel_categories" => "server_id",
+                "conversation_profile_data" => "conversation_id",
+                _ => "channel_id",
+            };
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE {} = ?1", table, col);
+            assert_eq!(fx.count(&sql, params![id]), 0, "{} must be empty after the server is deleted", table);
+        }
+        assert_eq!(
+            fx.count(
+                "SELECT COUNT(*) FROM role_overwrites WHERE target_type = 'channel' AND target_id = ?1",
+                params![text],
+            ),
+            0,
+            "role overwrites must go with the channel"
+        );
+        assert_eq!(
+            fx.count(
+                "SELECT COUNT(*) FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = ?1)",
+                params![srv.id],
+            ),
+            0,
+            "messages must be gone"
+        );
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM voice_participants WHERE user_id = 'member'", []),
+            0,
+            "voice participants must be gone"
+        );
+        assert_shredded(&fx, &msg_file);
+        assert_shredded(&fx, &pfp);
+        assert_shredded(&fx, &srv_pic);
+    }
+
+    /// Deleting one channel takes its messages, pins, reactions, acks, search
+    /// tokens, voice sessions and attachments — and leaves the server alone.
+    #[test]
+    fn deleting_a_channel_deletes_everything_in_it() {
+        let fx = Fx::new("channel");
+        fx.user("owner");
+        fx.user("member");
+        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let channels = fx.db.list_server_channels(&srv.id).unwrap();
+        let text = channels.iter().find(|c| c.channel_type == "text").unwrap().id.clone();
+        let voice = channels.iter().find(|c| c.channel_type == "voice").unwrap().id.clone();
+
+        let (msg, file) = fx.populated_message(&text, "member", "owner");
+        let (keep_msg, keep_file) = fx.populated_message(&voice, "member", "owner");
+        fx.voice_call(&text, "member");
+
+        fx.db.delete_channel_by_owner(&text, "owner").unwrap();
+
+        assert_eq!(fx.count("SELECT COUNT(*) FROM channels WHERE id = ?1", params![text]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM messages WHERE id = ?1", params![msg]), 0);
+        for (table, col) in [
+            ("message_reactions", "message_id"),
+            ("message_acks", "message_id"),
+            ("message_pins", "message_id"),
+            ("message_search_tokens", "message_id"),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE {} = ?1", table, col);
+            assert_eq!(fx.count(&sql, params![msg]), 0, "{} rows must cascade", table);
+        }
+        assert_eq!(fx.count("SELECT COUNT(*) FROM voice_sessions WHERE channel_id = ?1", params![text]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM voice_participants WHERE voice_session_id = ?1", params![format!("vs-{}", text)]), 0);
+        assert_shredded(&fx, &file);
+        // The other channel and its attachment are untouched.
+        assert_eq!(fx.count("SELECT COUNT(*) FROM messages WHERE id = ?1", params![keep_msg]), 1);
+        assert!(std::path::Path::new(&fx.file_dir(&keep_file)).exists());
+    }
+
+    /// Deleting a message that carries an attachment used to deadlock the whole
+    /// database (the guard was held while a locking helper ran); it must now
+    /// return and shred the file. If this regresses, the test hangs.
+    #[test]
+    fn deleting_an_attachment_message_shreds_it() {
+        let fx = Fx::new("message");
+        fx.user("owner");
+        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let text = fx.db.list_server_channels(&srv.id).unwrap()
+            .into_iter().find(|c| c.channel_type == "text").unwrap().id;
+        let (msg, file) = fx.populated_message(&text, "owner", "owner");
+
+        fx.db.delete_message(&msg, "owner").unwrap();
+        assert_shredded(&fx, &file);
+    }
+
+    /// Deleting a DM message with an attachment takes the same path.
+    #[test]
+    fn deleting_an_attachment_dm_message_shreds_it() {
+        let fx = Fx::new("dm-message");
+        fx.user("a");
+        fx.user("b");
+        let dm = fx.db.create_dm_channel("a", "b").unwrap();
+        let file = fx.file("a", 1);
+        fx.dm_msg("dmsg-1", &dm, "a", Some(&file));
+
+        fx.db.delete_dm_message("dmsg-1", "a").unwrap();
+        assert_shredded(&fx, &file);
+    }
+
+    /// Unfriending deletes the conversation AND the attachments of both sides
+    /// (the partner's files are not this user's uploads, so only shredding them
+    /// here keeps them from leaking).
+    #[test]
+    fn unfriending_shreds_the_conversation_files() {
+        let fx = Fx::new("unfriend");
+        fx.user("a");
+        fx.user("b");
+        let dm = fx.db.create_dm_channel("a", "b").unwrap();
+        fx.exec(
+            "INSERT INTO friendships (user_id_a, user_id_b) VALUES ('a', 'b')",
+            [],
+        );
+        let mine = fx.file("a", 2);
+        let theirs = fx.file("b", 1);
+        fx.dm_msg("d1", &dm, "a", Some(&mine));
+        fx.dm_msg("d2", &dm, "b", Some(&theirs));
+        fx.db.upsert_conversation_profile("b", "dm", &dm, "enc", "nonce", Some(&theirs), None).unwrap();
+
+        fx.db.remove_friend("a", "b").unwrap();
+
+        assert_eq!(fx.count("SELECT COUNT(*) FROM dm_channels WHERE id = ?1", params![dm]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM dm_messages WHERE dm_channel_id = ?1", params![dm]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM dm_members WHERE dm_channel_id = ?1", params![dm]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM conversation_profile_data WHERE conversation_id = ?1", params![dm]), 0);
+        assert_shredded(&fx, &mine);
+        assert_shredded(&fx, &theirs);
+    }
+
+    /// Deleting an account removes the user's servers, their DM conversations
+    /// (both members' rows and files) and their own uploads.
+    #[test]
+    fn deleting_an_account_leaves_nothing_reachable() {
+        let fx = Fx::new("account");
+        fx.user("gone");
+        fx.user("partner");
+        let srv = fx.db.create_server("gone", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let text = fx.db.list_server_channels(&srv.id).unwrap()
+            .into_iter().find(|c| c.channel_type == "text").unwrap().id;
+        let (_m, server_file) = fx.populated_message(&text, "partner", "partner");
+        fx.exec(
+            "INSERT INTO server_members (user_id, server_id) VALUES ('partner', ?1)",
+            params![srv.id],
+        );
+
+        let dm = fx.db.create_dm_channel("gone", "partner").unwrap();
+        let partner_file = fx.file("partner", 2);
+        fx.dm_msg("d1", &dm, "partner", Some(&partner_file));
+        let mine = fx.file("gone", 1);
+        fx.channel_msg("m1", &text, "gone", Some(&mine));
+        // Per-account settings blobs (CSS + icon slots) are not conversation
+        // data, so nothing else would collect them.
+        fx.db.save_css_slot("gone", 1, "css", "n").unwrap();
+        fx.db.set_css_active_slot("gone", 1).unwrap();
+        fx.db.save_icon_slot("gone", 1, "icons", "n").unwrap();
+        fx.db.set_icon_active_slot("gone", 1).unwrap();
+
+        fx.db.delete_user("gone").unwrap();
+
+        assert_eq!(fx.count("SELECT COUNT(*) FROM users WHERE id = 'gone'", []), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM servers WHERE id = ?1", params![srv.id]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM channels WHERE id = ?1", params![text]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM dm_channels WHERE id = ?1", params![dm]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM dm_messages WHERE dm_channel_id = ?1", params![dm]), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM server_members WHERE user_id = 'gone'", []), 0);
+        assert_eq!(fx.count("SELECT COUNT(*) FROM files WHERE uploader_id = 'gone'", []), 0);
+        assert_shredded(&fx, &server_file);
+        assert_shredded(&fx, &partner_file);
+        assert_shredded(&fx, &mine);
+        for table in ["user_css_slots", "user_css_prefs", "user_icon_slots", "user_icon_prefs"] {
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE user_id = 'gone'", table);
+            assert_eq!(fx.count(&sql, []), 0, "{} rows must go with the account", table);
+        }
+        // The partner is untouched as a user.
+        assert_eq!(fx.count("SELECT COUNT(*) FROM users WHERE id = 'partner'", []), 1);
+    }
+
+    /// Cancelling an upload throws away the record and every chunk written so
+    /// far, but never a file a message already points at.
+    #[test]
+    fn cancelling_an_upload_removes_the_partial_upload() {
+        let fx = Fx::new("cancel");
+        fx.user("a");
+        let partial = fx.file("a", 3);
+        // A file row that never reported chunks (a cancel mid-first-chunk).
+        let empty = sha256_hex(&Uuid::new_v4().to_string());
+        fx.exec(
+            "INSERT INTO files (id, uploader_id, original_size, file_id_hash, chunk_count, upload_complete) VALUES (?1, 'a', 4096, ?2, 0, 0)",
+            params![empty, sha256_hex(&empty)],
+        );
+        std::fs::create_dir_all(fx.file_dir(&empty)).unwrap();
+        std::fs::write(format!("{}/0.enc", fx.file_dir(&empty)), b"partial").unwrap();
+
+        for id in [&partial, &empty] {
+            fx.db.cancel_file_upload(id, "a").unwrap();
+            let dir = fx.file_dir(id);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(fx.count("SELECT COUNT(*) FROM files WHERE id = ?1", params![id]), 0);
+        }
+        // Only the real canceller owns it.
+        let foreign = fx.file("a", 1);
+        assert!(fx.db.cancel_file_upload(&foreign, "b").is_err());
+        assert_eq!(fx.count("SELECT COUNT(*) FROM files WHERE id = ?1", params![foreign]), 1);
+    }
+
+    /// A file a message already references is not cancellable: removing it is
+    /// the message's job, and the endpoint must refuse instead of orphaning it.
+    #[test]
+    fn cancelling_refuses_a_referenced_file() {
+        let fx = Fx::new("cancel-referenced");
+        fx.user("a");
+        let srv = fx.db.create_server("a", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let text = fx.db.list_server_channels(&srv.id).unwrap()
+            .into_iter().find(|c| c.channel_type == "text").unwrap().id;
+        let (msg, file) = fx.populated_message(&text, "a", "a");
+
+        assert!(fx.db.cancel_file_upload(&file, "a").is_err(), "a sent attachment must not be cancellable");
+        assert_eq!(fx.count("SELECT COUNT(*) FROM files WHERE id = ?1", params![file]), 1);
+        // Deleting the message releases it.
+        fx.db.delete_message(&msg, "a").unwrap();
+        assert_shredded(&fx, &file);
+    }
+}
+
+// ── Admin-audit IP scrub (B5 follow-up) ──────────────────────────────────
+// Older builds wrote the client address into admin_audit.ip verbatim. The
+// server now only writes a keyed HMAC pseudonym (`h1_…`) or the mask, so
+// opening an existing database must rewrite the legacy rows — and must leave
+// the pseudonyms and masks written since untouched.
+#[cfg(test)]
+mod admin_audit_ip_scrub_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> String {
+        let root = std::env::temp_dir()
+            .join(format!("e2e-ip-scrub-{}-{}", tag, Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn audit_ips(db: &Database) -> Vec<String> {
+        db.list_admin_audit(50).unwrap().into_iter().map(|r| r.5).collect()
+    }
+
+    #[test]
+    fn opening_the_database_masks_legacy_raw_audit_ips() {
+        let root = temp_root("mask");
+        let path = format!("{}/test.db", root);
+        let uploads = format!("{}/uploads", root);
+
+        // First boot creates the schema; the rows are written by hand the way
+        // the old server did (verbatim address), next to what it writes today.
+        let db = Database::new(&path, &uploads).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO admin_audit (actor, action, target, ip) VALUES
+                   ('admin', 'login', NULL, '203.0.113.9'),
+                   ('admin', 'login', NULL, '::1'),
+                   ('admin', 'login', NULL, 'unknown'),
+                   ('admin', 'login', NULL, 'h1_00112233445566778899aabbccddeeff'),
+                   ('admin', 'login', NULL, '*.*.*.*')",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Second boot runs the migration: a raw address (or the old
+        // "unknown" fallback) becomes the mask; pseudonyms/masks survive.
+        let db = Database::new(&path, &uploads).unwrap();
+        let mut got = audit_ips(&db);
+        got.sort();
+        let mut want = vec![
+            "*.*.*.*".to_string(),
+            "*.*.*.*".to_string(),
+            "*.*.*.*".to_string(),
+            "h1_00112233445566778899aabbccddeeff".to_string(),
+            "*.*.*.*".to_string(),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+
+        // Idempotent: a third boot changes nothing.
+        drop(db);
+        let db = Database::new(&path, &uploads).unwrap();
+        let mut again = audit_ips(&db);
+        again.sort();
+        assert_eq!(again, want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -70,25 +70,44 @@
         if (_clistScroll.raf) { cancelAnimationFrame(_clistScroll.raf); _clistScroll.raf = null; }
     }
 
-    // ─── Touch drag helper for channels and categories ─────────────────
-    // Mirrors setupTouchDragItem in chat.js but for the channel sidebar.
-    // `el` is the drag source, `kind` is 'channel' or 'category', `getId()`
-    // returns the item's ID, and `onDrop(x, y)` resolves the drop target.
-    var _chDragTimerPending = false; // true while any channel/category long-press timer is ticking
-    function _setupChannelTouchDrag(el, kind, getId, onDrop) {
-        var LONG_PRESS = 350;
-        var s = { timer: null, active: false, ghost: null, sx: 0, sy: 0, lx: 0, ly: 0 };
-        el.addEventListener('touchstart', function (e) {
-            var t = e.touches[0]; if (!t) return;
-            var id = getId(); if (!id) return;
-            el.draggable = false;
-            s.sx = s.lx = t.clientX;
-            s.sy = s.ly = t.clientY;
-            _chDragTimerPending = true;
-            s.timer = setTimeout(function () {
-                _chDragTimerPending = false;
-                s.timer = null;
-                s.active = true;
+    // ─── Touch gesture for channels and categories ────────────────────
+    // The same hold-or-drag rule as the whole app (chat.js's
+    // `window.attachHoldGesture`): a finger that stays put for the hold window
+    // opens the item's right-click menu (`onHold`), one that moves past the
+    // Touch Drag distance picks the item up. `kind` is 'channel' or 'category',
+    // `getId()` returns the item's ID, `onDrop(x, y)` resolves the drop target.
+    function _setupChannelTouchDrag(el, kind, getId, onDrop, onHold) {
+        // chat.js defines the gesture and loads after this file; the rows are
+        // bound at render time, which is after every script has parsed.
+        if (typeof window.attachHoldGesture !== 'function') return;
+        var s = { ghost: null, id: '' };
+        function ghostAt(x, y) {
+            if (!s.ghost) return;
+            s.ghost.style.left = (x - 20) + 'px';
+            s.ghost.style.top = (y - 20) + 'px';
+        }
+        function clearMarks() {
+            document.querySelectorAll('.drag-over-top,.drag-over-bottom,.drop-active').forEach(function (el2) {
+                el2.classList.remove('drag-over-top', 'drag-over-bottom', 'drop-active');
+                el2.style.background = '', el2.classList.remove('u-4f755af2');
+            });
+        }
+        function tearDown() {
+            stopChannelListAutoScroll();
+            clearMarks();
+            if (s.ghost && s.ghost.parentNode) s.ghost.parentNode.removeChild(s.ghost);
+            s.ghost = null;
+            el.classList.remove('dragging');
+            if (kind === 'category') {
+                var grp = el.closest('.channel-category-group');
+                if (grp) grp.classList.remove('dragging');
+            }
+        }
+        window.attachHoldGesture(el, {
+            draggableEl: el,
+            admit: function () { s.id = getId(); return !!s.id; },
+            onHold: function (x, y) { if (onHold) onHold(x, y); },
+            onDragStart: function (x, y) {
                 el.classList.add('dragging');
                 if (kind === 'category') {
                     var grp = el.closest('.channel-category-group');
@@ -98,98 +117,46 @@
                 s.ghost = el.cloneNode(true);
                 s.ghost.classList.add('role-drag-ghost');
                 s.ghost.style.cssText = 'position:fixed;z-index:99999;pointer-events:none;opacity:0.85;transform:scale(1.15);';
-                s.ghost.style.left = (s.lx - 20) + 'px';
-                s.ghost.style.top = (s.ly - 20) + 'px';
                 document.body.appendChild(s.ghost);
-                if (navigator.vibrate) try { navigator.vibrate(30); } catch (_) {}
-            }, LONG_PRESS);
-        }, { passive: false });
-        // Suppress browser context menu during long-press on channel/category items
-        el.addEventListener('contextmenu', function (e) {
-            if (s.timer || s.active) { e.preventDefault(); }
-        });
-        el.addEventListener('touchmove', function (e) {
-            var t = e.touches[0]; if (!t) return;
-            s.lx = t.clientX; s.ly = t.clientY;
-            if (s.timer) {
-                if (Math.abs(t.clientX - s.sx) > 10 || Math.abs(t.clientY - s.sy) > 10) {
-                    clearTimeout(s.timer); s.timer = null;
-                    _chDragTimerPending = false;
+                ghostAt(x, y);
+                if (window.boxBuzz) window.boxBuzz(30);
+            },
+            onDragMove: function (x, y) {
+                ghostAt(x, y);
+                // Auto-scroll the channel list near edges
+                var cl = document.getElementById('channel-list');
+                if (cl) {
+                    var cr = cl.getBoundingClientRect();
+                    var EDGE = 44, MAX = 18;
+                    if (y < cr.top + EDGE && y >= cr.top - 24) {
+                        cl.scrollTop -= Math.ceil(Math.max(0, Math.min(1, (cr.top + EDGE - y) / EDGE)) * MAX);
+                    } else if (y > cr.bottom - EDGE && y <= cr.bottom + 24) {
+                        cl.scrollTop += Math.ceil(Math.max(0, Math.min(1, (y - (cr.bottom - EDGE)) / EDGE)) * MAX);
+                    }
                 }
-            }
-            if (!s.active) return;
-            e.preventDefault();
-            if (s.ghost) {
-                s.ghost.style.left = (s.lx - 20) + 'px';
-                s.ghost.style.top = (s.ly - 20) + 'px';
-            }
-            // Auto-scroll the channel list near edges
-            var cl = document.getElementById('channel-list');
-            if (cl) {
-                var cr = cl.getBoundingClientRect();
-                var EDGE = 44, MAX = 18;
-                if (s.ly < cr.top + EDGE && s.ly >= cr.top - 24) {
-                    cl.scrollTop -= Math.ceil(Math.max(0, Math.min(1, (cr.top + EDGE - s.ly) / EDGE)) * MAX);
-                } else if (s.ly > cr.bottom - EDGE && s.ly <= cr.bottom + 24) {
-                    cl.scrollTop += Math.ceil(Math.max(0, Math.min(1, (s.ly - (cr.bottom - EDGE)) / EDGE)) * MAX);
+                // Highlight drop target
+                clearMarks();
+                var hit = document.elementFromPoint(x, y);
+                if (!hit) return;
+                var grp = hit.closest('.channel-category-group');
+                var chItem = hit.closest('.channel-item[data-id]');
+                if (grp && kind === 'category') {
+                    var rect = grp.getBoundingClientRect();
+                    if (y < rect.top + rect.height / 2) grp.classList.add('drag-over-top');
+                    else grp.classList.add('drag-over-bottom');
+                } else if (grp && kind === 'channel') {
+                    grp.style.background = '', grp.classList.add('u-4f755af2');
+                } else if (chItem && kind === 'channel' && chItem !== el) {
+                    var r2 = chItem.getBoundingClientRect();
+                    if (y < r2.top + r2.height / 2) chItem.classList.add('drag-over-top');
+                    else chItem.classList.add('drag-over-bottom');
                 }
-            }
-            // Highlight drop target
-            var hit = document.elementFromPoint(s.lx, s.ly);
-            document.querySelectorAll('.drag-over-top,.drag-over-bottom,.drop-active').forEach(function (el) {
-                el.classList.remove('drag-over-top', 'drag-over-bottom', 'drop-active');
-                el.style.background = '';
-            });
-            if (!hit) return;
-            var grp = hit.closest('.channel-category-group');
-            var chItem = hit.closest('.channel-item[data-id]');
-            if (grp && kind === 'category') {
-                var rect = grp.getBoundingClientRect();
-                if (s.ly < rect.top + rect.height / 2) grp.classList.add('drag-over-top');
-                else grp.classList.add('drag-over-bottom');
-            } else if (grp && kind === 'channel') {
-                grp.style.background = 'rgba(79,195,247,0.1)';
-            } else if (chItem && kind === 'channel' && chItem !== el) {
-                var r2 = chItem.getBoundingClientRect();
-                if (s.ly < r2.top + r2.height / 2) chItem.classList.add('drag-over-top');
-                else chItem.classList.add('drag-over-bottom');
-            }
-        }, { passive: false });
-        el.addEventListener('touchend', function (e) {
-            el.draggable = true;
-            _chDragTimerPending = false;
-            if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-            if (!s.active) return;
-            s.active = false;
-            stopChannelListAutoScroll();
-            document.querySelectorAll('.drag-over-top,.drag-over-bottom,.drop-active').forEach(function (el2) {
-                el2.classList.remove('drag-over-top', 'drag-over-bottom', 'drop-active');
-                el2.style.background = '';
-            });
-            if (s.ghost && s.ghost.parentNode) s.ghost.parentNode.removeChild(s.ghost);
-            s.ghost = null;
-            if (kind === 'category') {
-                var grp2 = el.closest('.channel-category-group');
-                if (grp2) grp2.classList.remove('dragging');
-            }
-            onDrop(s.lx, s.ly);
-        });
-        el.addEventListener('touchcancel', function () {
-            el.draggable = true;
-            if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-            if (!s.active) return;
-            s.active = false;
-            stopChannelListAutoScroll();
-            document.querySelectorAll('.drag-over-top,.drag-over-bottom,.drop-active').forEach(function (el2) {
-                el2.classList.remove('drag-over-top', 'drag-over-bottom', 'drop-active');
-                el2.style.background = '';
-            });
-            if (s.ghost && s.ghost.parentNode) s.ghost.parentNode.removeChild(s.ghost);
-            s.ghost = null;
-            if (kind === 'category') {
-                var grp3 = el.closest('.channel-category-group');
-                if (grp3) grp3.classList.remove('dragging');
-            }
+            },
+            onDragEnd: function (x, y) {
+                tearDown();
+                onDrop(x, y);
+            },
+            onCancel: tearDown,
         });
     }
 
@@ -469,7 +436,7 @@
                             '<span class="thread-msg-time">' + threadTime(msg.timestamp) + '</span>' +
                         '</div>' +
                         '<div class="thread-msg-content">' +
-                            (plaintext ? escapeHtml(plaintext) : '<span style="color:#666">[encrypted]</span>') +
+                            (plaintext ? escapeHtml(plaintext) : '<span class="u-5db4a70b" >[encrypted]</span>') +
                         '</div>' +
                     '</div>';
 
@@ -479,7 +446,7 @@
 
                 if (avatarEl && info.userId) {
 
-                    avatarEl.style.cursor = 'pointer';
+                    avatarEl.style.cursor = '', avatarEl.classList.remove('u-3b6a3a65', 'u-2a9295c3'), avatarEl.classList.add('u-3b6a3a65');
 
                     avatarEl.setAttribute('data-user-id', info.userId);
 
@@ -914,7 +881,7 @@
 
         if (!channels || channels.length === 0) {
 
-            list.innerHTML = '<div class="channel-item" style="color:#666;cursor:default">No channels yet</div>';
+            list.innerHTML = '<div class="channel-item u-aff4273c" >No channels yet</div>';
 
             return;
 
@@ -1078,9 +1045,15 @@
 
 
 
-        if (window.innerWidth > 768 && !currentChannelId && list.querySelector('.channel-item')) {
+        // Auto-enter the first TEXT channel only. Clicking a voice row joins that
+        // voice channel, so picking the first row in the list (or the first row of
+        // the first category) used to join voice on entering a server.
 
-            list.querySelector('.channel-item').click();
+        if (window.innerWidth > 768 && !currentChannelId) {
+
+            var firstTextCh = list.querySelector('.channel-item:not(.channel-item-voice)');
+
+            if (firstTextCh) firstTextCh.click();
 
         }
 
@@ -1129,7 +1102,7 @@
         group.addEventListener('dragleave', function (e) {
             // Only clean up if we're truly leaving the group (not entering a child)
             if (!group.contains(e.relatedTarget)) {
-                group.style.background = '';
+                group.style.background = '', group.classList.remove('u-4f755af2');
                 group.classList.remove('drag-over-top', 'drag-over-bottom');
             }
         });
@@ -1139,7 +1112,7 @@
             // A drop reloads the channel list, which can remove the drag source
             // before `dragend` fires — so stop scrolling right here.
             stopChannelListAutoScroll();
-            group.style.background = '';
+            group.style.background = '', group.classList.remove('u-4f755af2');
             group.classList.remove('drag-over-top', 'drag-over-bottom');
             var catId = e.dataTransfer.getData('text/category-id');
             var channelId = e.dataTransfer.getData('text/channel-id');
@@ -1227,7 +1200,7 @@
                     el.classList.remove('drag-over-top', 'drag-over-bottom');
                 });
             });
-            // Touch drag for category reordering on mobile
+            // Touch gesture for category reordering on mobile
             _setupChannelTouchDrag(header, 'category', function () { return categoryId; }, function (x, y) {
                 var hit = document.elementFromPoint(x, y);
                 if (!hit) return;
@@ -1249,13 +1222,16 @@
                         })();
                     }
                 }
+            }, function (x, y) {
+                // Held still: the category's right-click menu (its own contextmenu
+                // handler does the mouse side of the same thing).
+                if (isOwner && categoryId) _showCategoryContextMenu(x, y, serverId, categoryId, name, channels);
             });
         }
 
         // Right-click context menu for category header (owner only)
         if (isOwner && categoryId) {
             header.addEventListener('contextmenu', function (e) {
-                if (_chDragTimerPending) return; // suppress during long-press
                 e.preventDefault();
                 e.stopPropagation();
                 _showCategoryContextMenu(e.clientX, e.clientY, serverId, categoryId, name, channels);
@@ -1299,24 +1275,9 @@
 
 
 
-        // Touch-based double-tap for category header: double-tap opens
-        // context menu instead of collapsing/expanding.
-        var _catLastTE = 0, _catLastTETarget = null;
-        header.addEventListener('touchend', function () {
-            var now = Date.now();
-            if (header === _catLastTETarget && (now - _catLastTE) < 150) {
-                _catLastTETarget = null;
-                window._doubleTapJustFired = true;
-                if (isOwner && categoryId) {
-                    _showCategoryContextMenu(0, 0, serverId, categoryId, name, channels);
-                }
-                return;
-            }
-            _catLastTETarget = header;
-            _catLastTE = now;
-        }, { passive: true });
-        header.addEventListener('click', function (e) {
-            if (window._doubleTapJustFired) { window._doubleTapJustFired = false; return; }
+        // No double-tap: the category menu is opened by holding the header
+        // still (see _setupChannelTouchDrag), so a tap only collapses/expands.
+        header.addEventListener('click', function () {
             group.classList.toggle('collapsed');
         });
 
@@ -1419,7 +1380,7 @@
                     el.classList.remove('drag-over-top', 'drag-over-bottom');
                 });
             });
-            // Touch drag for channel reorder on mobile
+            // Touch gesture for channel reorder on mobile
             if (isOwner) {
                 _setupChannelTouchDrag(div, 'channel', function () { return ch.id; }, function (x, y) {
                     var hit = document.elementFromPoint(x, y);
@@ -1456,6 +1417,10 @@
                         // Dropped outside any category — move to uncategorized
                         moveChannelToCategory(serverId, ch.id, null);
                     }
+                }, function (x, y) {
+                    // Held still: the channel's right-click menu, same one the
+                    // contextmenu handler below opens for a mouse.
+                    _showChannelContextMenu(x, y, serverId, ch, chDisplayName, categoryId, isOwner);
                 });
             }
             // Channel drag-to-reorder within category
@@ -1521,26 +1486,9 @@
                     if (window.VoiceManager) VoiceManager.joinServerVoice(serverId, ch.id, chDisplayName);
 
                 });            } else {
-                // Double-tap detection via touchstart (instant, no delay).
-                // If the same channel is tapped twice within 150 ms, show the
-                // context menu instead of entering the channel.
-                var _chLastTouchEnd = 0, _chLastTouchTarget = null;
-                div.addEventListener('touchend', function () {
-                    var now = Date.now();
-                    if (div === _chLastTouchTarget && (now - _chLastTouchEnd) < 150) {
-                        _chLastTouchTarget = null;
-                        window._chTapPending = false;
-                        window._doubleTapJustFired = true;
-                        _showChannelContextMenu(0, 0, serverId, ch, chDisplayName, categoryId, isOwner);
-                        return;
-                    }
-                    _chLastTouchTarget = div;
-                    _chLastTouchEnd = now;
-                    window._chTapPending = true;
-                    setTimeout(function () { window._chTapPending = false; }, 200);
-                }, { passive: true });
+                // No double-tap: holding the row still opens its context menu
+                // (see _setupChannelTouchDrag), so a tap only enters the channel.
                 div.addEventListener('click', function (ev) {
-                    if (window._doubleTapJustFired) { window._doubleTapJustFired = false; return; }
                     if (ev.isTrusted && window.VoiceManager && window.VoiceManager.exitVoiceChannelView) {
                         try { window.VoiceManager.exitVoiceChannelView(); } catch (_) {}
                     }
@@ -1552,11 +1500,10 @@
 
             var nameSpan = document.createElement('span');
             nameSpan.innerHTML = (isVoiceCh ? icon('volume-on') + ' ' : '# ') + chDisplayName;
-            nameSpan.style.flex = '1';
+            nameSpan.classList.add('u-97445a8d');
             div.appendChild(nameSpan);
             // Right-click context menu for channel (all users)
             div.addEventListener('contextmenu', function (e) {
-                if (_chDragTimerPending) return; // suppress during long-press
                 e.preventDefault();
                 e.stopPropagation();
                 _showChannelContextMenu(e.clientX, e.clientY, serverId, ch, chDisplayName, categoryId, isOwner);
@@ -1864,142 +1811,19 @@
         };
     }
 
-    // --- Mobile double-tap: context menu (keeps drag-and-drop working) ---
-    var _lastTapTarget = null;
-    var _lastTapTime = 0;
-    var DOUBLE_TAP_MS = 350;
-    var isTouchDevice = ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+    // The mobile double-tap family that used to live here — two taps to open the
+    // menu on a channel, a category, a server icon, a DM row, the DM strip
+    // button or the mentions button — is gone, replaced by ONE gesture: a hold
+    // opens the right-click menu on every one of those rows (see
+    // `window.attachHoldGesture` in chat.js). Two taps were never discoverable,
+    // they made every drag suspect on a phone, and a double tap is also how the
+    // platform zooms; a hold is what a finger expresses as "what can I do with
+    // this?" and it is now the only way to ask.
 
-    if (isTouchDevice) {
-        document.getElementById('channel-list').addEventListener('touchend', function(e) {
-            var chDiv = e.target.closest('.channel-item[data-id]');
-            var catHeader = e.target.closest('.channel-category-header');
-            var target = chDiv || catHeader;
-            if (!target) { _lastTapTarget = null; return; }
-            var now = Date.now();
-            if (target === _lastTapTarget && (now - _lastTapTime) < DOUBLE_TAP_MS) {
-                e.preventDefault();
-                e.stopPropagation();
-                var touch = e.changedTouches ? e.changedTouches[0] : null;
-                var cx = touch ? touch.clientX : 0;
-                var cy = touch ? touch.clientY : 0;
-                if (chDiv) {
-                    var chId = chDiv.getAttribute('data-id');
-                    var chName = chDiv.getAttribute('data-name') || '';
-                    var isCat = chDiv.closest('.channel-category-group');
-                    var catId = isCat ? isCat.getAttribute('data-category-id') : null;
-                    var fakeCh = { id: chId, channel_type: chDiv.getAttribute('data-type') || 'text' };
-                    if (typeof _showChannelContextMenu === 'function') {
-                        _showChannelContextMenu(cx, cy, '', fakeCh, chName, catId, false);
-                    }
-                } else if (catHeader) {
-                    var group = catHeader.closest('.channel-category-group');
-                    if (group) {
-                        var catIdVal = group.getAttribute('data-category-id');
-                        var catChannels = [];
-                        group.querySelectorAll('.channel-item[data-id]').forEach(function(el) {
-                            catChannels.push({ id: el.getAttribute('data-id'), channel_type: el.getAttribute('data-type') || 'text' });
-                        });
-                        var catNameVal = catHeader.textContent.trim();
-                        if (typeof _showCategoryContextMenu === 'function') {
-                            _showCategoryContextMenu(cx, cy, '', catIdVal, catNameVal, catChannels);
-                        }
-                    }
-                }
-                _lastTapTarget = null;
-            } else {
-                _lastTapTarget = target;
-                _lastTapTime = now;
-            }
-        });
-
-        document.getElementById('server-list').addEventListener('touchend', function(e) {
-            var svIcon = e.target.closest('.server-icon');
-            if (!svIcon) return;
-            var now = Date.now();
-            if (svIcon === _lastTapTarget && (now - _lastTapTime) < DOUBLE_TAP_MS) {
-                e.preventDefault();
-                e.stopPropagation();
-                var touch = e.changedTouches ? e.changedTouches[0] : null;
-                if (touch && typeof showServerContextMenu === 'function') {
-                    var fakeEvt = { clientX: touch.clientX, clientY: touch.clientY, preventDefault: function(){}, stopPropagation: function(){} };
-                    showServerContextMenu(fakeEvt, svIcon.dataset.id, svIcon.title);
-                }
-                _lastTapTarget = null;
-            } else {
-                _lastTapTarget = svIcon;
-                _lastTapTime = now;
-            }
-        });
-
-        // DM items: double-tap opens DM context menu
-        document.getElementById('channel-list').addEventListener('touchend', function(e) {
-            var dmItem = e.target.closest('.dm-item[data-dm-id]');
-            if (!dmItem) return;
-            var now = Date.now();
-            if (dmItem === _lastTapTarget && (now - _lastTapTime) < DOUBLE_TAP_MS) {
-                e.preventDefault();
-                e.stopPropagation();
-                var touch = e.changedTouches ? e.changedTouches[0] : null;
-                if (touch && typeof showDmContextMenu === 'function') {
-                    var fakeEvt = { clientX: touch.clientX, clientY: touch.clientY, preventDefault: function(){}, stopPropagation: function(){} };
-                    showDmContextMenu(fakeEvt, dmItem.dataset.dmId, dmItem.dataset.username || 'user');
-                }
-                _lastTapTarget = null;
-            } else {
-                _lastTapTarget = dmItem;
-                _lastTapTime = now;
-            }
-        });
-
-        // DM strip button: double-tap opens DM strip context menu
-        (function() {
-            var dmBtn = document.getElementById('dm-strip-btn');
-            if (!dmBtn) return;
-            var _dmLastTap = 0;
-            dmBtn.addEventListener('touchend', function(e) {
-                var now = Date.now();
-                if (now - _dmLastTap < DOUBLE_TAP_MS) {
-                    e.preventDefault();
-                    var touch = e.changedTouches ? e.changedTouches[0] : null;
-                    if (touch && typeof showDmStripContextMenu === 'function') {
-                        var fakeEvt = { clientX: touch.clientX, clientY: touch.clientY, preventDefault: function(){}, stopPropagation: function(){} };
-                        showDmStripContextMenu(fakeEvt);
-                    }
-                    _dmLastTap = 0;
-                } else {
-                    _dmLastTap = now;
-                }
-            });
-        })();
-
-        // Mentions strip button: double-tap opens mentions context menu
-        (function() {
-            var mtBtn = document.getElementById('mentions-strip-btn');
-            if (!mtBtn) return;
-            var _mtLastTap = 0;
-            mtBtn.addEventListener('touchend', function(e) {
-                var now = Date.now();
-                if (now - _mtLastTap < DOUBLE_TAP_MS) {
-                    e.preventDefault();
-                    var touch = e.changedTouches ? e.changedTouches[0] : null;
-                    if (touch) {
-                        // The button already has a contextmenu handler — fire it synthetically
-                        var fakeEvt = new MouseEvent('contextmenu', {
-                            clientX: touch.clientX,
-                            clientY: touch.clientY,
-                            bubbles: true,
-                            cancelable: true
-                        });
-                        mtBtn.dispatchEvent(fakeEvt);
-                    }
-                    _mtLastTap = 0;
-                } else {
-                    _mtLastTap = now;
-                }
-            });
-        })();
-    }
+    // The DM strip button and the mentions button open their menus through the
+    // ordinary `contextmenu` handler now (long-press on a phone reaches it, and
+    // holding a rail row is the same gesture everywhere) — the double-tap
+    // versions that used to sit here are gone with the rest of the family.
 
     // Expose category API
 
@@ -2089,15 +1913,171 @@
 
 
 
+    // ─── One source of truth for how a shortcut READS ────────────────────
+
+    // The Shortcuts tab used to be the only place a remap showed up: the
+
+    // read-only list in Display, the search button's tooltip and anything else
+
+    // that names a key were hand-written, so they kept claiming the old
+
+    // binding. Everything that names a shortcut now renders from the LIVE
+
+    // binding (getShortcut), and renderShortcutLabels() re-renders all of it
+
+    // after a remap or a reset.
+
+
+
+    /** The key parts of a binding, as words: ['Ctrl','Shift','K']. */
+
+    function shortcutParts(combo) {
+
+        if (!combo) return [];
+
+        var parts = [];
+
+        if (combo.ctrl) parts.push('Ctrl');
+
+        if (combo.alt) parts.push('Alt');
+
+        if (combo.shift) parts.push('Shift');
+
+        var k = combo.key || '';
+
+        if (k === ' ' || k === 'Spacebar') k = 'Space';
+
+        else if (k === 'ArrowUp') k = '↑';
+
+        else if (k === 'ArrowDown') k = '↓';
+
+        else if (k === 'ArrowLeft') k = '←';
+
+        else if (k === 'ArrowRight') k = '→';
+
+        else if (k.length === 1) k = k.toUpperCase();
+
+        if (k) parts.push(k);
+
+        return parts;
+
+    }
+
+
+
+    /** 'Ctrl+Shift+K' — the plain-text form (tooltips, prose, buttons). */
+
+    function formatShortcut(combo) {
+
+        return shortcutParts(combo).join('+');
+
+    }
+
+
+
+    /** 'Ctrl + Shift + K' as <kbd> chips — the form the lists use. */
+
+    function shortcutKeysHtml(combo) {
+
+        var parts = shortcutParts(combo);
+
+        if (!parts.length) return '';
+
+        var out = [];
+
+        for (var i = 0; i < parts.length; i++) out.push('<kbd>' + parts[i] + '</kbd>');
+
+        return out.join(' + ');
+
+    }
+
+
+
+    /**
+
+     * Re-render EVERY mention of a shortcut from the live bindings.
+
+     *
+
+     * Targets:
+
+     *   * `#display-shortcuts-list` — the read-only list in Settings → Display;
+
+     *   * `[data-shortcut-key="action"]` — any inline mention (text is set);
+
+     *   * `[data-shortcut-title="action"]` — a tooltip; an optional
+
+     *     `data-shortcut-template` (with %s) wraps the binding in a sentence.
+
+     *
+
+     * Safe to call at any time: a missing element is simply skipped, so this
+
+     * runs on boot, after a remap and after a reset.
+
+     */
+
+    function renderShortcutLabels() {
+
+        var list = document.getElementById('display-shortcuts-list');
+
+        if (list) {
+
+            var html = '';
+
+            Object.keys(DEFAULT_SHORTCUTS).forEach(function (action) {
+
+                var s = getShortcut(action);
+
+                if (!s) return;
+
+                html += '<div class="shortcut-row">' + shortcutKeysHtml(s) +
+
+                    ' <span>' + DEFAULT_SHORTCUTS[action].label + '</span></div>';
+
+            });
+
+            list.innerHTML = html;
+
+        }
+
+        try {
+
+            document.querySelectorAll('[data-shortcut-key]').forEach(function (el) {
+
+                var s = getShortcut(el.getAttribute('data-shortcut-key'));
+
+                if (s) el.textContent = formatShortcut(s);
+
+            });
+
+            document.querySelectorAll('[data-shortcut-title]').forEach(function (el) {
+
+                var s = getShortcut(el.getAttribute('data-shortcut-title'));
+
+                if (!s) return;
+
+                var tmpl = el.getAttribute('data-shortcut-template');
+
+                el.setAttribute('title', tmpl ? tmpl.replace('%s', formatShortcut(s)) : formatShortcut(s));
+
+            });
+
+        } catch (_) {}
+
+    }
+
+
+
     function renderShortcutSettings(container) {
 
         var custom = loadShortcuts();
 
         var html = '<div class="shortcut-settings">';
 
-        html += '<h3 style="color:#e0e0e0;margin:16px 0 8px">Keyboard Shortcuts</h3>';
+        html += '<h3 class="u-203546eb" >Keyboard Shortcuts</h3>';
 
-        html += '<p style="color:#888;font-size:12px;margin-bottom:12px">Click a shortcut to remap it. Press the new key combination to set it.</p>';
+        html += '<p class="u-95638582" >Click a shortcut to remap it. Press the new key combination to set it.</p>';
 
 
 
@@ -2107,7 +2087,7 @@
 
             var current = custom[action] || def;
 
-            var display = (current.ctrl ? 'Ctrl+' : '') + (current.shift ? 'Shift+' : '') + (current.key ? current.key.toUpperCase() : '');
+            var display = formatShortcut(current);
 
 
 
@@ -2181,7 +2161,7 @@
 
 
 
-                    var display = (combo.ctrl ? 'Ctrl+' : '') + (combo.shift ? 'Shift+' : '') + combo.key.toUpperCase();
+                    var display = formatShortcut(combo);
 
                     btn.textContent = display;
 
@@ -2191,9 +2171,13 @@
 
 
 
-                    // Rebind shortcuts
+                    // Rebind shortcuts, and repaint every other place that names
+
+                    // one (Display tab list, tooltips) from the new binding.
 
                     bindAllShortcuts();
+
+                    renderShortcutLabels();
 
                 }
 
@@ -2220,6 +2204,8 @@
                 renderShortcutSettings(container);
 
                 bindAllShortcuts();
+
+                renderShortcutLabels();
 
             });
 
@@ -2517,9 +2503,13 @@
 
         preview = preview.substring(0, 120);
 
-        bar.innerHTML = '<span class="reply-bar-text">Replying to <strong>' + (senderName || 'message') + '</strong>: ' + preview + '</span>' +
+        bar.innerHTML = '<span class="reply-bar-text">Replying to <strong>' + escapeHtml(senderName || 'message') + '</strong>: ' + escapeHtml(preview) + '</span>' +
 
-            '<button class="reply-bar-close" onclick="document.getElementById(\'reply-bar\').style.display=\'none\'">&times;</button>';
+            '<button class="reply-bar-close">&times;</button>';
+
+        var replyBarClose = bar.querySelector('.reply-bar-close');
+
+        if (replyBarClose) replyBarClose.addEventListener('click', function () { bar.style.display = 'none'; });
 
         bar.style.display = 'flex';
 
@@ -2544,6 +2534,14 @@
     window.renderShortcutSettings = renderShortcutSettings;
 
     window.getShortcut = getShortcut;
+
+    window.renderShortcutLabels = renderShortcutLabels;
+
+    window.formatShortcut = formatShortcut;
+
+    // Boot: fill the Display list and any inline mention with the live bindings.
+
+    renderShortcutLabels();
 
 
 
@@ -2749,10 +2747,17 @@
 
     function downloadCssFile(fileData) {
         var blob = new Blob([JSON.stringify(fileData)], { type: 'application/json' });
+        var name = 'e2e_css_' + new Date().toISOString().slice(0, 10) + '.e2ecss';
+        // Native save inside a shell (box-shell.js); a plain download in a
+        // browser, where the anchor is all that is needed.
+        if (typeof window.saveBlobToDisk === 'function') {
+            window.saveBlobToDisk(blob, name);
+            return;
+        }
         var url = URL.createObjectURL(blob);
         var a = document.createElement('a');
         a.href = url;
-        a.download = 'e2e_css_' + new Date().toISOString().slice(0, 10) + '.e2ecss';
+        a.download = name;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -2949,19 +2954,24 @@
 
     function fetchCssSlots() {
         if (_cssSlotsCache) return Promise.resolve(_cssSlotsCache);
-        return authFetch('/api/user-css/slots').then(function (r) { return r.json(); }).then(function (data) {
+        return authFetch('/api/user-css/slots').then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        }).then(function (data) {
             _cssSlotsCache = data;
             return data;
         }).catch(function () {
-            _cssSlotsCache = { slot1: { encrypted_css: '' }, slot2: { encrypted_css: '' }, active_slot: 0 };
-            return _cssSlotsCache;
+            // Do NOT cache the failure: on startup the session token can still
+            // be restoring from secure storage, and caching `active_slot: 0`
+            // here would silently drop the user's CSS for the whole session.
+            return { slot1: { encrypted_css: '' }, slot2: { encrypted_css: '' }, active_slot: 0, _failed: true };
         });
     }
 
     function invalidateCssSlotCache() { _cssSlotsCache = null; }
 
     function renderCustomCssSettings(container) {
-        container.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text-muted)"><div style="display:inline-block;width:28px;height:28px;border:3px solid #444;border-top-color:var(--accent,#4fc3f7);border-radius:50%;animation:css-spin .6s linear infinite"></div><div style="margin-top:8px;font-size:13px">Loading CSS settings\u2026</div><style>@keyframes css-spin{to{transform:rotate(360deg)}}</style></div>';
+        container.innerHTML = '<div class="u-3936d22c" ><div class="u-56c28acc" style="display:inline-block"></div><div class="u-fc09feb0" >Loading CSS settings\u2026</div></div>';
 
         fetchCssSlots().then(function (slotsData) {
             var activeSlot = slotsData.active_slot || 0;
@@ -2971,10 +2981,10 @@
             var html = '<div class="custom-css-settings-inner">';
 
             // ── Slot Selector ──
-            html += '<div style="margin-bottom:16px">';
-            html += '<h3 style="color:var(--text-primary);margin:0 0 8px;font-size:14px">CSS Source</h3>';
-            html += '<p style="color:var(--text-muted);font-size:12px;margin:0 0 12px">Choose which stylesheet to use. Custom CSS is encrypted and stored on the server.</p>';
-            html += '<div style="display:flex;gap:8px;flex-wrap:wrap">';
+            html += '<div class="u-87c136df" >';
+            html += '<h3 class="u-87d82625" >CSS Source</h3>';
+            html += '<p class="u-a3ede179" >Choose which stylesheet to use. Custom CSS is encrypted and stored on the server.</p>';
+            html += '<div class="u-4725bb71" style="display:flex">';
 
             var slots = [
                 { id: 0, label: 'Default', desc: 'App default stylesheet', hasContent: true, color: '#666' },
@@ -2987,7 +2997,7 @@
                 var opacity = (!active && !s.hasContent) ? '0.5' : '1';
                 html += '<div data-css-slot="' + s.id + '" style="cursor:pointer;padding:10px 16px;border-radius:8px;border:2px solid ' + (active ? s.color : '#333') + ';background:' + (active ? s.color + '22' : '#1a1a2e') + ';min-width:120px;text-align:center;opacity:' + opacity + ';transition:all .2s">';
                 html += '<div style="color:' + (active ? s.color : '#ccc') + ';font-weight:600;font-size:13px;margin-bottom:4px">' + s.label + '</div>';
-                html += '<div style="color:#888;font-size:10px">' + s.desc + '</div>';
+                html += '<div class="u-f3a25817" >' + s.desc + '</div>';
                 html += '</div>';
             });
 
@@ -3053,22 +3063,22 @@
             }
 
             // ── Action Buttons ──
-            html += '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">';
+            html += '<div class="u-3a876f81" style="display:flex">';
 
             if (isEditing && parseInt(isEditing) === activeSlot) {
-                html += '<button id="css-save-slot" style="padding:10px 20px;border-radius:8px;border:none;background:linear-gradient(135deg,#4fc3f7,#29b6f6);color:#fff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s;box-shadow:0 2px 8px rgba(79,195,247,0.3)">' + icon('check') + ' Save & Apply</button>';
-                html += '<button id="css-preview" style="padding:10px 20px;border-radius:8px;border:2px solid #4fc3f7;background:transparent;color:#4fc3f7;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('eye') + ' Preview</button>';
-                html += '<button id="css-import-file" style="padding:10px 20px;border-radius:8px;border:2px solid #666;background:rgba(255,255,255,0.05);color:#ccc;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('upload') + ' Import .css</button>';
-                html += '<button id="css-cancel-edit" style="padding:10px 20px;border-radius:8px;border:2px solid #888;background:rgba(255,255,255,0.05);color:#ccc;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('close') + ' Cancel</button>';
-                html += '<button id="css-clear-slot" style="padding:10px 20px;border-radius:8px;border:2px solid #f44336;background:rgba(244,67,54,0.1);color:#f44336;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('trash') + ' Clear Slot</button>';
+                html += '<button class="u-c8d3b8b1" id="css-save-slot" >' + icon('check') + ' Save & Apply</button>';
+                html += '<button class="u-c30d98a7" id="css-preview" >' + icon('eye') + ' Preview</button>';
+                html += '<button class="u-90863b19" id="css-import-file" >' + icon('upload') + ' Import .css</button>';
+                html += '<button class="u-6d5fff1f" id="css-cancel-edit" >' + icon('close') + ' Cancel</button>';
+                html += '<button class="u-94cf6807" id="css-clear-slot" >' + icon('trash') + ' Clear Slot</button>';
             } else if (activeSlot > 0) {
-                html += '<button id="css-copy" style="padding:10px 20px;border-radius:8px;border:none;background:linear-gradient(135deg,#4fc3f7,#29b6f6);color:#fff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s;box-shadow:0 2px 8px rgba(79,195,247,0.3)">' + icon('copy') + ' Copy CSS</button>';
-                html += '<button id="css-edit-slot" style="padding:10px 20px;border-radius:8px;border:2px solid #e0e0e0;background:rgba(224,224,224,0.1);color:#e0e0e0;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('edit') + ' Edit</button>';
-                html += '<button id="css-export" style="padding:10px 20px;border-radius:8px;border:2px solid #7c4dff;background:rgba(124,77,255,0.1);color:#b388ff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('download') + ' Export</button>';
-                html += '<button id="css-import-backup" style="padding:10px 20px;border-radius:8px;border:2px solid #7c4dff;background:rgba(124,77,255,0.1);color:#b388ff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('upload') + ' Import Backup</button>';
+                html += '<button class="u-c8d3b8b1" id="css-copy" >' + icon('copy') + ' Copy CSS</button>';
+                html += '<button class="u-5778f204" id="css-edit-slot" >' + icon('edit') + ' Edit</button>';
+                html += '<button class="u-5607bbc6" id="css-export" >' + icon('download') + ' Export</button>';
+                html += '<button class="u-5607bbc6" id="css-import-backup" >' + icon('upload') + ' Import Backup</button>';
             } else {
-                html += '<button id="css-copy" style="padding:10px 20px;border-radius:8px;border:none;background:linear-gradient(135deg,#4fc3f7,#29b6f6);color:#fff;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s;box-shadow:0 2px 8px rgba(79,195,247,0.3)">' + icon('copy') + ' Copy CSS</button>';
-                html += '<button id="css-refresh" style="padding:10px 20px;border-radius:8px;border:2px solid #4fc3f7;background:transparent;color:#4fc3f7;font-weight:600;font-size:13px;cursor:pointer;transition:all .2s">' + icon('refresh') + ' Refresh</button>';
+                html += '<button class="u-c8d3b8b1" id="css-copy" >' + icon('copy') + ' Copy CSS</button>';
+                html += '<button class="u-c30d98a7" id="css-refresh" >' + icon('refresh') + ' Refresh</button>';
             }
 
             html += '</div>';
@@ -3305,14 +3315,30 @@
         });
     }
 
-    // Auto-load active slot CSS on page load
-    function _loadActiveSlotCss() {
+    // Auto-load active slot CSS on page load. Startup races the secure-storage
+    // restore of the session token and identity key, so retry briefly instead
+    // of leaving the user without CSS until they re-open the settings tab.
+    function _loadActiveSlotCss(attempt) {
+        attempt = attempt || 0;
         fetchCssSlots().then(function (data) {
-            if (data.active_slot > 0) _applyServerSlot(data.active_slot);
+            var slot = data.active_slot > 0 ? data['slot' + data.active_slot] : null;
+            if (slot && slot.encrypted_css) {
+                var css = _decryptCss(slot.encrypted_css, slot.nonce);
+                if (css) { applyCustomCss(css); return; }
+            }
+            var pending = !!data._failed || !!(slot && slot.encrypted_css);
+            if (pending && attempt < 20) {
+                setTimeout(function () { _loadActiveSlotCss(attempt + 1); }, 750);
+            }
         });
     }
     window.renderCustomCssSettings = renderCustomCssSettings;
     window.applyCustomCss = applyCustomCss;
     window.invalidateCssSlotCache = invalidateCssSlotCache;
+    // chat.js's startup hook calls this to restore the active CSS slot. It must
+    // be on `window`: everything here lives inside an IIFE, and a bare
+    // `_loadActiveSlotCss` is invisible to chat.js (which loads afterwards), so
+    // the slot CSS would only appear once the settings tab was opened.
+    window._loadActiveSlotCss = _loadActiveSlotCss;
 
 })();

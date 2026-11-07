@@ -20,11 +20,27 @@ function generateCode(len) {
     return code;
 }
 
+// Bump when the server changes how /api/hmac-key derives its value. The server
+// derives the published key from its master (so the master can never be used
+// to compute friend/invite code hashes), and a cache written by an older
+// derivation would silently break isOwn matching, sender resolution and the
+// blocked-friend-requests hash — so a stale cache is discarded and refetched.
+const HMAC_KEY_CACHE_VERSION = '2';
+
+function cachedHmacKey() {
+    try {
+        if (localStorage.getItem('e2e_hmac_key_version') !== HMAC_KEY_CACHE_VERSION) return null;
+        return localStorage.getItem('e2e_hmac_key');
+    } catch (_) {
+        return null;
+    }
+}
+
 // Single-flight guard so concurrent calls (e.g. a burst of renders on a stale
 // session) share one fetch instead of hammering /api/hmac-key.
 let _hmacKeyFetchPromise = null;
 async function ensureHmacKey() {
-    var key = localStorage.getItem('e2e_hmac_key');
+    var key = cachedHmacKey();
     if (key) return key;
     if (_hmacKeyFetchPromise) return _hmacKeyFetchPromise;
     _hmacKeyFetchPromise = (async function () {
@@ -34,6 +50,7 @@ async function ensureHmacKey() {
                 var data = await res.json();
                 if (data.hmac_key) {
                     localStorage.setItem('e2e_hmac_key', data.hmac_key);
+                    localStorage.setItem('e2e_hmac_key_version', HMAC_KEY_CACHE_VERSION);
                     return data.hmac_key;
                 }
             }
@@ -164,6 +181,31 @@ function setDmChannelId(id) {
 }
 let isUploading = false;
 let _uploadAbortController = null;
+// Cancel must be real: the batch the user is uploading is only ever referenced
+// by a message once EVERY file in it finished and the message went out, so
+// cancelling has to delete whatever already reached the server. These track the
+// ids needed to do that (per-batch, plus the one currently in flight so an
+// abort mid-chunk still gets purged).
+let _uploadCancelled = false;
+let _uploadBatchFileIds = [];
+let _uploadInFlightFileId = null;
+// The sticker/GIF/emoji uploader has its own controller for the same reason.
+let _stickerUploadAbort = null;
+
+/**
+ * Delete file records the server still holds for a cancelled upload.
+ * Fire-and-forget: the user already moved on, and the server refuses to delete
+ * anything a message references, so a late call can never break a sent message.
+ */
+function _purgeUploadFiles(ids) {
+    (ids || []).forEach(function (id) {
+        if (!id) return;
+        try {
+            authFetch('/api/files/' + encodeURIComponent(id), { method: 'DELETE' })
+                .catch(function () {});
+        } catch (_) {}
+    });
+}
 let isSendingSticker = false;
 let selectedFiles = [];
 let currentServerMemberList = [];
@@ -179,6 +221,15 @@ var mutedServers = [];
 var mutedChannels = [];
 var mutedFolders = [];
 var blockedUsers = [];
+// The signed-in user's id, read live from the stored session. Several
+// top-level helpers (the ⋯ menu, blockUser) used to guess at a `myUserId` that
+// only exists as a LOCAL inside the message renderers, so `typeof myUserId`
+// was always `undefined` there: the ⋯ menu computed isOwn=false for every
+// message and stopped offering Edit/Delete, and "Block User" was offered on
+// your own messages. This is the one accessor they should share.
+function signedInUserId() {
+    try { return (JSON.parse(localStorage.getItem('user') || '{}') || {}).id || ''; } catch (_) { return ''; }
+}
 async function loadBlockedUsers() {
     try {
         const res = await authFetch('/api/blocks');
@@ -188,8 +239,21 @@ async function loadBlockedUsers() {
 }
 function isUserBlocked(userId) { return blockedUsers.indexOf(userId) !== -1; }
 async function blockUser(userId) {
-    await authFetch('/api/blocks/' + userId, { method: 'PUT' });
-    blockedUsers.push(userId);
+    // Never block yourself. The server refuses it, but the local list used to be
+    // updated no matter what came back — so an empty failure still pushed our own
+    // id into `blockedUsers` and the app hid our own messages as "blocked".
+    if (!userId || userId === signedInUserId()) {
+        showToast('You cannot block yourself');
+        return;
+    }
+    try {
+        const res = await authFetch('/api/blocks/' + userId, { method: 'PUT' });
+        if (res && !res.ok) { showToast('Could not block that user'); return; }
+    } catch (_) {
+        showToast('Could not block that user');
+        return;
+    }
+    if (blockedUsers.indexOf(userId) === -1) blockedUsers.push(userId);
     showToast('User blocked');
 }
 async function unblockUser(userId) {
@@ -391,6 +455,42 @@ let emojiCache = {};
 let emojiBlobCache = {}; // name -> blob URL
 let currentFileIndex = 0;    // Profile cache: file_id -> blob URL
 var profilePicCache = {};
+// Bound the profile-picture cache. Each entry can hold a decrypted avatar as a
+// blob URL, and blob bytes stay alive until the URL is revoked — an unbounded
+// map is an unbounded memory bill on a phone that sits in a busy server all
+// day. Keys are kept in insertion order; on overflow we drop the oldest
+// quarter and revoke whatever the DOM no longer references.
+var PROFILE_PIC_CACHE_MAX = 250;
+var _profilePicCacheOrder = [];
+function profilePicCachePut(key, url) {
+    if (!key || !url) return url;
+    if (!profilePicCache[key]) _profilePicCacheOrder.push(key);
+    profilePicCache[key] = url;
+    if (_profilePicCacheOrder.length > PROFILE_PIC_CACHE_MAX) _profilePicCacheTrim();
+    return url;
+}
+function _profilePicCacheTrim() {
+    var drop = Math.max(1, Math.floor(PROFILE_PIC_CACHE_MAX / 4));
+    while (drop-- > 0 && _profilePicCacheOrder.length) {
+        var k = _profilePicCacheOrder.shift();
+        var u = profilePicCache[k];
+        delete profilePicCache[k];
+        if (!u || String(u).indexOf('blob:') !== 0) continue;
+        var inUse = false;
+        try {
+            for (var i = 0; i < document.images.length; i++) {
+                if (document.images[i].src === u) { inUse = true; break; }
+            }
+        } catch (_) {}
+        if (inUse) {
+            // Still painted on screen — keep it, and treat it as recently used.
+            profilePicCache[k] = u;
+            _profilePicCacheOrder.push(k);
+        } else {
+            try { URL.revokeObjectURL(u); } catch (_) {}
+        }
+    }
+}
 let myProfile = null; // { display_name, profile_picture_file_id }
 
 /**
@@ -434,6 +534,8 @@ function saveUserDisplayNameCache() {
                 if (entry.username_border_color) saveEntry.ubc = entry.username_border_color;
                 if (entry.profile_picture_file_id) saveEntry.pf = entry.profile_picture_file_id;
                 if (entry.profile_picture_file_key) saveEntry.pk = entry.profile_picture_file_key;
+                if (entry.profile_picture_thumb_file_id) saveEntry.pt = entry.profile_picture_thumb_file_id;
+                if (entry.profile_picture_thumb_file_key) saveEntry.ptk = entry.profile_picture_thumb_file_key;
                 if (entry.profile_banner_file_id) saveEntry.pb_id = entry.profile_banner_file_id;
                 if (entry.profile_banner_file_key) saveEntry.pb_key = entry.profile_banner_file_key;
                 if (Object.keys(saveEntry).length > 0) saveable[uid] = saveEntry;
@@ -463,6 +565,8 @@ function loadUserDisplayNameCache() {
                     if (entry.ubc) userDisplayNameCache[uid].username_border_color = entry.ubc;
                     if (entry.pf) userDisplayNameCache[uid].profile_picture_file_id = entry.pf;
                     if (entry.pk) userDisplayNameCache[uid].profile_picture_file_key = entry.pk;
+                    if (entry.pt) userDisplayNameCache[uid].profile_picture_thumb_file_id = entry.pt;
+                    if (entry.ptk) userDisplayNameCache[uid].profile_picture_thumb_file_key = entry.ptk;
                     if (entry.pb_id) userDisplayNameCache[uid].profile_banner_file_id = entry.pb_id;
                     if (entry.pb_key) userDisplayNameCache[uid].profile_banner_file_key = entry.pb_key;
                 }
@@ -533,6 +637,12 @@ var _keyBlobTimer = null;
 var _keyBlobRev = null;            // revision this device last saw
 var _keyBlobInFlight = false;      // one PUT at a time (queued behind it)
 var _keyBlobQueued = false;
+// One-shot: the FIRST save of this page load must learn the current revision
+// before writing (see saveKeyBlobToServer). Without it the write is blind —
+// base_rev=null — and the server has to accept it however old the copy is,
+// which is exactly how a save composed before a password change could land
+// after it and replace the freshly re-wrapped blob.
+var _keyBlobRevProbed = false;
 function _rememberBlobRev(v) {
     if (typeof v === 'number') _keyBlobRev = v;
 }
@@ -572,16 +682,11 @@ function scheduleKeyBlobSave() {
     }, 1500);
 }
 
-// Password used to wrap the blob, recovered from e2e_encrypted_password.
+// Password used to wrap the blob. 5.6: ONE source of truth —
+// loadDecryptedPassword() (session memory → vault ticket → legacy bootstrap),
+// so the mirror works the same way on every path that can know the password.
 function _keyBlobPassword() {
-    try {
-        const encPw = localStorage.getItem('e2e_encrypted_password');
-        const devKeyStr = localStorage.getItem('e2e_device_key');
-        if (!encPw || !devKeyStr) return null;
-        const dk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(devKeyStr));
-        const pwB64 = E2ECrypto.decodeEncryptedFileKey(encPw, dk);
-        return pwB64 ? atob(pwB64) : null;
-    } catch (_) { return null; }
+    try { return loadDecryptedPassword(); } catch (_) { return null; }
 }
 
 function saveKeyBlobToServer(attempt) {
@@ -590,8 +695,34 @@ function saveKeyBlobToServer(attempt) {
         const t = localStorage.getItem('token');
         const pw = _keyBlobPassword();
         // Not signed in / keys not ready yet — a queued save is pointless.
-        if (!t || !pw) return;
+        // Diagnostics are dev-gated (window.__DEV_LOGS): the messages name
+        // WHICH credential is missing but never any part of one.
+        if (!t) {
+            if (window.__DEV_LOGS) console.error('saveKeyBlobToServer: no auth token available');
+            return;
+        }
+        if (!pw) {
+            if (window.__DEV_LOGS) console.error('saveKeyBlobToServer: missing e2e_encrypted_password or e2e_device_key (no session password recoverable)');
+            return;
+        }
         if (_keyBlobInFlight) { _keyBlobQueued = true; return; }
+        // No revision known yet: read it first. A blind PUT is accepted by the
+        // server regardless of what it overwrites (legacy devices need that),
+        // so this is the only thing standing between a stale in-flight save and
+        // a blob another writer — a password change — just replaced.
+        if (_keyBlobRev === null && !_keyBlobRevProbed) {
+            _keyBlobRevProbed = true;   // a failed probe must not loop
+            _keyBlobInFlight = true;
+            fetch('/api/key-blob', { headers: { 'Authorization': 'Bearer ' + t } })
+                .then(function (r) { return r.json(); })
+                .catch(function () { return null; })
+                .then(function (d) {
+                    _keyBlobInFlight = false;
+                    _captureBlobRev(d);
+                    saveKeyBlobToServer(attempt);
+                });
+            return;
+        }
         _keyBlobInFlight = true;
         const bundle = E2ECrypto.buildKeyBundle();
         const enc = E2ECrypto.encryptKeyBundle(bundle, pw);
@@ -830,6 +961,8 @@ async function fetchAndCacheUserProfile(userId) {
         if (data.profile_picture_file_id !== undefined) userDisplayNameCache[userId].profile_picture_file_id = data.profile_picture_file_id;
         // Extract raw file keys from decrypted profileData
         if (decrypted.profile_picture_file_key !== undefined) userDisplayNameCache[userId].profile_picture_file_key = decrypted.profile_picture_file_key;
+        if (decrypted.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_id = decrypted.profile_picture_thumb_file_id;
+        if (decrypted.profile_picture_thumb_file_key !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_key = decrypted.profile_picture_thumb_file_key;
         if (decrypted.profile_banner_file_id !== undefined) userDisplayNameCache[userId].profile_banner_file_id = decrypted.profile_banner_file_id;
         if (decrypted.profile_banner_file_key !== undefined) userDisplayNameCache[userId].profile_banner_file_key = decrypted.profile_banner_file_key;
         // Persist the derived file keys into the fkc_* media cache (survives
@@ -837,6 +970,9 @@ async function fetchAndCacheUserProfile(userId) {
         // fetch/decrypt chain entirely.
         if (decrypted.profile_picture_file_id && decrypted.profile_picture_file_key) {
             try { fileKeyCache.set(decrypted.profile_picture_file_id, decrypted.profile_picture_file_key); } catch (_) {}
+        }
+        if (decrypted.profile_picture_thumb_file_id && decrypted.profile_picture_thumb_file_key) {
+            try { fileKeyCache.set(decrypted.profile_picture_thumb_file_id, decrypted.profile_picture_thumb_file_key); } catch (_) {}
         }
         if (decrypted.profile_banner_file_id && decrypted.profile_banner_file_key) {
             try { fileKeyCache.set(decrypted.profile_banner_file_id, decrypted.profile_banner_file_key); } catch (_) {}
@@ -879,11 +1015,16 @@ async function fetchServerConversationProfile(userId, serverId, serverKey) {
         // Use !== undefined so explicit null (field was removed) clears the cache.
         if (decrypted.profile_picture_file_id !== undefined) userDisplayNameCache[userId].profile_picture_file_id = decrypted.profile_picture_file_id;
         if (decrypted.profile_picture_file_key !== undefined) userDisplayNameCache[userId].profile_picture_file_key = decrypted.profile_picture_file_key;
+        if (decrypted.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_id = decrypted.profile_picture_thumb_file_id;
+        if (decrypted.profile_picture_thumb_file_key !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_key = decrypted.profile_picture_thumb_file_key;
         if (decrypted.profile_banner_file_id !== undefined) userDisplayNameCache[userId].profile_banner_file_id = decrypted.profile_banner_file_id;
         if (decrypted.profile_banner_file_key !== undefined) userDisplayNameCache[userId].profile_banner_file_key = decrypted.profile_banner_file_key;
         // Persist the derived file keys into the fkc_* media cache too.
         if (decrypted.profile_picture_file_id && decrypted.profile_picture_file_key) {
             try { fileKeyCache.set(decrypted.profile_picture_file_id, decrypted.profile_picture_file_key); } catch (_) {}
+        }
+        if (decrypted.profile_picture_thumb_file_id && decrypted.profile_picture_thumb_file_key) {
+            try { fileKeyCache.set(decrypted.profile_picture_thumb_file_id, decrypted.profile_picture_thumb_file_key); } catch (_) {}
         }
         if (decrypted.profile_banner_file_id && decrypted.profile_banner_file_key) {
             try { fileKeyCache.set(decrypted.profile_banner_file_id, decrypted.profile_banner_file_key); } catch (_) {}
@@ -948,11 +1089,16 @@ async function fetchDmConversationProfile(userId, dmChannelId) {
         // Use !== undefined so explicit null (field was removed) clears the cache.
         if (decrypted.profile_picture_file_id !== undefined) userDisplayNameCache[userId].profile_picture_file_id = decrypted.profile_picture_file_id;
         if (decrypted.profile_picture_file_key !== undefined) userDisplayNameCache[userId].profile_picture_file_key = decrypted.profile_picture_file_key;
+        if (decrypted.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_id = decrypted.profile_picture_thumb_file_id;
+        if (decrypted.profile_picture_thumb_file_key !== undefined) userDisplayNameCache[userId].profile_picture_thumb_file_key = decrypted.profile_picture_thumb_file_key;
         if (decrypted.profile_banner_file_id !== undefined) userDisplayNameCache[userId].profile_banner_file_id = decrypted.profile_banner_file_id;
         if (decrypted.profile_banner_file_key !== undefined) userDisplayNameCache[userId].profile_banner_file_key = decrypted.profile_banner_file_key;
         // Persist the derived file keys into the fkc_* media cache too.
         if (decrypted.profile_picture_file_id && decrypted.profile_picture_file_key) {
             try { fileKeyCache.set(decrypted.profile_picture_file_id, decrypted.profile_picture_file_key); } catch (_) {}
+        }
+        if (decrypted.profile_picture_thumb_file_id && decrypted.profile_picture_thumb_file_key) {
+            try { fileKeyCache.set(decrypted.profile_picture_thumb_file_id, decrypted.profile_picture_thumb_file_key); } catch (_) {}
         }
         if (decrypted.profile_banner_file_id && decrypted.profile_banner_file_key) {
             try { fileKeyCache.set(decrypted.profile_banner_file_id, decrypted.profile_banner_file_key); } catch (_) {}
@@ -1044,6 +1190,23 @@ async function sendProfileKeySync(dmChannelId, conv) {
             payload.encrypted_profile_key = encPicKey.ciphertext;
             payload.profile_key_nonce = encPicKey.nonce;
             payload.profile_key_message_nonce = encPicKey.messageNonce;
+        }
+        // Share the 360x360 preview's own key, so recipients render the small
+        // avatar without ever pulling the full-size picture.
+        if (myProfile && myProfile.profile_picture_thumb_file_id && myProfile.profile_picture_thumb_file_key) {
+            var rawThumbKey = myProfile.profile_picture_thumb_file_key;
+            if (rawThumbKey && rawThumbKey.indexOf(':') > 0) {
+                var dkT = E2ECrypto.decodeEncryptedFileKey(rawThumbKey, identity.privateKey);
+                if (dkT) rawThumbKey = dkT;
+            }
+            var encThumbKey = E2ECrypto.encryptDm(rawThumbKey, dmChannelId, identity.privateKey, otherPubKey);
+            if (encThumbKey) {
+                payload.profile_picture_thumb_file_id = myProfile.profile_picture_thumb_file_id;
+                payload.profile_picture_thumb_file_id_hash = myProfile.profile_picture_thumb_file_id_hash || null;
+                payload.encrypted_profile_thumb_key = encThumbKey.ciphertext;
+                payload.profile_thumb_key_nonce = encThumbKey.nonce;
+                payload.profile_thumb_key_message_nonce = encThumbKey.messageNonce;
+            }
         }
         // Also share banner key if available
         if (myProfile.profile_banner_file_id && myProfile.profile_banner_file_key) {
@@ -1138,6 +1301,20 @@ async function broadcastProfileKeySyncToServer(serverId) {
             payload.encrypted_profile_key = encPicKey.ciphertext;
             payload.profile_key_nonce = encPicKey.nonce;
         }
+
+        // Share the 360x360 preview's own key alongside the picture key.
+        if (myProfile.profile_picture_thumb_file_id && myProfile.profile_picture_thumb_file_key) {
+            var rawThumbKey2 = myProfile.profile_picture_thumb_file_key;
+            if (rawThumbKey2 && rawThumbKey2.indexOf(':') > 0) {
+                var dkT2 = E2ECrypto.decodeEncryptedFileKey(rawThumbKey2, identity.privateKey);
+                if (dkT2) rawThumbKey2 = dkT2;
+            }
+            var encThumbKey2 = E2ECrypto.aeadEncrypt(rawThumbKey2, serverKey);
+            payload.profile_picture_thumb_file_id = myProfile.profile_picture_thumb_file_id;
+            payload.profile_picture_thumb_file_id_hash = myProfile.profile_picture_thumb_file_id_hash || null;
+            payload.encrypted_profile_thumb_key = encThumbKey2.ciphertext;
+            payload.profile_thumb_key_nonce = encThumbKey2.nonce;
+        }
         
         // Also share banner key if available
         if (myProfile.profile_banner_file_id && myProfile.profile_banner_file_key) {
@@ -1164,7 +1341,7 @@ async function broadcastProfileKeySyncToServer(serverId) {
         }
         
         // Only send if there's something to share
-        if (payload.encrypted_profile_key || payload.encrypted_profile_data_key || payload.encrypted_display_name) {
+        if (payload.encrypted_profile_key || payload.encrypted_profile_thumb_key || payload.encrypted_profile_data_key || payload.encrypted_display_name) {
             ws.send(JSON.stringify(payload));
         }
     } catch (e) {
@@ -1442,10 +1619,12 @@ function parseDbTime(str) {
     return isNaN(t) ? null : t;
 }
 
-function renderDevicesPanel() {
+// `quiet` skips the "Loading devices…" flash — the refresh heartbeat uses it so
+// a periodic tick never blanks the list while the user is reading it.
+function renderDevicesPanel(quiet) {
     var listEl = document.getElementById('devices-list');
     if (!listEl) return;
-    listEl.innerHTML = '<div class="session-log-empty">Loading devices…</div>';
+    if (!quiet) listEl.innerHTML = '<div class="session-log-empty">Loading devices…</div>';
     fetch('/api/auth/sessions', { headers: { 'Authorization': 'Bearer ' + token() } })
         .then(function (r) { return r.json(); })
         .then(function (data) {
@@ -1697,10 +1876,24 @@ function computeSearchTokens(query, scope) {
     return E2ECrypto.searchQueryTokens(query, keys);
 }
 
-function queueSearchIndex(channelId, dmChannelId, messageId, plaintext) {
+function queueSearchIndex(channelId, dmChannelId, messageId, plaintext, msgRow) {
     if (!messageId || !plaintext) return;
     var text = extractSearchableText(plaintext);
     if (!text) return;
+    // 5.7: a disappearing message is never indexed — not on the device and not
+    // on the server. Its whole promise is that it goes away, so a durable token
+    // index of any shape would outlive it (plan rule: "disappearing messages
+    // never indexed").
+    if (msgRow && msgRow.expires_at) return;
+    // 5.7: the on-device index is built FIRST and needs no keys at all. In
+    // device-only mode it is also the only thing that happens — no tokens and
+    // no message ids leave the machine.
+    localSearchIndex(
+        channelId, dmChannelId, messageId, text,
+        (msgRow && (msgRow.sender_user_id || msgRow.sender_id)) || null,
+        (msgRow && msgRow.timestamp) || Date.now()
+    );
+    if (localSearchOnlyEnabled()) return;
     var keys = null;
     if (channelId && currentServerId) {
         keys = E2ECrypto.getAllServerKeys(currentServerId) || [];
@@ -1729,6 +1922,9 @@ function flushSearchIndex() {
     _searchIndexFlushTimer = null;
     var pending = _searchIndexPending;
     _searchIndexPending = {};
+    // 5.7: in device-only mode nothing is flushed — the local index already
+    // has what it needs and the server gets no tokens at all.
+    if (localSearchOnlyEnabled()) return;
     for (var bucketKey in pending) {
         var bucket = pending[bucketKey];
         if (!bucket.entries.length) continue;
@@ -1741,6 +1937,146 @@ function flushSearchIndex() {
             body: JSON.stringify(body)
         }).catch(function () {});
     }
+}
+
+// ── 5.7 (FEATURE_PLAN.md): on-device search index ───────────────────────
+// The server-side token index above asks the SERVER to match opaque digests,
+// which still hands over the shape of every query (which tokens, how often,
+// against which bucket). This index keeps search on the machine: entries are
+// built from messages we already decrypted, matched locally, and sent nowhere.
+//
+// At rest it is an ordinary localStorage key, and secure-storage encrypts
+// sensitive keys in place with the session storage key (only the bootstrap keys
+// are plaintext) — so the on-disk copy is ciphertext, not the "durable
+// plaintext copy" the plan warns about. The plan's other rules apply on top:
+// bounded and rotating, disappearing messages never indexed (see
+// queueSearchIndex), and the panic wipe / "Clear All Local Data" drop it with
+// everything else.
+var LOCAL_SEARCH_KEY = 'e2e_local_search';
+var LOCAL_SEARCH_MAX = 1000;   // entries; the oldest fall out first
+var _localSearch = null;
+
+function localSearchOnlyEnabled() {
+    try { return localStorage.getItem('localSearchOnly') === '1'; } catch (_) { return false; }
+}
+
+function _localSearchLoad() {
+    if (_localSearch) return _localSearch;
+    try {
+        var raw = localStorage.getItem(LOCAL_SEARCH_KEY);
+        var parsed = raw ? JSON.parse(raw) : null;
+        _localSearch = (parsed && Array.isArray(parsed.entries)) ? parsed.entries : [];
+    } catch (_) { _localSearch = []; }
+    return _localSearch;
+}
+
+function _localSearchSave() {
+    try {
+        var entries = _localSearchLoad();
+        if (entries.length > LOCAL_SEARCH_MAX) {
+            entries = entries.slice(entries.length - LOCAL_SEARCH_MAX); // rotate
+            _localSearch = entries;
+        }
+        localStorage.setItem(LOCAL_SEARCH_KEY, JSON.stringify({ v: 1, entries: entries }));
+    } catch (_) {}
+}
+
+function localSearchIndex(channelId, dmChannelId, messageId, text, senderId, ts) {
+    if (!messageId || !text) return;
+    var entries = _localSearchLoad();
+    for (var i = 0; i < entries.length; i++) {
+        if (entries[i].id === messageId) return; // already indexed
+    }
+    entries.push({
+        id: messageId,
+        kind: channelId ? 'ch' : 'dm',
+        cid: channelId || dmChannelId,
+        sid: channelId ? currentServerId : null,
+        sender: senderId || null,
+        ts: ts || Date.now(),
+        text: String(text).slice(0, 200),
+    });
+    _localSearchSave();
+}
+
+function localSearchQuery(query, scope, limit) {
+    var q = String(query || '').toLowerCase().trim();
+    if (!q) return [];
+    var entries = _localSearchLoad();
+    var out = [];
+    for (var i = entries.length - 1; i >= 0 && out.length < (limit || 50); i--) {
+        var e = entries[i];
+        if (scope && scope.type === 'channel' && !(e.kind === 'ch' && e.cid === scope.channelId)) continue;
+        if (scope && scope.type === 'dm' && !(e.kind === 'dm' && e.cid === scope.dmChannelId)) continue;
+        if (e.text && e.text.toLowerCase().indexOf(q) !== -1) out.push(e);
+    }
+    return out;
+}
+
+// Test hook (R8): drive the on-device index directly. `queue` is the REAL
+// ingestion path (including the disappearing-message guard), so a test can
+// prove that guard rather than re-implementing it.
+window.__localSearchTest = {
+    queue: function (channelId, dmChannelId, messageId, plaintext, msgRow) {
+        queueSearchIndex(channelId, dmChannelId, messageId, plaintext, msgRow || {});
+    },
+    query: localSearchQuery,
+    count: function () { return _localSearchLoad().length; },
+    only: localSearchOnlyEnabled,
+    max: LOCAL_SEARCH_MAX,
+    key: LOCAL_SEARCH_KEY,
+    clear: function () {
+        _localSearch = null;   // drop the cache so the next read hits storage
+        try { localStorage.removeItem(LOCAL_SEARCH_KEY); } catch (_) {}
+    },
+    // The TRUE on-disk value (bypasses the secure-storage interceptor), so a
+    // test can prove the stored copy is ciphertext and not the message text.
+    raw: function () {
+        try {
+            if (window._secGetRaw) return window._secGetRaw(LOCAL_SEARCH_KEY);
+            return localStorage.getItem(LOCAL_SEARCH_KEY);
+        } catch (_) { return null; }
+    },
+};
+
+// Rows carry the SAME data attributes the palette's click handler already
+// understands, so jumping to a message works exactly as it does for server
+// results.
+function renderLocalSearchResults(entries, query) {
+    var list = document.getElementById('search-results');
+    if (!list) return;
+    var hint = document.getElementById('search-hint');
+    if (hint) hint.style.display = 'none';
+    if (!entries || !entries.length) {
+        list.innerHTML = '<div class="search-results-empty">No messages found on this device</div>';
+        return;
+    }
+    var html = '';
+    for (var i = 0; i < entries.length; i++) {
+        var e = entries[i];
+        var cached = userDisplayNameCache[e.sender] || {};
+        var name = cached.username || cached.display_name || e.sender || 'Unknown';
+        var avatar = '<div class="search-result-avatar">' + escapeHtml(String(name).charAt(0).toUpperCase()) + '</div>';
+        var context = '';
+        if (e.kind === 'dm') {
+            var conv = (dmConversations || []).find(function (c) { return c.dm_channel_id === e.cid; });
+            context = escapeHtml((conv && (conv.other_display_name || conv.other_username)) || 'Direct message');
+        } else {
+            var row = document.querySelector('.channel-item[data-id="' + e.cid + '"]');
+            var chName = row ? (row.textContent || '').trim() : '';
+            context = chName ? '#' + escapeHtml(chName) : 'Server channel';
+        }
+        var snippet = escapeHtml(e.text || '');
+        if (snippet.length > 140) snippet = snippet.substring(0, 140) + '…';
+        html += '<div class="search-result-item" data-mid="' + escapeAttr(e.id) + '" data-dm="' + (e.kind === 'dm' ? escapeAttr(e.cid) : '') + '" data-cid="' + (e.kind === 'ch' ? escapeAttr(e.cid) : '') + '" data-sid="' + (e.sid ? escapeAttr(e.sid) : '') + '">' +
+            avatar +
+            '<div class="search-result-body">' +
+                '<div class="search-result-head"><span class="search-result-name">' + escapeHtml(name) + '</span><span class="search-result-context">' + context + '</span><span class="search-result-time">device</span></div>' +
+                '<div class="search-result-snippet">' + snippet + '</div>' +
+            '</div>' +
+        '</div>';
+    }
+    list.innerHTML = html;
 }
 
 // ---- Search palette ----
@@ -2827,6 +3163,15 @@ function runSearch() {
 
 async function doSearch(query) {
     var seq = ++_searchSeq;
+    // 5.7 device-only mode: answer from the local index and send nothing.
+    if (localSearchOnlyEnabled()) {
+        if (query && query.trim().length < 2) {
+            renderSearchResults({ empty: true, reason: 'Type at least 2 characters to search' });
+            return;
+        }
+        renderLocalSearchResults(localSearchQuery(query, _searchScope, 50), query);
+        return;
+    }
     var params = [];
     if (_searchScope.type === 'channel') params.push('channel_id=' + encodeURIComponent(_searchScope.channelId));
     else if (_searchScope.type === 'dm') params.push('dm_channel_id=' + encodeURIComponent(_searchScope.dmChannelId));
@@ -2999,7 +3344,7 @@ async function renderSearchResults(results) {
             if (snippet.length > 140) snippet = snippet.substring(0, 140) + '…';
             snippet = escapeHtml(snippet);
         } else {
-            snippet = '<span style="color:#888">[encrypted]</span>';
+            snippet = '<span class="u-8b490eb6" >[encrypted]</span>';
         }
         var timeStr = searchTime(r.timestamp);
         html += '<div class="search-result-item" data-mid="' + escapeAttr(r.id) + '" data-dm="' + (r.dm_channel_id ? escapeAttr(r.dm_channel_id) : '') + '" data-cid="' + (r.channel_id ? escapeAttr(r.channel_id) : '') + '" data-sid="' + (r.server_id ? escapeAttr(r.server_id) : '') + '">' +
@@ -3286,7 +3631,339 @@ async function decryptDmMessageForDisplay(m) {
     }
 }
 
+// ── 4.2: mini call window (?mini=1) — controls-only second view ────────
+// This window never boots the chat app (a second WS session with the same
+// device id would fight the main window — the guard in DOMContentLoaded
+// returns before the token gate). It renders status + three buttons; every
+// button emits `box:mini-control` for the MAIN window (which owns the call)
+// to act on, and the main window pushes `box:call-state` back. No decrypted
+// conversation content is ever rendered here, and no second identity exists
+// on the wire.
+var IS_MINI_WINDOW = /[?&]mini=1/.test(location.search);
+function bootMiniWindow() {
+    document.documentElement.classList.add('mini-window');
+    var st = document.createElement('style');
+    st.textContent = [
+        'html.mini-window, html.mini-window body { background:#111214 !important; overflow:hidden !important; }',
+        'html.mini-window body > * { display:none !important; }',
+        'html.mini-window #mini-call-bar { display:flex !important; }',
+        '#mini-call-bar { position:fixed; inset:0; display:none; flex-direction:column; gap:10px; align-items:center; justify-content:center; color:#fff; font-family:system-ui,sans-serif; background:#111214; }',
+        '#mini-call-bar .mini-status { font-size:12px; opacity:.85; text-align:center; padding:0 10px; }',
+        '#mini-call-bar .mini-row { display:flex; gap:8px; }',
+        '#mini-call-bar button { padding:7px 11px; border-radius:6px; border:1px solid #333; background:#1f2023; color:#eee; cursor:pointer; font-size:12px; }',
+        '#mini-call-bar button:hover { background:#2a2b2f; }',
+        '#mini-call-bar #mini-close { position:absolute; top:4px; right:6px; padding:1px 7px; font-size:11px; }',
+    ].join('\n');
+    document.head.appendChild(st);
+    var bar = document.createElement('div');
+    bar.id = 'mini-call-bar';
+    bar.innerHTML = [
+        '<button id="mini-close" title="Close mini window">✕</button>',
+        '<div class="mini-status" id="mini-status">Waiting for the main window…</div>',
+        '<div class="mini-row">',
+        '  <button id="mini-mute">Mute</button>',
+        '  <button id="mini-deafen">Deafen</button>',
+        '  <button id="mini-hangup">Leave</button>',
+        '</div>',
+    ].join('');
+    document.body.appendChild(bar);
+    var emit = function (name, payload) {
+        try {
+            var t = window.__TAURI__;
+            if (t && t.event && typeof t.event.emit === 'function') t.event.emit(name, payload);
+        } catch (_) {}
+    };
+    var setStatus = function (msg) { var el = document.getElementById('mini-status'); if (el) el.textContent = msg; };
+    var applyState = function (s) {
+        if (!s || typeof s !== 'object') return;
+        setStatus((s.in_call ? 'In call' : 'Not in a call')
+            + ' · ' + (s.muted ? 'muted' : 'live')
+            + (s.deafened ? ' · deafened' : '')
+            + (typeof s.peers === 'number' ? ' · ' + s.peers + ' peer(s)' : ''));
+        var mb = document.getElementById('mini-mute');
+        if (mb) mb.textContent = s.muted ? 'Unmute' : 'Mute';
+    };
+    window.__miniApplyState = applyState;
+    document.getElementById('mini-mute').addEventListener('click', function () { emit('box:mini-control', { action: 'mute' }); });
+    document.getElementById('mini-deafen').addEventListener('click', function () { emit('box:mini-control', { action: 'deafen' }); });
+    document.getElementById('mini-hangup').addEventListener('click', function () { emit('box:mini-control', { action: 'hangup' }); });
+    document.getElementById('mini-close').addEventListener('click', function () { emit('box:mini-window', { open: false }); });
+    try {
+        var tauri = window.__TAURI__;
+        if (tauri && tauri.event && typeof tauri.event.listen === 'function') {
+            tauri.event.listen('box:call-state', function (e) {
+                var p = e && e.payload;
+                if (p && typeof p === 'object' && typeof p.in_call === 'boolean') applyState(p);
+            });
+        }
+    } catch (_) {}
+}
+
+// ── 4.4: deep links (e2e-chat://channel/<id> | e2e-chat://dm/<id>) ──────
+// The shell hands us the raw URL; the ONLY thing accepted is one of our two
+// routes with id-shaped remainder. Anything else — a foreign scheme, a query,
+// credentials, a host — is dropped: the link target must never be something
+// the shell could be steered into loading behind the remote-origin IPC grant
+// (FEATURE_PLAN §4.4). Ids only; the server already knows every id mapping.
+window.__handleDeepLink = function (url) {
+    var m = /^e2e-chat:\/\/(channel|dm)\/([A-Za-z0-9_-]{1,64})$/.exec(String(url || ''));
+    if (!m) { console.warn('[deeplink] rejected: not an in-scope id route'); return false; }
+    var type = m[1], id = m[2];
+    var sel = type === 'channel'
+        ? '.channel-item[data-id="' + id + '"]'
+        : '.dm-item[data-dm-id="' + id + '"]';
+    var row = document.querySelector(sel);
+    if (row && typeof row.click === 'function') { row.click(); return true; }
+    // Not on screen yet (wrong server, list still rendering): remember it;
+    // _applyPendingDeepLink clicks it as soon as the row exists.
+    try { localStorage.setItem('pendingDeepLink', JSON.stringify({ type: type, id: id })); } catch (_) {}
+    if (typeof showToast === 'function') showToast('Opening that conversation as soon as the list loads…');
+    return true;
+};
+function _applyPendingDeepLink() {
+    var raw = null;
+    try { raw = localStorage.getItem('pendingDeepLink'); } catch (_) {}
+    if (!raw) return;
+    try {
+        var p = JSON.parse(raw);
+        var sel = p.type === 'channel'
+            ? '.channel-item[data-id="' + p.id + '"]'
+            : '.dm-item[data-dm-id="' + p.id + '"]';
+        var row = document.querySelector(sel);
+        if (!row) return; // keep waiting — another render may carry it
+        try { localStorage.removeItem('pendingDeepLink'); } catch (_) {}
+        row.click();
+    } catch (_) { try { localStorage.removeItem('pendingDeepLink'); } catch (_) {} }
+}
+setInterval(_applyPendingDeepLink, 3000);
+window.__deepLinkListen = function () {
+    try {
+        var t = window.__TAURI__;
+        if (!t || !t.event || typeof t.event.listen !== 'function') return;
+        t.event.listen('deep-link://new-url', function (e) {
+            var p = e && e.payload;
+            // The plugin emits an ARRAY of urls (`vec![url]`), a bare string,
+            // or an object — accept all three, use the first entry.
+            var url = typeof p === 'string' ? p
+                : (Array.isArray(p) ? p[0]
+                : (p && (p.url || p.primaryUrl))) || '';
+            window.__handleDeepLink(url);
+        });
+    } catch (_) {}
+};
+
+// Hand files to the SAME queue the picker uses — DataTransfer → #file-input →
+// handleFileSelect — so a share-sheet import (3.4) shares the upload pipeline
+// (and its encryption) exactly.
+function queueFilesForComposer(files) {
+    var input = document.getElementById('file-input');
+    if (!input || !files || !files.length) return false;
+    try {
+        var dt = new DataTransfer();
+        files.forEach(function (f) { dt.items.add(f); });
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+    } catch (e) {
+        console.warn('[queue] could not queue files:', e);
+        return false;
+    }
+}
+
+// ── 3.4: share into the app (Android share sheet) ──────────────────────
+// The native side stages what was shared — text in process memory, files
+// copied into the APP's own cache — until this poll consumes it (boot + every
+// return to the foreground), then discards it: the inbound FIFO never keeps a
+// message body on disk (plan: file URIs only, never message text). What lands
+// goes into the composer of the conversation that is open; the user still
+// presses Send, and encryption happens on the normal send path.
+async function pollSharedIntoComposer() {
+    var t = window.__TAURI__;
+    if (!t || !t.core || typeof t.core.invoke !== 'function') return;
+    if (!/Android/i.test(navigator.userAgent || '')) return;
+    try {
+        var pending = await t.core.invoke('plugin:box-shell|sharedPending');
+        if (!pending || !pending.staged) return;
+        var files = [];
+        if (Array.isArray(pending.files)) {
+            for (var i = 0; i < pending.files.length; i++) {
+                var meta = pending.files[i] || {};
+                var read = await t.core.invoke('plugin:box-shell|sharedRead', { index: i });
+                if (!read || !read.dataB64) continue;
+                var bin = atob(read.dataB64);
+                var arr = new Uint8Array(bin.length);
+                for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+                files.push(new File([arr], meta.name || ('shared-' + i), { type: meta.mime || 'application/octet-stream' }));
+            }
+        }
+        try { await t.core.invoke('plugin:box-shell|sharedDiscard'); } catch (_) {}
+        if (files.length) queueFilesForComposer(files);
+        if (pending.text) {
+            var ta = document.getElementById('message-input');
+            if (ta) {
+                ta.value = (ta.value ? ta.value + '\n' : '') + pending.text;
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }
+        if ((files.length || pending.text) && typeof showToast === 'function') {
+            showToast('Shared content added to the composer — press Send to send it encrypted.');
+        }
+    } catch (e) {
+        // The command exists only on the Android box; elsewhere it rejects.
+    }
+}
+
+// ── 5.6: the key vault lock screen ─────────────────────────────────────
+//
+// After the vault migration the storage key exists nowhere on the device in a
+// recoverable form: it is sealed in `e2e_key_vault` under an Argon2id key
+// derived from the password. A cold start therefore has no key, which is NOT
+// the same thing as having no session — the token is still there, just
+// unreadable — so this screen is what the boot shows instead of the "logged
+// out" redirect (which would run the login page's wipe and destroy the very
+// thing the vault protects).
+//
+// One way in: the password. The device holds no other recoverable credential —
+// there is no fingerprint seal and no plaintext key — so a cold start means
+// typing the password, and nothing else can land the app in an unlocked state.
+//
+// The escape hatch is deliberate and total: forget the device (the one wipe
+// path) and sign in again with the password.
+function _vkBridge() {
+    var t = window.__TAURI__;
+    return (t && t.core && typeof t.core.invoke === 'function') ? t : null;
+}
+
+function showVaultLockScreen() {
+    if (document.getElementById('vault-lock-overlay')) return;
+
+    var wrap = document.createElement('div');
+    wrap.id = 'vault-lock-overlay';
+    wrap.className = 'vault-lock-overlay';
+
+    wrap.innerHTML =
+        '<div class="vault-lock-card">' +
+            '<div class="vault-lock-title">Unlock your key vault</div>' +
+            '<p class="vault-lock-hint">Your storage key is sealed with your password on this device — it is no longer kept in a form that can be read from disk. Enter your password to open it.</p>' +
+            '<div class="vault-lock-pw-row u-ec17010e" >' +
+                '<input type="password" id="vault-lock-password" class="modal-input auth-code-input u-a8059227" placeholder="Password" autocomplete="current-password"  />' +
+                '<button type="button" class="toggle-visibility-btn u-6a661cd7" id="toggle-vault-lock-pw" title="Show/Hide" aria-label="Show or hide password" style="display:flex"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>' +
+            '</div>' +
+            '<div class="vault-lock-error" id="vault-lock-error" style="display:none"></div>' +
+            '<button type="button" class="btn btn-primary u-9202fe4c" id="vault-lock-submit" >Unlock</button>' +
+            '<button type="button" class="vault-lock-forget" id="vault-lock-forget">Forget this device and sign in again</button>' +
+        '</div>';
+    document.body.appendChild(wrap);
+
+    // The boot spinner is behind this card and would never come down on its own
+    // (the boot returned at the lock screen, so nothing dismisses it) — it also
+    // sits at z-index 99999, over the card. While locked, THIS is the boot UI.
+    var boot = document.getElementById('loading-overlay');
+    if (boot) boot.style.display = 'none';
+
+    var input = document.getElementById('vault-lock-password');
+    var btn = document.getElementById('vault-lock-submit');
+    var err = document.getElementById('vault-lock-error');
+
+    // The same show/hide control every other password field in the app has —
+    // entering a long password on a phone without a peek is misery.
+    var pwToggle = document.getElementById('toggle-vault-lock-pw');
+    if (pwToggle) {
+        pwToggle.addEventListener('click', function () {
+            var shown = input.type === 'text';
+            input.type = shown ? 'password' : 'text';
+            this.innerHTML = '<svg class="ui-icon" width="14" height="14"><use href="#icon-' +
+                (shown ? 'eye' : 'eye-off') + '"/></svg>';
+        });
+    }
+
+    function fail(msg) {
+        err.textContent = msg;
+        err.style.display = '';
+    }
+
+    async function attempt(password, label) {
+        if (!password) { fail('Enter your password.'); return; }
+        err.style.display = 'none';
+        btn.disabled = true;
+        var prev = btn.textContent;
+        btn.textContent = 'Unlocking…';
+        try {
+            var ok = await window._secUnlockVault(password);
+            if (ok) {
+                // The key is adopted for this tab; reload so every module reads
+                // its values under it from the start.
+                location.reload();
+                return;
+            }
+        } catch (_) {}
+        btn.disabled = false;
+        btn.textContent = prev;
+        fail(label || 'That password does not open the vault.');
+    }
+
+    btn.addEventListener('click', function () { attempt(input.value); });
+    input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); attempt(input.value); }
+    });
+
+    document.getElementById('vault-lock-forget').addEventListener('click', async function () {
+        if (await uiConfirm('Forget this device? All local data (keys, logins, the vault) is wiped and you will sign in again with your password.')) {
+            window.panicWipe('vault-lock');
+        }
+    });
+
+    // Focus the password field. (This used to be `!bioOk` — a leftover from the
+    // biometric unlock that was removed; the undefined name threw a
+    // ReferenceError here, which aborted the whole DOMContentLoaded boot on the
+    // lock screen, so NOTHING after it ran: the box's app-only settings tabs
+    // never got revealed and the page looked half-booted.)
+    if (input) input.focus();
+}
+
+window.__vaultShowLock = showVaultLockScreen;
+
+// ─── Mobile keyboard: compact the app, don't move it ─────────────────────────
+// With the keyboard open, a phone WebView scrolls the *page* up to keep the
+// focused input visible, which takes the header — and the channel name in it —
+// off the top of the screen. The fix has two halves.
+//
+// `index.html`'s viewport meta asks the browser to resize the page for the
+// keyboard (`interactive-widget=resizes-content`, Chrome/Android WebView),
+// which makes the ordinary flex column shrink, so everything compacts where it
+// stands and the input stays above the keys. Where that is not supported the
+// layout viewport keeps its full height and only the *visual* viewport shrinks,
+// so the same measurement is taken here and published as `--kb-inset`, which
+// `.app`'s height subtracts. Either way the top bar never leaves the screen.
+(function initKeyboardCompaction() {
+    var vv = window.visualViewport;
+    if (!vv) return;
+    var root = document.documentElement;
+    function apply() {
+        // How much of the layout the keyboard covers, in CSS px: 0 when the
+        // browser already resized the layout viewport (innerHeight shrank with
+        // it), the keyboard's height when it did not.
+        var covered = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+        if (covered < 40) covered = 0;   // sub-pixel noise, or no keyboard
+        // Only a device with no fine pointer pops a keyboard up over the app;
+        // on a desktop there is nothing to compact for.
+        try { if (!window.matchMedia('(pointer: coarse)').matches) covered = 0; } catch (_) {}
+        root.style.setProperty('--kb-inset', covered + 'px');
+    }
+    vv.addEventListener('resize', apply);
+    vv.addEventListener('scroll', apply);
+    window.addEventListener('orientationchange', apply);
+    apply();
+})();
+
 document.addEventListener('DOMContentLoaded', () => {
+    // 4.2: ?mini=1 boots ONLY the controls view — before the token gate and
+    // everything else, so the mini window never opens a second session.
+    if (IS_MINI_WINDOW) { bootMiniWindow(); return; }
+
+    // 5.6: a locked vault is not a missing session — see showVaultLockScreen().
+    if (window._secLocked) { showVaultLockScreen(); return; }
+
     checkTokenExpiry();
 
     let t = token();
@@ -3312,6 +3989,15 @@ document.addEventListener('DOMContentLoaded', () => {
     window.currentUserId = user ? user.id : null;
     document.getElementById("current-user").textContent = user.username;
     updateSidebarFooter();
+
+    // 4.4 + 3.4: the shell delivers e2e-chat:// links here, and shared content
+    // from the Android share sheet lands in the composer (once at boot, then
+    // on every return to the foreground — the native FIFO discards on read).
+    if (typeof __deepLinkListen === 'function') __deepLinkListen();
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') pollSharedIntoComposer();
+    });
+    pollSharedIntoComposer();
 
     // Scope the ringtone + notification-sound LOCAL caches to the current
     // user. The audio itself is stored encrypted on the server per-account
@@ -3748,13 +4434,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     fileName = new TextDecoder().decode(dec) || fileName;
                 } catch (_) {}
             }
-            // Trigger download
+            // Trigger download (native save inside a shell).
             const blob = new Blob([blobData], { type: mimeType });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url; a.download = fileName; document.body.appendChild(a); a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            triggerBlobDownload(blob, fileName);
         } catch (err) {
             console.error('Vault download error:', err);
             alert('Download failed: ' + err.message);
@@ -3852,7 +4534,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!modal || !list) return;
         const tok = localStorage.getItem('token');
         if (!tok) return;
-        list.innerHTML = '<div style="color:var(--text-muted);padding:12px">Loading vault files...</div>';
+        list.innerHTML = '<div class="u-41e80424" >Loading vault files...</div>';
         modal.style.display = 'flex';
         var sendSI = document.getElementById('vault-send-search');
         if (sendSI) setTimeout(() => sendSI.focus(), 100);
@@ -3860,7 +4542,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const resp = await fetch('/api/vault/files', {
                 headers: { 'Authorization': 'Bearer ' + tok }
             });
-            if (!resp.ok) { list.innerHTML = '<div style="color:var(--text-muted);padding:12px">Failed to load vault files.</div>'; return; }
+            if (!resp.ok) { list.innerHTML = '<div class="u-41e80424" >Failed to load vault files.</div>'; return; }
             const data = await resp.json();
             const files = data.files || [];
             if (files.length === 0) {
@@ -3882,7 +4564,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (err) {
             console.error('Vault send picker error:', err);
-            list.innerHTML = '<div style="color:var(--text-muted);padding:12px">Error loading vault files.</div>';
+            list.innerHTML = '<div class="u-41e80424" >Error loading vault files.</div>';
         }
     }
     document.getElementById('close-vault-send').addEventListener('click', function () {
@@ -3972,17 +4654,36 @@ document.addEventListener('DOMContentLoaded', () => {
             if (tab.dataset.tab !== 'voice-settings' && window._stopHearSelfTest) {
                 window._stopHearSelfTest();
             }
-            // Fetch backup status when security tab opens.
-            if (tab.dataset.tab === 'security-settings') fetchBackupStatus();
+            // Fetch backup status when security tab opens, and re-read the
+            // vault setting so the switch always shows this device's truth.
+            if (tab.dataset.tab === 'security-settings') {
+                fetchBackupStatus();
+                if (typeof refreshVaultPromptUi === 'function') refreshVaultPromptUi();
+            }
             if (tab.dataset.tab === 'user-settings') renderSecurityScheduledList();
             // F13: Render keyboard shortcut settings when shortcuts tab opens.
             if (tab.dataset.tab === 'shortcut-settings' && typeof renderShortcutSettings === 'function') {
                 var sc = document.getElementById('shortcut-settings-container');
                 if (sc) renderShortcutSettings(sc);
             }
+            // Every tab is repainted from the live bindings on open, so a remap
+            // made in the Shortcuts tab is already correct wherever it is named
+            // (the Display tab's list, the search tooltip) with no reload.
+            if (typeof renderShortcutLabels === 'function') renderShortcutLabels();
             if (tab.dataset.tab === 'custom-css-settings' && typeof renderCustomCssSettings === 'function') {
                 var cc = document.getElementById('custom-css-editor-container');
                 if (cc) renderCustomCssSettings(cc);
+            }
+            // F15: custom icon packs — repaint from the server on every open so
+            // the grid and the slot list always match what is stored.
+            // NOTE: the panel id must stay distinct from the SVG sprite symbol
+            // (there is already a `#icon-settings` gear in the sprite), because
+            // the tab switch below looks the panel up with
+            // `getElementById(tab.dataset.tab)` and would otherwise find the
+            // symbol and leave the panel hidden.
+            if (tab.dataset.tab === 'icon-packs-settings' && window.IconPacks && typeof window.IconPacks.renderTab === 'function') {
+                var ic = document.getElementById('icon-settings-container');
+                if (ic) window.IconPacks.renderTab(ic);
             }
         });
     });
@@ -3991,10 +4692,21 @@ document.addEventListener('DOMContentLoaded', () => {
     // and reopens the setup screen to change it. The Android box has no tray
     // menu, so without this the address could only be changed by wiping app data
     // (a plain browser simply never reveals the tab).
+    // Box app only: the Icons tab (F15). A pack is applied to this app's sprite
+    // and stored encrypted for the account; the same gate as Connection applies,
+    // so the tab exists only where the app runs (desktop box / Android).
+    (function initIconSettingsTab() {
+        const iconTab = document.getElementById('icon-settings-tab');
+        const tauri = window.__TAURI__;
+        if (!iconTab || !tauri || !tauri.core || !tauri.core.invoke) return;
+        iconTab.style.display = '';
+    })();
+
     (function initConnectionSettings() {
         const connTab = document.getElementById('connection-settings-tab');
+        if (!connTab) return;
         const tauri = window.__TAURI__;
-        if (!connTab || !tauri || !tauri.core || !tauri.core.invoke) return;
+        const inBox = !!(tauri && tauri.core && tauri.core.invoke);
         const addrEl = document.getElementById('connection-server-address');
         const changeBtn = document.getElementById('connection-change-server-btn');
 
@@ -4006,8 +4718,17 @@ document.addEventListener('DOMContentLoaded', () => {
         // event / notification / call-service permissions are granted to it).
         if (addrEl) addrEl.textContent = location.origin;
 
+        // The tab is shown in a plain browser too, not just in the box. The
+        // web app is served BY the server, so when that server is gone (host
+        // moved, port changed, machine off) the page can still be running from
+        // the service-worker cache with no way back to the connection screen —
+        // the exact dead end the box's tray menu exists to prevent. In a
+        // browser the only way to switch servers is to navigate to the new
+        // origin, where that server serves the app under its own storage.
         connTab.style.display = '';
-        if (changeBtn) {
+        if (!changeBtn) return;
+
+        if (inBox) {
             // Ask the box for the setup screen over the *event* channel — the one
             // call this page is allowed to make (`core:event:default` includes
             // `emit`). The box opens the setup screen in its own window on
@@ -4024,7 +4745,114 @@ document.addEventListener('DOMContentLoaded', () => {
                     alert('Could not open the server settings: ' + (e && e.message ? e.message : e));
                 });
             });
+            return;
         }
+
+        // Plain browser: ask for the new server's address and navigate there.
+        // Same normalization rules as the box setup screen: default the scheme
+        // to https and the port to 3443 only when the user left them out, so an
+        // explicit :443 (or a path that was pasted) is preserved.
+        changeBtn.addEventListener('click', async function () {
+            // Use the app's in-page dialogs (ui-dialog.js) rather than native
+            // prompt/alert: ui-dialog replaces window.alert/confirm/prompt
+            // everywhere else, the native versions are blocked in the Tauri
+            // webview and unstylable elsewhere, and app sources must not call
+            // them at all (tests/ui-dialogs.spec.ts). ui-dialog.js is loaded on
+            // every page that renders this tab, so a missing helper means the
+            // page is broken — say so instead of falling back to a native popup.
+            if (typeof window.uiPrompt !== 'function') {
+                showToast('Could not open the address prompt — reload the page and try again.');
+                return;
+            }
+            const raw = await window.uiPrompt('Enter the address of the server to connect to:', location.origin);
+            if (raw === null || raw === undefined) return;
+            const target = await normalizeServerAddress(raw);
+            if (!target) return;
+            if (target === location.origin) {
+                return;
+            }
+            // A different origin has its own storage/session, so this is a full
+            // navigation (and a fresh login there). Nothing is sent until the
+            // new server serves its own login page.
+            window.location.href = target + '/login.html';
+        });
+    })();
+
+    // Normalize a user-typed server address to an origin. Returns '' for input
+    // that cannot be an origin (so callers just stop). Mirrors normalize() in
+    // box-setup.html, including the "default the port only when none was typed"
+    // rule (a pasted :443 must survive the URL parser folding it away).
+    async function normalizeServerAddress(raw) {
+        const notify = typeof window.uiAlert === 'function'
+            ? window.uiAlert
+            : function (m) { return Promise.resolve(alert(m)); };
+        const input = String(raw || '').trim();
+        if (!input) return '';
+        const withScheme = /^https?:\/\//i.test(input) ? input : 'https://' + input;
+        if (/^http:\/\//i.test(input)) {
+            await notify('The app can only load https:// addresses.');
+            return '';
+        }
+        try {
+            const u = new URL(withScheme);
+            if (!/:\d+(\/|$|\?|#)/.test(input)) u.port = '3443';
+            return u.origin;
+        } catch (_) {
+            await notify('That does not look like a server address. Enter an IP or hostname, e.g. 100.64.0.1:3443');
+            return '';
+        }
+    }
+
+    // Box app only: Settings → Display → Hardware Acceleration. The shell owns
+    // the value (it is a WebView launch flag applied when the window is built),
+    // so the page asks for it over the event channel and mirrors it into
+    // localStorage for the toggle. Turning it off cannot re-create a running
+    // WebView, so it applies on the next launch — the hint says so.
+    (function initHardwareAcceleration() {
+        const group = document.getElementById('hardware-acceleration-group');
+        const toggle = document.getElementById('hardware-acceleration-toggle');
+        const tauri = window.__TAURI__;
+        // Desktop box only: Android has no `--disable-gpu` flag to set and a
+        // plain browser has no shell to persist the choice in.
+        if (!group || !toggle || !tauri || !tauri.core || !tauri.core.invoke) return;
+        if (/Android/i.test(navigator.userAgent || '')) return;
+
+        const KEY = 'hardware_acceleration';
+        group.style.display = '';
+
+        function emit(event, payload) {
+            const sent = (tauri.event && tauri.event.emit)
+                ? tauri.event.emit(event, payload)
+                : tauri.core.invoke('plugin:event|emit', { event: event, payload: payload });
+            return Promise.resolve(sent).catch(function (e) {
+                console.warn('[box] ' + event + ' failed:', e);
+            });
+        }
+
+        function paint(enabled) {
+            toggle.checked = !!enabled;
+            try { localStorage.setItem(KEY, enabled ? '1' : '0'); } catch (_) {}
+        }
+
+        // Show what this device last saw, then reconcile with what the shell
+        // will actually do at the next launch.
+        let stored = true;
+        try { stored = localStorage.getItem(KEY) !== '0'; } catch (_) {}
+        paint(stored);
+
+        if (tauri.event && tauri.event.listen) {
+            tauri.event.listen('box:hardware-acceleration', function (event) {
+                if (event && event.payload && typeof event.payload.enabled === 'boolean') {
+                    paint(event.payload.enabled);
+                }
+            });
+        }
+        emit('box:get-hardware-acceleration');
+
+        toggle.addEventListener('change', function () {
+            paint(toggle.checked);
+            emit('box:set-hardware-acceleration', { enabled: toggle.checked });
+        });
     })();
 
     // Prime `Notification.permission` inside the box — through the *shim's own*
@@ -4060,20 +4888,68 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!('Notification' in window) || typeof Notification.requestPermission !== 'function') return;
         if (Notification.permission === 'granted') return;
 
-        // Android only: ask once per install. The OS stops prompting after a
-        // refusal, so nagging cannot help, and the dialog only appears while the
-        // app is in the foreground — hence at page load. Desktop is deliberately
-        // NOT remembered: there is no prompt to avoid there, and it has to be
-        // re-corrected on every load because the shim caches the wrong answer.
-        if (/Android/i.test(navigator.userAgent || '')) {
+        var isAndroid = /Android/i.test(navigator.userAgent || '');
+        var ASKED = 'box_notif_permission_asked';
+        var TOLD = 'box_notif_permission_refused_told';
+
+        // Android, and the permission is already refused: Android will not show
+        // the dialog again — it answers "don't ask" from then on — so the only
+        // lever left is the OS settings screen, and nothing in the app can see
+        // that a notification was dropped. That combination is what "we hear the
+        // sound but nothing appears in the bar" was: the sound is the app's own
+        // (played in the WebView), while the notification itself is silently
+        // discarded by Android because POST_NOTIFICATIONS was refused. Say it
+        // once, so it is at least discoverable.
+        if (isAndroid && Notification.permission === 'denied') {
             try {
-                if (localStorage.getItem('box_notif_permission_asked') === '1') return;
-                localStorage.setItem('box_notif_permission_asked', '1');
+                if (localStorage.getItem(TOLD) !== '1') {
+                    localStorage.setItem(TOLD, '1');
+                    window.showToast('Notifications are blocked for E2E Chat. Enable them in Android Settings → Apps → E2E Chat → Notifications to see messages and calls.');
+                }
+            } catch (_) {}
+            return;
+        }
+
+        // Android only: ask once per install. The dialog only appears while the
+        // app is in the foreground — hence at page load — and the OS stops
+        // prompting after a refusal, so nagging cannot help. Desktop is
+        // deliberately NOT remembered: there is no prompt to avoid there, and it
+        // has to be re-corrected on every load because the shim caches the wrong
+        // answer.
+        if (isAndroid) {
+            try {
+                if (localStorage.getItem(ASKED) === '1') return;
             } catch (_) {}
         }
+        var remember = function (state) {
+            // Remember it as "asked" only when the user actually answered. A
+            // dialog dismissed without an answer leaves the permission at
+            // "default", and that must be asked again next launch rather than
+            // latched into silence.
+            if (!isAndroid) return;
+            try {
+                localStorage.setItem(ASKED, state === 'default' ? '0' : '1');
+            } catch (_) {}
+        };
         try {
             var asked = Notification.requestPermission();
-            if (asked && typeof asked.catch === 'function') asked.catch(function () {});
+            if (asked && typeof asked.then === 'function') {
+                asked.then(function (state) {
+                    remember(state || Notification.permission);
+                    // The shim caches the verdict at script-init, so this is also
+                    // the moment the rest of the app learns the real answer.
+                    if (state && state !== 'granted' && state !== 'default' && isAndroid) {
+                        try {
+                            if (localStorage.getItem(TOLD) !== '1') {
+                                localStorage.setItem(TOLD, '1');
+                                window.showToast('Notifications are blocked for E2E Chat. Enable them in Android Settings → Apps → E2E Chat → Notifications.');
+                            }
+                        } catch (_) {}
+                    }
+                }, function () {});
+            } else {
+                remember(Notification.permission);
+            }
         } catch (_) {}
     })();
 
@@ -4085,7 +4961,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             var res = await authFetch('/api/key-blob');
             if (res.status === 404) {
-                el.innerHTML = icon('warning') + ' No key backup found on server. <span style="font-weight:normal;color:var(--text-muted)">(Keys are saved automatically at login and registration.)</span>';
+                el.innerHTML = icon('warning') + ' No key backup found on server. <span class="u-3dc3cf7f" >(Keys are saved automatically at login and registration.)</span>';
                 el.style.color = '#faa61a';
                 return;
             }
@@ -4097,7 +4973,7 @@ document.addEventListener('DOMContentLoaded', () => {
             var data = await res.json();
             var hasBlob = !!(data.encrypted_blob);
             if (!hasBlob) {
-                el.innerHTML = icon('warning') + ' No key backup found on server. <span style="font-weight:normal;color:var(--text-muted)">(Keys are saved automatically at login and registration.)</span>';
+                el.innerHTML = icon('warning') + ' No key backup found on server. <span class="u-3dc3cf7f" >(Keys are saved automatically at login and registration.)</span>';
                 el.style.color = '#faa61a';
                 return;
             }
@@ -4113,7 +4989,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     else timeStr = Math.floor(diff / 86400000) + 'd ago';
                 } catch (_) { timeStr = data.updated_at; }
             }
-            el.innerHTML = icon('check') + ' Key backup exists on server' + (timeStr ? ' <span style="font-weight:normal;color:var(--text-muted)">(last saved ' + timeStr + ')</span>' : '');
+            el.innerHTML = icon('check') + ' Key backup exists on server' + (timeStr ? ' <span class="u-3dc3cf7f" >(last saved ' + timeStr + ')</span>' : '');
             el.style.color = '#43b581';
             // Show age warning if backup is over 30 days old
             var ageEl = document.getElementById('backup-age-warning');
@@ -4123,7 +4999,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     var ageDays = Math.floor((Date.now() - backupMs) / 86400000);
                     if (ageDays >= 30) {
                         ageEl.style.display = 'block';
-                        ageEl.innerHTML = icon('warning') + ' Your backup is ' + ageDays + ' days old. Consider saving a new backup to ensure other devices can restore your keys. <button id="backup-age-save-btn" style="margin-left:8px;padding:4px 12px;border-radius:6px;border:1px solid #faa61a;background:transparent;color:#faa61a;cursor:pointer;font-size:12px;">Save Now</button>';
+                        ageEl.innerHTML = icon('warning') + ' Your backup is ' + ageDays + ' days old. Consider saving a new backup to ensure other devices can restore your keys. <button class="u-715547d7" id="backup-age-save-btn" >Save Now</button>';
                         // Wire the button
                         var saveBtn = document.getElementById('backup-age-save-btn');
                         if (saveBtn) {
@@ -4152,6 +5028,17 @@ document.addEventListener('DOMContentLoaded', () => {
             localStorage.setItem('autoLoadPreviews', autoLoadCheckbox.checked);
         });
     }
+
+    // Profile-picture auto-load setting (separate from media previews)
+    const autoLoadPfpCheckbox = document.getElementById('auto-load-profile-pics');
+    if (autoLoadPfpCheckbox) {
+        autoLoadPfpCheckbox.checked = profilePicsAutoLoadEnabled();
+        autoLoadPfpCheckbox.addEventListener('change', () => {
+            localStorage.setItem('autoLoadProfilePics', autoLoadPfpCheckbox.checked);
+            setProfilePicsAutoLoad(autoLoadPfpCheckbox.checked);
+        });
+    }
+    if (!profilePicsAutoLoadEnabled()) setProfilePicsAutoLoad(false);
 
     // Show-message-timestamps setting: 'always' | 'hover' | 'off' (default
     // 'always', matching the original on-by-default behavior). Controls body
@@ -4205,6 +5092,288 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     applyShowMsgStatus();
 
+    // Message-actions row display mode: 'hover' (default), 'always' or 'off'.
+    // Mirrors the timestamp/status modes via body classes. The row holds pin,
+    // react, edit, delete AND the ⋯ menu button, and it is the SAME row on a
+    // pointer device and on touch (the old rule that showed only ⋯ on touch is
+    // gone — a phone simply has no hover, so 'Always on' is the touch-friendly
+    // choice while hover stays the default everywhere).
+    function getMsgActionsMode() {
+        var stored = localStorage.getItem('show_msg_actions');
+        var mode = stored || 'hover';
+        if (['always', 'hover', 'off'].indexOf(mode) === -1) mode = 'hover';
+        return mode;
+    }
+    function applyShowMsgActions() {
+        var mode = getMsgActionsMode();
+        document.body.classList.toggle('show-msg-actions-always', mode === 'always');
+        document.body.classList.toggle('show-msg-actions-hover', mode === 'hover');
+        document.body.classList.toggle('show-msg-actions-off', mode === 'off');
+    }
+    const showMsgActionsSelect = document.getElementById('show-msg-actions');
+    if (showMsgActionsSelect) {
+        showMsgActionsSelect.value = getMsgActionsMode();
+        showMsgActionsSelect.addEventListener('change', () => {
+            localStorage.setItem('show_msg_actions', showMsgActionsSelect.value);
+            applyShowMsgActions();
+        });
+    }
+    applyShowMsgActions();
+
+    // Touch-drag sensitivity: how far a finger may drift before a pending
+    // long-press drag is abandoned in favour of a scroll. Every touch-drag
+    // implementation (server rail and folders, DMs here; channels/categories in
+    // thread_categories_shortcuts.js; roles in roles.js) reads this shared
+    // threshold, so one setting governs every reorder gesture. It is defined on
+    // `window` because those files load before this one and read it lazily, at
+    // gesture time, rather than capturing it at load.
+    var TOUCH_DRAG_THRESHOLDS = { tight: 6, normal: 10, loose: 18, 'very-loose': 28 };
+    window.touchDragMoveThreshold = function () {
+        var stored = null;
+        try { stored = localStorage.getItem('touch_drag_threshold'); } catch (_) {}
+        if (stored && TOUCH_DRAG_THRESHOLDS[stored] != null) return TOUCH_DRAG_THRESHOLDS[stored];
+        return 10;
+    };
+    (function initTouchDragThreshold() {
+        var sel = document.getElementById('touch-drag-threshold');
+        if (!sel) return;
+        var stored = null;
+        try { stored = localStorage.getItem('touch_drag_threshold'); } catch (_) {}
+        sel.value = (stored && TOUCH_DRAG_THRESHOLDS[stored] != null) ? stored : 'normal';
+        sel.addEventListener('change', function () {
+            try { localStorage.setItem('touch_drag_threshold', sel.value); } catch (_) {}
+        });
+    })();
+
+    // ... and how long the finger must stay still for the *menu*: the other half
+    // of the same gesture. 500 ms by default (Settings → Touch → Hold to Open
+    // Menu). See `attachHoldGesture` for the rules.
+    var TOUCH_HOLD_DEFAULT_MS = 500;
+    window.touchHoldMs = function () {
+        var stored = 0;
+        try { stored = parseInt(localStorage.getItem('touch_hold_ms'), 10); } catch (_) {}
+        if (stored >= 150 && stored <= 3000) return stored;
+        return TOUCH_HOLD_DEFAULT_MS;
+    };
+    (function initTouchHoldMs() {
+        var sel = document.getElementById('touch-hold-ms');
+        if (!sel) return;
+        try {
+            var stored = localStorage.getItem('touch_hold_ms');
+            if (stored && sel.querySelector('option[value="' + stored + '"]')) sel.value = stored;
+            // Nothing stored (or a value no longer offered): show what the code
+            // actually uses, so the select can never claim 300 ms while the
+            // gesture waits 500.
+            else sel.value = String(window.touchHoldMs());
+        } catch (_) {}
+        sel.addEventListener('change', function () {
+            try { localStorage.setItem('touch_hold_ms', sel.value); } catch (_) {}
+        });
+    })();
+
+    // ... and the floor under that window: how long the finger must be STILL
+    // before moving it is allowed to mean "drag". Without a floor, the first
+    // pixel of every scroll raced the drag — scrolling the rail picked servers
+    // up and threw them around under the thumb. 150 ms by default
+    // (Settings → Touch → Minimum Hold).
+    var TOUCH_HOLD_MIN_DEFAULT_MS = 150;
+    window.touchHoldMinMs = function () {
+        var stored = 0;
+        try { stored = parseInt(localStorage.getItem('touch_hold_min_ms'), 10); } catch (_) {}
+        if (isNaN(stored) || stored < 0) stored = TOUCH_HOLD_MIN_DEFAULT_MS;
+        if (stored > 400) stored = 400;
+        // There has to be room between arming and the menu: a minimum at or
+        // above the window would swallow its own drag phase (the menu fires
+        // while the gesture is still un-armed).
+        var max = window.touchHoldMs ? window.touchHoldMs() : TOUCH_HOLD_DEFAULT_MS;
+        if (stored >= max) stored = Math.max(0, max - 100);
+        return stored;
+    };
+    (function initTouchHoldMinMs() {
+        var sel = document.getElementById('touch-hold-min-ms');
+        if (!sel) return;
+        try {
+            var stored = localStorage.getItem('touch_hold_min_ms');
+            if (stored && sel.querySelector('option[value="' + stored + '"]')) sel.value = stored;
+            // Show what the code uses, never the first option in the list.
+            else sel.value = String(window.touchHoldMinMs());
+        } catch (_) {}
+        sel.addEventListener('change', function () {
+            try { localStorage.setItem('touch_hold_min_ms', sel.value); } catch (_) {}
+        });
+    })();
+
+    /**
+     * ONE touch gesture for every reorderable row in the app: the server rail
+     * (icons and folders), the channel list (channels and categories), the DM
+     * list and the roles list.
+     *
+     * The rule is two time bounds around one distance test, and it is the whole
+     * of the mobile interaction now:
+     *
+     *   * the finger goes down and both timers start: the MINIMUM hold
+     *     (`window.touchHoldMinMs()`, 150 ms default, Settings → Touch) and the
+     *     menu window (`window.touchHoldMs()`, 500 ms default);
+     *   * **before the minimum**, moving past the Touch Drag distance means the
+     *     user is scrolling: the gesture is abandoned for that finger — nothing
+     *     drags, no menu opens, and `preventDefault` is never called, so the
+     *     browser scrolls exactly as it always did. This is the half that was
+     *     missing: without it the first pixel of a scroll raced the drag and
+     *     servers, channels and roles jumped around under the thumb;
+     *   * **after the minimum**, if the finger is still inside the distance, the
+     *     gesture is armed: moving past it now **starts the drag** and drops the
+     *     menu timer. If the OS already claimed the gesture as a scroll
+     *     (`e.cancelable === false`) it stays a scroll — fighting the system's
+     *     own slop is exactly the jumpiness the floor exists to stop;
+     *   * if it stays inside the distance for the whole window, the
+     *     **right-click menu opens** — a hold IS a right-click;
+     *   * letting go without either is an ordinary tap, untouched (the click
+     *     handler runs as usual).
+     *
+     * This replaced "hold arms a drag, drift cancels it" plus a family of
+     * double-tap detectors for the menus. Movement now means drag and stillness
+     * means menu, which is what a finger actually expresses — and it let every
+     * mobile double-tap action be deleted rather than tuned.
+     *
+     * `handlers`:
+     *   admit(e)          optional: false to ignore this touchstart entirely
+     *   holdMs            optional: window in ms (default window.touchHoldMs())
+     *   draggableEl       optional: element whose `draggable` is disabled for the
+     *                     gesture (a phone's native long-press drag otherwise
+     *                     kills the touch stream mid-gesture) and restored after
+     *   onHold(x, y)      the window elapsed without movement — open the menu
+     *   onDragStart(x, y)
+     *   onDragMove(x, y)
+     *   onDragEnd(x, y)   only after onDragStart
+     *   onCancel()        the browser cancelled a gesture that had opened a menu
+     *
+     * `preventDefault` is applied only while dragging — never while the gesture
+     * is still deciding, and never once it has become a scroll — so a plain tap
+     * still produces a click and the list can be scrolled from the first frame.
+     * Defined on `window` because the channel and role files load before this
+     * one and bind their rows lazily, at render time.
+     */
+    window.attachHoldGesture = function (el, handlers) {
+        var st = { state: 'idle', timer: null, armTimer: null, x0: 0, y0: 0, x: 0, y: 0 };
+        var dragEl = handlers.draggableEl || null;
+        function clearTimer() {
+            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+            if (st.armTimer) { clearTimeout(st.armTimer); st.armTimer = null; }
+        }
+        function radius() {
+            return window.touchDragMoveThreshold ? window.touchDragMoveThreshold() : 10;
+        }
+        function outside() {
+            return Math.abs(st.x - st.x0) > radius() || Math.abs(st.y - st.y0) > radius();
+        }
+        function settle() {
+            clearTimer();
+            st.state = 'idle';
+            if (dragEl) dragEl.draggable = true;
+        }
+        // A hold opens a menu under the finger; the release that follows would
+        // otherwise also fire the row's click (switching to that server/channel/
+        // DM underneath the open menu). This swallows exactly that one click, and
+        // only for as long as it can plausibly arrive.
+        function swallowNextClick() {
+            var swallow = function (e) { e.stopPropagation(); e.preventDefault(); };
+            el.addEventListener('click', swallow, true);
+            setTimeout(function () { el.removeEventListener('click', swallow, true); }, 500);
+        }
+        el.addEventListener('touchstart', function (e) {
+            if (handlers.admit && !handlers.admit(e)) return;
+            var t = e.touches[0];
+            if (!t) return;
+            if (dragEl) dragEl.draggable = false;
+            st.state = 'pending';
+            st.x0 = st.x = t.clientX;
+            st.y0 = st.y = t.clientY;
+            clearTimer();
+            // The floor first: until it has elapsed, movement belongs to the
+            // browser's scroll and can never become a drag.
+            var minMs = window.touchHoldMinMs ? window.touchHoldMinMs() : 0;
+            if (minMs <= 0) {
+                st.state = 'armed';
+            } else {
+                st.armTimer = setTimeout(function () {
+                    st.armTimer = null;
+                    if (st.state === 'pending') st.state = 'armed';
+                }, minMs);
+            }
+            st.timer = setTimeout(function () {
+                st.timer = null;
+                if (st.state !== 'pending' && st.state !== 'armed') return;
+                st.state = 'held';
+                swallowNextClick();
+                if (handlers.onHold) handlers.onHold(st.x0, st.y0);
+            }, handlers.holdMs || window.touchHoldMs());
+        }, { passive: false });
+        el.addEventListener('touchmove', function (e) {
+            var t = e.touches[0];
+            if (!t) return;
+            st.x = t.clientX;
+            st.y = t.clientY;
+            if (st.state === 'pending') {
+                if (!outside()) return;
+                // Before the minimum hold: a scroll is starting. Hand the gesture
+                // back to the browser — no drag, no menu, no preventDefault — and
+                // never take it up again for this finger.
+                st.state = 'scroll';
+                clearTimer();
+                return;
+            }
+            if (st.state === 'armed') {
+                if (!outside()) return;
+                if (e.cancelable === false) {
+                    // The OS already claimed it as a scroll (its own slop won).
+                    st.state = 'scroll';
+                    clearTimer();
+                    return;
+                }
+                // Past the distance after the floor elapsed: this is a drag.
+                st.state = 'drag';
+                clearTimer();
+                if (handlers.onDragStart) handlers.onDragStart(st.x, st.y);
+            }
+            if (st.state !== 'drag') return;
+            e.preventDefault();
+            if (handlers.onDragMove) handlers.onDragMove(st.x, st.y);
+        }, { passive: false });
+        el.addEventListener('touchend', function (e) {
+            var was = st.state;
+            settle();
+            if (was === 'drag' && handlers.onDragEnd) handlers.onDragEnd(st.x, st.y, e);
+        });
+        el.addEventListener('touchcancel', function () {
+            var was = st.state;
+            settle();
+            if (was === 'held' && handlers.onCancel) handlers.onCancel();
+        });
+        // The browser's own long-press menu is never what we want here: a hold
+        // opens ours, and a drag owns the finger. The row's own contextmenu
+        // handler (bound earlier, for the mouse) still runs first, so this only
+        // suppresses the native menu.
+        el.addEventListener('contextmenu', function (e) {
+            if (st.state !== 'idle') e.preventDefault();
+        });
+        return st;
+    };
+
+    /**
+     * The event object a hold hands to a context menu. The menus only read
+     * `clientX`/`clientY` (and the two no-op guards below), so a hold opens the
+     * very same menu the mouse opens, anchored under the finger — which is what
+     * makes the mobile double-tap detectors unnecessary.
+     */
+    window.touchMenuEvent = function (x, y) {
+        return {
+            clientX: x,
+            clientY: y,
+            preventDefault: function () {},
+            stopPropagation: function () {},
+        };
+    };
+
     // Composer (chat-input bar: + attach, emoji/sticker/gif, text box, send)
     // must only appear when a server TEXT channel or DM conversation is open.
     // The #message-input `disabled` flag is the canonical “in a channel” signal
@@ -4241,6 +5410,13 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (_) {}
         updateComposerVisibility();
     })();
+
+    // Notification privacy is no longer a preference: hiding message content
+    // from the OS is unconditional (see notifContentHidden). The old
+    // `notifHidePreview` key is deleted outright so a device that had the
+    // toggle switched OFF cannot carry a stale "false" forward, and so a synced
+    // key bundle from an older build cannot resurrect one.
+    try { localStorage.removeItem('notifHidePreview'); } catch (_) {}
 
     // Streamer mode toggle
     const streamerToggle = document.getElementById('streamer-mode-toggle');
@@ -4410,6 +5586,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // (each device can have its own). Per-section blur/dim tune how the
     // picture looks behind each surface; off by default (no image set).
     var APP_BG_KEY = 'app_bg';
+    // The animation-rate bounds. These are declared here, above
+    // normalizeAppBgSettings, because that runs while the settings are LOADED —
+    // with them declared further down (where the animated wallpaper lives) a
+    // stored rate was clamped against `undefined` and came back NaN, so every
+    // reload silently dropped a 0.5× wallpaper back to 1×.
+    var MIN_ANIM_SPEED = 0.25;
+    var MAX_ANIM_SPEED = 3;
     var appBgSections = [
         { key: 'strip',   label: 'Server Strip',    defaultBlur: 6,  defaultDim: 55 },
         { key: 'sidebar', label: 'Sidebar',         defaultBlur: 8,  defaultDim: 55 },
@@ -4423,10 +5606,28 @@ document.addEventListener('DOMContentLoaded', () => {
     function defaultAppBgSettings() {
         var sections = {};
         appBgSections.forEach(function (s) { sections[s.key] = { on: true, blur: s.defaultBlur, dim: s.defaultDim }; });
-        return { img: '', pos: 'center center', zoom: 100, panX: 0, panY: 0, sections: sections };
+        // `anim` is the KIND of animated wallpaper in use ('', 'gif' or 'video') —
+        // never the bytes; they live in IndexedDB (see the Animated wallpaper
+        // block below). `animName` is only ever shown back to the user, and
+        // `animMime` is what the re-timer needs to decode the frames.
+        //
+        // `speed` is the animation's playback rate (1 = the file's own rate).
+        // It is one number for the whole wallpaper, not one per section: there
+        // is a single decoded animation behind every section (per-section blur
+        // and dim are what vary), so a per-section speed would be seven controls
+        // for one value — and seven video decoders on a phone.
+        return { img: '', anim: '', animName: '', animMime: '', speed: 1, pos: 'center center', zoom: 100, panX: 0, panY: 0, sections: sections };
     }
     function normalizeAppBgSettings(parsed) {
-        if (!parsed || typeof parsed !== 'object' || !parsed.img) return defaultAppBgSettings();
+        // A wallpaper is a still picture, an animation, or neither — the old
+        // `!parsed.img` shortcut would have thrown an animated-only background
+        // away every time the settings were loaded.
+        if (!parsed || typeof parsed !== 'object' || !(parsed.img || parsed.anim)) return defaultAppBgSettings();
+        if (parsed.anim !== 'gif' && parsed.anim !== 'video') parsed.anim = '';
+        if (typeof parsed.animName !== 'string') parsed.animName = '';
+        if (typeof parsed.animMime !== 'string') parsed.animMime = '';
+        if (typeof parsed.speed !== 'number' || !isFinite(parsed.speed) || parsed.speed <= 0) parsed.speed = 1;
+        parsed.speed = Math.min(MAX_ANIM_SPEED, Math.max(MIN_ANIM_SPEED, parsed.speed));
         var d = defaultAppBgSettings();
         parsed.sections = parsed.sections || {};
         appBgSections.forEach(function (s) {
@@ -4464,24 +5665,29 @@ document.addEventListener('DOMContentLoaded', () => {
         var ym = { top: '0%', center: '50%', bottom: '100%' }[y] || '50%';
         return xm + ' ' + ym;
     }
-    function applyAppBg() {
-        var bgEl = document.getElementById('app-bg');
-        if (!bgEl) return;
-        var has = !!appBgSettings.img;
-        document.body.classList.toggle('app-bg-on', has);
-        if (!has) return;
-        bgEl.style.backgroundImage = 'url("' + appBgSettings.img + '")';
+    /** The position/pan string, shared by the still picture and the animated layers. */
+    function appBgPositionCss() {
         // Pixel pan offsets (drag-to-move in edit mode) sit on top of the 9-way
         // position origin. Without pan the plain position string is kept so
         // existing behavior (and tests) see exactly 'left top' etc.
         if (appBgSettings.panX || appBgSettings.panY) {
             var originParts = appBgPosToOrigin(appBgSettings.pos).split(/\s+/);
-            bgEl.style.backgroundPosition =
-                'calc(' + (originParts[0] || '50%') + ' + ' + (appBgSettings.panX || 0) + 'px) ' +
+            return 'calc(' + (originParts[0] || '50%') + ' + ' + (appBgSettings.panX || 0) + 'px) ' +
                 'calc(' + (originParts[1] || '50%') + ' + ' + (appBgSettings.panY || 0) + 'px)';
-        } else {
-            bgEl.style.backgroundPosition = appBgSettings.pos || 'center center';
         }
+        return appBgSettings.pos || 'center center';
+    }
+    function applyAppBg() {
+        var bgEl = document.getElementById('app-bg');
+        if (!bgEl) return;
+        // "On" for either kind of wallpaper: an animation with no still picture
+        // behind it is a complete, valid background.
+        var has = !!(appBgSettings.img || appBgSettings.anim);
+        document.body.classList.toggle('app-bg-on', has);
+        if (!has) { showAnimLayer(); return; }
+        bgEl.style.backgroundImage = appBgSettings.img ? 'url("' + appBgSettings.img + '")' : '';
+        bgEl.style.backgroundPosition = appBgPositionCss();
+        showAnimLayer();
         bgEl.style.transform = 'scale(' + (Math.max(100, appBgSettings.zoom || 100) / 100) + ')';
         bgEl.style.transformOrigin = appBgPosToOrigin(appBgSettings.pos);
         var root = document.documentElement;
@@ -4552,18 +5758,76 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     function updateAppBgUI() {
-        var has = !!appBgSettings.img;
+        // A wallpaper is a still picture OR an animation, so an animation-only
+        // background must show the position/zoom/section controls too — otherwise
+        // "all its settings" would be unreachable for exactly the wallpaper they
+        // were asked for.
+        var has = !!(appBgSettings.img || appBgSettings.anim);
         var uploadBtn = document.getElementById('app-bg-upload-btn');
         var removeBtn = document.getElementById('app-bg-remove-btn');
         var thumb = document.getElementById('app-bg-thumb');
         var controls = document.getElementById('app-bg-controls');
         if (uploadBtn) uploadBtn.innerHTML = has ? icon('image') + ' Change Image' : icon('image') + ' Choose Image';
+        var animBtn = document.getElementById('app-bg-anim-upload-btn');
+        if (animBtn) {
+            animBtn.innerHTML = icon('image') + (appBgSettings.anim ? ' Change Animation' : ' Choose Animation');
+        }
         if (removeBtn) removeBtn.style.display = has ? '' : 'none';
         var editBtn = document.getElementById('app-bg-edit-btn');
         if (editBtn) editBtn.style.display = (has && isAppBgDesktop()) ? '' : 'none';
         if (thumb) {
             thumb.style.display = has ? '' : 'none';
-            if (has) thumb.style.backgroundImage = 'url("' + appBgSettings.img + '")';
+            thumb.style.backgroundImage = appBgSettings.img ? 'url("' + appBgSettings.img + '")' : '';
+            // The preview box plays the animation too — at the chosen rate — so
+            // the settings panel shows what the app actually looks like rather
+            // than a still of it. A re-timed picture needs a canvas here as well
+            // as behind the app, which is why the wanted element is decided
+            // before anything is created or removed.
+            var wantThumbKind = (!appBgSettings.anim || !_animUrl) ? 'none'
+                : (appBgSettings.anim === 'video' ? 'video' : (canRetimePicture() ? 'canvas' : 'img'));
+            var thumbAnim = document.getElementById('app-bg-thumb-anim');
+            var thumbCanvas = document.getElementById('app-bg-thumb-canvas');
+            var thumbTag = thumbAnim ? thumbAnim.tagName.toLowerCase() : '';
+            var thumbWrong = !!thumbAnim && thumbAnim.parentNode && (
+                wantThumbKind === 'none' || wantThumbKind === 'canvas' ||
+                (wantThumbKind === 'video' && thumbTag !== 'video') ||
+                (wantThumbKind === 'img' && thumbTag !== 'img'));
+            if (thumbWrong) {
+                thumbAnim.parentNode.removeChild(thumbAnim);
+                thumbAnim = null;
+            }
+            if (thumbCanvas && wantThumbKind !== 'canvas') {
+                if (_thumbGifPlayer) { try { _thumbGifPlayer.stop(); } catch (_) {} _thumbGifPlayer = null; }
+                if (thumbCanvas.parentNode) thumbCanvas.parentNode.removeChild(thumbCanvas);
+                thumbCanvas = null;
+            }
+            if (wantThumbKind === 'canvas' && !thumbCanvas) {
+                thumbCanvas = document.createElement('canvas');
+                thumbCanvas.id = 'app-bg-thumb-canvas';
+                thumbCanvas.setAttribute('aria-hidden', 'true');
+                thumbCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
+                thumb.appendChild(thumbCanvas);
+            }
+            if (wantThumbKind === 'canvas' && !_thumbGifPlayer) _thumbGifPlayer = createGifRetimer(thumbCanvas);
+            if ((wantThumbKind === 'video' || wantThumbKind === 'img') && !thumbAnim) {
+                thumbAnim = document.createElement(wantThumbKind);
+                thumbAnim.id = 'app-bg-thumb-anim';
+                thumbAnim.setAttribute('aria-hidden', 'true');
+                if (wantThumbKind === 'video') {
+                    thumbAnim.muted = true; thumbAnim.loop = true; thumbAnim.autoplay = true;
+                    thumbAnim.setAttribute('playsinline', '');
+                }
+                thumbAnim.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none';
+                thumb.appendChild(thumbAnim);
+            }
+            if (wantThumbKind === 'video' && thumbAnim) {
+                if (thumbAnim.getAttribute('src') !== _animUrl) thumbAnim.setAttribute('src', _animUrl);
+                try { thumbAnim.playbackRate = clampAnimSpeed(animSpeed()); } catch (_) {}
+                var tp = thumbAnim.play();
+                if (tp && tp.catch) tp.catch(function () {});
+            } else if (wantThumbKind === 'img' && thumbAnim) {
+                if (thumbAnim.getAttribute('src') !== _animUrl) thumbAnim.setAttribute('src', _animUrl);
+            }
         }
         if (controls) controls.style.display = has ? '' : 'none';
         var posSel = document.getElementById('app-bg-pos');
@@ -4578,6 +5842,29 @@ document.addEventListener('DOMContentLoaded', () => {
         var editZoomVal = document.getElementById('app-bg-edit-zoom-val');
         if (editZoom) editZoom.value = appBgSettings.zoom || 100;
         if (editZoomVal) editZoomVal.textContent = (appBgSettings.zoom || 100) + '%';
+        // Animation speed: only meaningful with an animation, and honest about
+        // what this webview can actually re-time.
+        var hasAnim = !!appBgSettings.anim;
+        var speedRow = document.getElementById('app-bg-anim-speed-row');
+        var editSpeedWrap = document.getElementById('app-bg-edit-speed-wrap');
+        if (speedRow) speedRow.style.display = hasAnim ? '' : 'none';
+        if (editSpeedWrap) editSpeedWrap.style.display = hasAnim ? 'flex' : 'none';
+        var speedIn = document.getElementById('app-bg-speed');
+        var speedVal = document.getElementById('app-bg-speed-val');
+        var speedHint = document.getElementById('app-bg-speed-hint');
+        if (speedIn) speedIn.value = animSpeed();
+        if (speedVal) speedVal.textContent = animSpeedLabel(animSpeed());
+        if (speedHint) {
+            speedHint.textContent = hasAnim
+                ? (appBgSettings.anim === 'video' || gifRetimerSupported()
+                    ? 'One animation sits behind every section, so its speed is one setting rather than one per section.'
+                    : 'This webview cannot re-time a picture (no WebCodecs ImageDecoder), so a GIF keeps its own rate here — an MP4/WebM wallpaper is the one that takes a speed.')
+                : '';
+        }
+        var editSpeedIn = document.getElementById('app-bg-edit-speed');
+        var editSpeedVal = document.getElementById('app-bg-edit-speed-val');
+        if (editSpeedIn) editSpeedIn.value = animSpeed();
+        if (editSpeedVal) editSpeedVal.textContent = animSpeedLabel(animSpeed());
         var sectionsBox = document.getElementById('app-bg-sections');
         buildAppBgSectionRows(sectionsBox, false);
         syncAppBgSectionValues(sectionsBox);
@@ -4622,6 +5909,380 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         reader.readAsDataURL(file);
     }
+    // ===== Animated wallpaper (GIF / animated WebP/APNG / MP4 / WebM) =====
+    //
+    // The still wallpaper is a JPEG data URL inside localStorage, which is the
+    // one place an animation cannot live: the whole origin gets ~5 MB there, the
+    // bytes would be base64 (+37%) on top of that, and the still path *rasterises*
+    // through a canvas — which flattens an animation to its first frame. That is
+    // exactly why the still path cannot be reused for this.
+    //
+    // So the animation's bytes live in IndexedDB as a Blob (no quota cliff, no
+    // base64) and only the KIND ('gif' | 'video') is part of appBgSettings. The
+    // element is a <video> for a video file and an <img> for a GIF/WebP/APNG —
+    // both are inside #app-bg, so position, zoom, pan and every per-section
+    // blur/dim slider apply to an animation through exactly the same code the
+    // still picture uses. Re-encoding was never an option: a canvas round-trip is
+    // what would kill the animation, and the app is a chat client, not a video
+    // editor.
+    var APP_BG_DB = 'e2e_app_bg';
+    var APP_BG_DB_STORE = 'files';
+    var APP_BG_BLOB_KEY = 'wallpaper';
+    var MAX_ANIM_BYTES = 24 * 1024 * 1024;   // a wallpaper, not a film library
+    var _animUrl = null;                      // object URL for the stored blob
+    var _animBytes = null;                    // ArrayBuffer, only when re-timing
+    var _gifPlayer = null;                    // { stop() } while the canvas is animating
+    var _thumbGifPlayer = null;               // …and the one in the settings preview
+
+    function appBgDb() {
+        return new Promise(function (resolve, reject) {
+            var req;
+            try { req = indexedDB.open(APP_BG_DB, 1); } catch (e) { reject(e); return; }
+            req.onupgradeneeded = function () {
+                try { req.result.createObjectStore(APP_BG_DB_STORE); } catch (_) {}
+            };
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error || new Error('indexedDB unavailable')); };
+        });
+    }
+    function appBgBlobPut(blob) {
+        return appBgDb().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                var tx = db.transaction(APP_BG_DB_STORE, 'readwrite');
+                tx.objectStore(APP_BG_DB_STORE).put(blob, APP_BG_BLOB_KEY);
+                tx.oncomplete = function () { resolve(); };
+                tx.onerror = tx.onabort = function () { reject(tx.error || new Error('could not store the file')); };
+            });
+        });
+    }
+    function appBgBlobGet() {
+        return appBgDb().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                var req = db.transaction(APP_BG_DB_STORE, 'readonly').objectStore(APP_BG_DB_STORE).get(APP_BG_BLOB_KEY);
+                req.onsuccess = function () { resolve(req.result || null); };
+                req.onerror = function () { reject(req.error || new Error('could not read the file')); };
+            });
+        });
+    }
+    function appBgBlobDelete() {
+        return appBgDb().then(function (db) {
+            return new Promise(function (resolve) {
+                var tx = db.transaction(APP_BG_DB_STORE, 'readwrite');
+                tx.objectStore(APP_BG_DB_STORE).delete(APP_BG_BLOB_KEY);
+                tx.oncomplete = function () { resolve(); };
+                tx.onerror = tx.onabort = function () { resolve(); };
+            });
+        }).catch(function () {});
+    }
+
+    function appBgAnimStatus(msg, isError) {
+        var el = document.getElementById('app-bg-anim-status');
+        if (!el) return;
+        el.style.color = isError ? 'var(--danger,#ed4245)' : 'var(--text-muted,#8a8aa0)';
+        el.textContent = msg || '';
+    }
+
+    /** Stop using the animation and forget its bytes (used by Remove + still upload). */
+    function clearAnimWallpaper() {
+        appBgSettings.anim = '';
+        appBgSettings.animName = '';
+        appBgSettings.animMime = '';
+        stopAnimRetimers();
+        if (_animUrl) {
+            try { URL.revokeObjectURL(_animUrl); } catch (_) {}
+            _animUrl = null;
+        }
+        var thumbAnim = document.getElementById('app-bg-thumb-anim');
+        if (thumbAnim && thumbAnim.parentNode) thumbAnim.parentNode.removeChild(thumbAnim);
+        var thumbCanvas = document.getElementById('app-bg-thumb-canvas');
+        if (thumbCanvas && thumbCanvas.parentNode) thumbCanvas.parentNode.removeChild(thumbCanvas);
+        appBgBlobDelete();
+        appBgAnimStatus('');
+    }
+
+    // ===== Animation speed =====
+    //
+    // A <video> takes a playback rate directly. A GIF/WebP/APNG <img> does not:
+    // the browser animates it at the delays baked into the file and offers no way
+    // to slow it down or speed it up. So when a rate other than 1× is asked for
+    // on a picture animation, its frames are decoded here (WebCodecs'
+    // ImageDecoder) and drawn onto a canvas on a timer this code owns. On a
+    // webview with no ImageDecoder — WebKitGTK, which is what the Linux box runs
+    // — the control says so and video wallpapers are the ones that take a rate;
+    // the picture keeps animating at its own rate rather than freezing on frame
+    // one. Either way the FILE is untouched: at 1× the picture animates natively,
+    // through the <img>.
+    //
+    // The rate is deliberately one setting for the whole wallpaper rather than
+    // one per section. There is a single decoded animation behind every section —
+    // per-section blur and dim are what differ — so per-section speeds would be
+    // seven controls writing one number (and, for a video, seven decoders).
+    function animSpeed() {
+        var s = appBgSettings.speed;
+        return (typeof s === 'number' && isFinite(s) && s > 0) ? s : 1;
+    }
+    function animSpeedLabel(s) { return (Math.round((s || 1) * 100) / 100) + '×'; }
+    function clampAnimSpeed(s) { return Math.min(MAX_ANIM_SPEED, Math.max(MIN_ANIM_SPEED, s)); }
+    function gifRetimerSupported() {
+        try { return typeof window.ImageDecoder === 'function'; } catch (_) { return false; }
+    }
+    /** Can a picture animation be re-timed on this webview right now? */
+    function canRetimePicture() {
+        return !!(appBgSettings.anim === 'gif' && _animUrl && animSpeed() !== 1 && gifRetimerSupported());
+    }
+    function animMime() {
+        if (appBgSettings.animMime) return appBgSettings.animMime;
+        var name = (appBgSettings.animName || '').toLowerCase();
+        if (/\.webp$/.test(name)) return 'image/webp';
+        if (/\.apng$/.test(name)) return 'image/apng';
+        if (/\.png$/.test(name)) return 'image/png';
+        return 'image/gif';
+    }
+    /**
+     * The stored bytes, read once and held only while a rate needs them.
+     *
+     * Read from IndexedDB rather than `fetch()`ed from the object URL: the app's
+     * own CSP is `connect-src 'self' ws: wss:`, which refuses `fetch()` on a
+     * blob: URL, so the object URL cannot be the way the frames are reached
+     * (fetching it throws "Refused to connect because it violates the document's
+     * Content Security Policy"). The blob in IndexedDB is the same file, and
+     * reading it adds nothing to what the page already holds.
+     */
+    function animBytes() {
+        if (_animBytes) return Promise.resolve(_animBytes);
+        return appBgBlobGet().then(function (blob) {
+            if (!blob || !blob.arrayBuffer) return null;
+            return blob.arrayBuffer();
+        }).then(function (buf) {
+            _animBytes = buf || null;
+            return _animBytes;
+        }).catch(function () { return null; });
+    }
+    function stopAnimRetimers() {
+        if (_gifPlayer) { try { _gifPlayer.stop(); } catch (_) {} _gifPlayer = null; }
+        if (_thumbGifPlayer) { try { _thumbGifPlayer.stop(); } catch (_) {} _thumbGifPlayer = null; }
+        _animBytes = null;
+    }
+
+    /**
+     * Decode a stored picture animation and draw it at `animSpeed()`.
+     *
+     * The rate is read on every frame, so dragging the slider changes the
+     * wallpaper as it moves — no restart, no re-decode. Returns a player whose
+     * stop() releases the decoder and the copies of the frames.
+     */
+    function createGifRetimer(canvas) {
+        var ctx = canvas.getContext('2d');
+        var stopped = false, timer = null, decoder = null, frameIndex = 0, frameCount = 1;
+        var player = {
+            stop: function () {
+                stopped = true;
+                if (timer) clearTimeout(timer);
+                timer = null;
+                try { if (decoder && decoder.close) decoder.close(); } catch (_) {}
+                decoder = null;
+            },
+        };
+        if (!ctx) return player;
+
+        function sizeCanvas() {
+            var rect = canvas.getBoundingClientRect();
+            var dpr = Math.min(2, window.devicePixelRatio || 1);
+            var w = Math.max(1, Math.round((rect.width || window.innerWidth) * dpr));
+            var h = Math.max(1, Math.round((rect.height || window.innerHeight) * dpr));
+            if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        }
+        function draw(frame) {
+            sizeCanvas();
+            var fw = frame.displayWidth || frame.codedWidth || canvas.width;
+            var fh = frame.displayHeight || frame.codedHeight || canvas.height;
+            var scale = Math.max(canvas.width / fw, canvas.height / fh);
+            var w = fw * scale, h = fh * scale;
+            ctx.drawImage(frame, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+        }
+        function step() {
+            if (stopped || !decoder) return;
+            decoder.decode({ frameIndex: frameIndex }).then(function (res) {
+                if (stopped) { try { res.image.close(); } catch (_) {} return; }
+                var frame = res.image;
+                draw(frame);
+                // The file's own frame delay, scaled by the rate in the settings.
+                var micros = frame.duration || 100000;
+                try { frame.close(); } catch (_) {}
+                frameIndex = (frameIndex + 1) % frameCount;
+                timer = setTimeout(step, Math.max(16, micros / 1000 / Math.max(MIN_ANIM_SPEED, animSpeed())));
+            }, function () {
+                // A frame that will not decode leaves the last one up; the
+                // background must not flash blank behind the app.
+            });
+        }
+
+        animBytes().then(function (buf) {
+            if (!buf || stopped) return null;
+            try { decoder = new window.ImageDecoder({ data: buf, type: animMime() }); }
+            catch (_) { decoder = null; return null; }
+            return Promise.all([
+                Promise.resolve(decoder.completed),
+                Promise.resolve(decoder.tracks && decoder.tracks.ready),
+            ]).then(function () {
+                if (stopped || !decoder) return null;
+                var track = decoder.tracks && decoder.tracks.selectedTrack;
+                frameCount = Math.max(1, (track && track.frameCount) || 1);
+                // A picture with one frame is a still, not an animation.
+                if (frameCount < 2) {
+                    decoder.decode({ frameIndex: 0 }).then(function (res) {
+                        if (stopped) { try { res.image.close(); } catch (_) {} return; }
+                        draw(res.image);
+                        try { res.image.close(); } catch (_) {}
+                    }, function () {});
+                    return null;
+                }
+                // The file's own loop count is ignored on purpose: a wallpaper
+                // that stops after one pass is not a wallpaper. (The <img> path
+                // honours it, which is exactly why a one-pass GIF looked frozen
+                // the moment it was re-timed.)
+                step();
+                return null;
+            });
+        }).catch(function () {});
+        return player;
+    }
+
+    /**
+     * Show whichever animated layer the settings call for, and hide both when
+     * they do not. Called from applyAppBg (which every setting change goes
+     * through), so the animation follows the position/zoom/pan and the per-section
+     * sliders exactly like the still picture.
+     */
+    function showAnimLayer() {
+        var img = document.getElementById('app-bg-anim-img');
+        var video = document.getElementById('app-bg-anim-video');
+        var canvas = document.getElementById('app-bg-anim-canvas');
+        if (!img || !video) return;
+        var kind = appBgSettings.anim;
+        var url = _animUrl;
+        // At 1× the picture animates natively and the <img> does the work; a
+        // rate needs the decoded frames, so the canvas takes over for as long as
+        // the slider is off 1.
+        var retiming = canRetimePicture();
+        var wantImg = kind === 'gif' && !!url && !retiming;
+        var wantVideo = kind === 'video' && !!url;
+        img.style.display = wantImg ? 'block' : 'none';
+        video.style.display = wantVideo ? 'block' : 'none';
+        if (canvas) canvas.style.display = retiming ? 'block' : 'none';
+        if (retiming) {
+            if (!_gifPlayer) _gifPlayer = createGifRetimer(canvas);
+        } else if (_gifPlayer) {
+            stopAnimRetimers();
+        }
+        var pos = appBgPositionCss();
+        if (wantImg) {
+            img.style.objectPosition = pos;
+            if (img.getAttribute('src') !== url) img.setAttribute('src', url);
+        }
+        if (wantVideo) {
+            video.style.objectPosition = pos;
+            if (video.getAttribute('src') !== url) video.setAttribute('src', url);
+            // A video takes the rate directly, and it applies to what is already
+            // playing — the slider previews live.
+            try { video.playbackRate = clampAnimSpeed(animSpeed()); } catch (_) {}
+            // A rejected play() (autoplay policy) leaves the first frame on
+            // screen, which is a usable background rather than an error.
+            var playing = video.play();
+            if (playing && playing.catch) playing.catch(function () {});
+        } else if (!video.paused) {
+            try { video.pause(); } catch (_) {}
+        }
+    }
+
+    /** Pull the stored animation out of IndexedDB and paint it (called once on boot). */
+    function loadAnimWallpaper() {
+        if (!appBgSettings.anim) return Promise.resolve();
+        return appBgBlobGet().then(function (blob) {
+            if (!blob) {
+                // The setting survived but the bytes did not (a device that
+                // imported an appearance backup, or storage eviction). Say so
+                // instead of leaving an animation that never animates.
+                clearAnimWallpaper();
+                saveAppBg();
+                updateAppBgUI();
+                appBgAnimStatus('That animated wallpaper is not stored on this device any more — choose the file again.', true);
+                return;
+            }
+            if (_animUrl) { try { URL.revokeObjectURL(_animUrl); } catch (_) {} }
+            _animUrl = URL.createObjectURL(blob);
+            applyAppBg();
+            updateAppBgUI();
+        }).catch(function (e) {
+            appBgAnimStatus('Could not read the stored animation: ' + ((e && e.message) || 'storage error'), true);
+        });
+    }
+
+    var appBgAnimFile = document.getElementById('app-bg-anim-file');
+    var appBgAnimBtn = document.getElementById('app-bg-anim-upload-btn');
+    if (appBgAnimBtn && appBgAnimFile) {
+        appBgAnimBtn.addEventListener('click', function () { appBgAnimFile.value = ''; appBgAnimFile.click(); });
+        appBgAnimFile.addEventListener('change', function () {
+            var f = appBgAnimFile.files && appBgAnimFile.files[0];
+            if (!f) return;
+            var name = f.name || '';
+            var kind = '';
+            if (/^video\//i.test(f.type) || /\.(mp4|webm|m4v|mov)$/i.test(name)) kind = 'video';
+            else if (/^image\/(gif|webp|apng)$/i.test(f.type) || /\.(gif|webp|apng)$/i.test(name)) kind = 'gif';
+            if (!kind) {
+                appBgAnimStatus('Use a GIF, an animated WebP or APNG, or an MP4/WebM video.', true);
+                return;
+            }
+            if (f.size > MAX_ANIM_BYTES) {
+                appBgAnimStatus('That file is ' + Math.round(f.size / 1048576) + ' MB and the limit is ' +
+                    Math.round(MAX_ANIM_BYTES / 1048576) + ' MB — trim it or scale it down first.', true);
+                return;
+            }
+            appBgAnimStatus('Storing ' + name + '…');
+            appBgBlobPut(f).then(function () {
+                if (_animUrl) { try { URL.revokeObjectURL(_animUrl); } catch (_) {} }
+                _animUrl = URL.createObjectURL(f);
+                appBgSettings.anim = kind;
+                appBgSettings.animName = name;
+                appBgSettings.animMime = f.type || (/\.[a-z0-9]+$/i.exec(name) || [''])[0].toLowerCase()
+                    .replace('.gif', 'image/gif').replace('.webp', 'image/webp')
+                    .replace('.apng', 'image/apng').replace('.png', 'image/png')
+                    .replace('.mp4', 'video/mp4').replace('.m4v', 'video/mp4').replace('.mov', 'video/mp4')
+                    .replace('.webm', 'video/webm');
+                appBgSettings.img = '';        // one wallpaper at a time
+                saveAppBg();
+                applyAppBg();
+                updateAppBgUI();
+                appBgAnimStatus('Using ' + name + ' (' + Math.round(f.size / 1024) + ' KB) — position, zoom and every ' +
+                    'section below apply to it. It stays on this device.');
+            }).catch(function (e) {
+                appBgAnimStatus('Could not store that file: ' + ((e && e.message) || 'storage error'), true);
+            });
+        });
+    }
+
+    // A video wallpaper has no business decoding behind a hidden window. The
+    // GIF path needs nothing: the browser already throttles an <img> animation
+    // that is not being painted.
+    document.addEventListener('visibilitychange', function () {
+        var video = document.getElementById('app-bg-anim-video');
+        if (document.hidden) {
+            // Nothing should be decoding behind a hidden window: not a video and
+            // not the re-timer drawing frames nobody can see. Both come back from
+            // the stored file when the window is shown again.
+            stopAnimRetimers();
+            if (video && video.getAttribute('src')) { try { video.pause(); } catch (_) {} }
+            return;
+        }
+        if (appBgSettings.anim === 'video' && video && video.getAttribute('src')) {
+            var p = video.play();
+            if (p && p.catch) p.catch(function () {});
+        } else if (appBgSettings.anim === 'gif' && _animUrl) {
+            showAnimLayer();
+            updateAppBgUI();
+        }
+    });
+
     var appBgFile = document.getElementById('app-bg-file');
     var appBgUploadBtn = document.getElementById('app-bg-upload-btn');
     var appBgRemoveBtn = document.getElementById('app-bg-remove-btn');
@@ -4635,6 +6296,9 @@ document.addEventListener('DOMContentLoaded', () => {
             compressAppBgImage(f, function (dataUrl) {
                 if (!dataUrl) return;
                 appBgSettings.img = dataUrl;
+                // One wallpaper at a time, and the animation's bytes stop being
+                // referenced the moment the still picture replaces it.
+                clearAnimWallpaper();
                 saveAppBg();
                 applyAppBg();
                 updateAppBgUI();
@@ -4644,6 +6308,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (appBgRemoveBtn) {
         appBgRemoveBtn.addEventListener('click', function () {
             appBgSettings.img = '';
+            clearAnimWallpaper();
             saveAppBg();
             applyAppBg();
             updateAppBgUI();
@@ -4665,6 +6330,18 @@ document.addEventListener('DOMContentLoaded', () => {
             if (zoomVal) zoomVal.textContent = appBgSettings.zoom + '%';
         });
     }
+    var appBgSpeed = document.getElementById('app-bg-speed');
+    if (appBgSpeed) {
+        appBgSpeed.addEventListener('input', function () {
+            // applyAppBg is what reads the rate, and the re-timer reads it on
+            // every frame, so this is a live preview with no restart.
+            appBgSettings.speed = clampAnimSpeed(parseFloat(appBgSpeed.value) || 1);
+            saveAppBg();
+            applyAppBg();
+            var speedVal = document.getElementById('app-bg-speed-val');
+            if (speedVal) speedVal.textContent = animSpeedLabel(appBgSettings.speed);
+        });
+    }
 
     // ===== Live background edit mode (desktop) =====
     // Closing the settings modal and floating a compact panel over the REAL app
@@ -4672,7 +6349,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // seeing the picture behind the UI. Phone users keep the settings preview.
     function isAppBgDesktop() { return window.innerWidth > 768; }
     function enterAppBgEdit() {
-        if (!appBgSettings.img) return;
+        if (!appBgSettings.img && !appBgSettings.anim) return;
         hideModal('settings-modal');
         document.body.classList.add('app-bg-edit');
         var panel = document.getElementById('app-bg-edit-panel');
@@ -4707,6 +6384,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (appBgEditZoom) {
         appBgEditZoom.addEventListener('input', function () {
             appBgSettings.zoom = parseInt(appBgEditZoom.value, 10) || 100;
+            saveAppBg(); applyAppBg(); updateAppBgUI();
+        });
+    }
+    var appBgEditSpeed = document.getElementById('app-bg-edit-speed');
+    if (appBgEditSpeed) {
+        appBgEditSpeed.addEventListener('input', function () {
+            appBgSettings.speed = clampAnimSpeed(parseFloat(appBgEditSpeed.value) || 1);
             saveAppBg(); applyAppBg(); updateAppBgUI();
         });
     }
@@ -4845,6 +6529,11 @@ document.addEventListener('DOMContentLoaded', () => {
             saveAppBg();
             applyAppBg();
             updateAppBgUI();
+            // A backup carries the KIND of animation, never its bytes (a video is
+            // far too large to belong in a settings file). On the device it came
+            // from the blob is still in IndexedDB and this re-attaches it; on a
+            // new device it says so and clears the setting.
+            if (appBgSettings.anim) loadAnimWallpaper();
         }
         return true;
     }
@@ -4894,14 +6583,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function downloadAppearanceFile(fileData) {
         var blob = new Blob([JSON.stringify(fileData)], { type: 'application/json' });
-        var url = URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url;
-        a.download = 'e2e_appearance_' + new Date().toISOString().slice(0, 10) + '.e2etheme';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, 'e2e_appearance_' + new Date().toISOString().slice(0, 10) + '.e2etheme');
     }
     var appearancePwConfirmBtn = document.getElementById('appearance-pw-confirm-btn');
     if (appearancePwConfirmBtn) {
@@ -5017,11 +6699,34 @@ document.addEventListener('DOMContentLoaded', () => {
     // if the window is shrunk into the phone layout.
     window.addEventListener('resize', function () {
         var editBtn = document.getElementById('app-bg-edit-btn');
-        if (editBtn) editBtn.style.display = (appBgSettings.img && isAppBgDesktop()) ? '' : 'none';
+        if (editBtn) editBtn.style.display = ((appBgSettings.img || appBgSettings.anim) && isAppBgDesktop()) ? '' : 'none';
         if (!isAppBgDesktop() && document.body.classList.contains('app-bg-edit')) exitAppBgEdit();
     });
+    /**
+     * Read-only diagnostic for devtools and tests: what the background layer is
+     * actually doing, instead of the caller having to infer it from styles.
+     * "Why is my animated wallpaper not animating" has four independent answers
+     * (no animation, the file's own rate, a webview that cannot re-time a
+     * picture, or a decode that failed) and this says which one it is.
+     */
+    window.__appBgDebug = function () {
+        var canvas = document.getElementById('app-bg-anim-canvas');
+        return {
+            img: !!appBgSettings.img,
+            anim: appBgSettings.anim,
+            speed: animSpeed(),
+            hasUrl: !!_animUrl,
+            retiming: canRetimePicture(),
+            retimerSupported: gifRetimerSupported(),
+            retimerRunning: !!_gifPlayer,
+            canvasDisplay: canvas ? canvas.style.display : 'missing',
+        };
+    };
     updateAppBgUI();
     applyAppBg();
+    // The animation is a Blob in IndexedDB, so it arrives after the first paint
+    // (and calls applyAppBg itself when it does).
+    loadAnimWallpaper();
 
     // Friend requests disabled setting
     const disableFrToggle = document.getElementById('disable-friend-requests-toggle');
@@ -5300,7 +7005,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     syncNotificationSoundToServer(file);
                     hideNotifTrim();
                 } catch (err) {
-                    if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save sound. IndexedDB may be unavailable.'; notifSoundStatus.style.color = '#f44336'; }
+                    if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save sound. IndexedDB may be unavailable.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                 }
             };
             reader.readAsDataURL(file);
@@ -5308,7 +7013,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (notifTrimCancelBtn) notifTrimCancelBtn.addEventListener('click', function () {
             hideNotifTrim();
-            if (notifSoundStatus) { notifSoundStatus.textContent = 'Cancelled'; notifSoundStatus.style.color = 'var(--text-muted)'; }
+            if (notifSoundStatus) { notifSoundStatus.textContent = 'Cancelled'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-5872de20'); }
             setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 2000);
         });
 
@@ -5316,14 +7021,14 @@ document.addEventListener('DOMContentLoaded', () => {
             var file = e.target.files[0];
             if (!file) return;
             if (!file.type.startsWith('audio/')) {
-                if (notifSoundStatus) { notifSoundStatus.textContent = 'Please select an audio file (MP3, WAV, etc.)'; notifSoundStatus.style.color = '#f44336'; }
+                if (notifSoundStatus) { notifSoundStatus.textContent = 'Please select an audio file (MP3, WAV, etc.)'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             // Notification sounds are capped at 30s. Large source files are
             // allowed (they get trimmed to a 30s WAV before storing), so only
             // reject absurd files that would be unwieldy to decode client-side.
             if (file.size > 200 * 1024 * 1024) {
-                if (notifSoundStatus) { notifSoundStatus.textContent = 'File too large (max 200 MB). Try a shorter or lower-quality audio file.'; notifSoundStatus.style.color = '#f44336'; }
+                if (notifSoundStatus) { notifSoundStatus.textContent = 'File too large (max 200 MB). Try a shorter or lower-quality audio file.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             e.target.value = '';
@@ -5348,7 +7053,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (file.size > 20 * 1024 * 1024) {
                         if (notifSoundStatus) {
                             notifSoundStatus.textContent = 'File is under 30s but too large to store (max 20 MB). Use a compressed format (MP3) or a shorter clip.';
-                            notifSoundStatus.style.color = '#f44336';
+                            notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7');
                         }
                         setTimeout(function () { if (notifSoundStatus && notifSoundStatus.textContent.indexOf('under 30s') === 0) notifSoundStatus.textContent = ''; }, 6000);
                         return;
@@ -5360,7 +7065,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             saveNotifSoundData(ev.target.result, file.name, 'Custom sound saved!');
                             syncNotificationSoundToServer(file);
                         } catch (err) {
-                            if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save sound. IndexedDB may be unavailable.'; notifSoundStatus.style.color = '#f44336'; }
+                            if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save sound. IndexedDB may be unavailable.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                         }
                     };
                     reader.readAsDataURL(file);
@@ -5368,13 +7073,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     showNotifTrim(buf.duration);
                     if (notifSoundStatus) {
                         notifSoundStatus.textContent = 'This audio is ' + fmtSec(buf.duration) + ' — pick the 1–30s part to keep.';
-                        notifSoundStatus.style.color = '#ff9800';
+                        notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-0857ace5');
                     }
                 }
             }).catch(function (err) {
                 if (notifSoundStatus) {
                     notifSoundStatus.textContent = 'Could not read that audio file: ' + (err && err.message ? err.message : 'decode failed');
-                    notifSoundStatus.style.color = '#f44336';
+                    notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7');
                 }
                 setTimeout(function () { if (notifSoundStatus && notifSoundStatus.textContent.indexOf('Could not') === 0) notifSoundStatus.textContent = ''; }, 5000);
             });
@@ -5391,7 +7096,7 @@ document.addEventListener('DOMContentLoaded', () => {
             localStorage.removeItem('notification_sound_url');
             localStorage.removeItem('notification_sound_name');
             if (notifSoundFileName) { notifSoundFileName.style.display = 'none'; notifSoundFileName.textContent = ''; }
-            if (notifSoundStatus) { notifSoundStatus.textContent = 'Reset to default sound'; notifSoundStatus.style.color = '#4caf50'; }
+            if (notifSoundStatus) { notifSoundStatus.textContent = 'Reset to default sound'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-a1b79af8'); }
             setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 3000);
             // Delete from server too
             authFetch('/api/notification-sound', { method: 'DELETE' }).catch(function () {});
@@ -5402,7 +7107,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (notifSoundTestBtn) {
         notifSoundTestBtn.addEventListener('click', function () {
-            if (notifSoundStatus) { notifSoundStatus.textContent = 'Playing...'; notifSoundStatus.style.color = 'var(--text-muted)'; }
+            if (notifSoundStatus) { notifSoundStatus.textContent = 'Playing...'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-5872de20'); }
             playNotificationSound(true);
             setTimeout(function () { if (notifSoundStatus && notifSoundStatus.textContent === 'Playing...') notifSoundStatus.textContent = ''; }, _notifCurrentDuration > 0 ? _notifCurrentDuration * 1000 + 500 : 2500);
         });
@@ -5411,7 +7116,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (notifSoundStopBtn) {
         notifSoundStopBtn.addEventListener('click', function () {
             stopNotificationSound();
-            if (notifSoundStatus) { notifSoundStatus.textContent = 'Stopped'; notifSoundStatus.style.color = '#ff9800'; }
+            if (notifSoundStatus) { notifSoundStatus.textContent = 'Stopped'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-0857ace5'); }
             setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 2000);
         });
     }
@@ -5440,7 +7145,7 @@ document.addEventListener('DOMContentLoaded', () => {
             _notifMediaRecorder.stop();
             if (notifSoundStatus) {
                 notifSoundStatus.textContent = 'Recording stopped at the 30s max';
-                notifSoundStatus.style.color = '#ff9800';
+                notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-0857ace5');
             }
         }
     }
@@ -5460,7 +7165,7 @@ document.addEventListener('DOMContentLoaded', () => {
         localStorage.setItem('notification_sound_name', fileName);
         localStorage.removeItem('notification_sound_url');
         if (notifSoundFileName) { notifSoundFileName.textContent = fileName; notifSoundFileName.style.display = ''; }
-        if (notifSoundStatus) { notifSoundStatus.textContent = statusMsg; notifSoundStatus.style.color = '#4caf50'; }
+        if (notifSoundStatus) { notifSoundStatus.textContent = statusMsg; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-a1b79af8'); }
         setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 3000);
     }
 
@@ -5473,7 +7178,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 saveNotifSoundData(ev.target.result, fileName, 'Recording saved as notification sound!');
                 syncNotificationSoundToServer(file);
             } catch (err) {
-                if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save recording.'; notifSoundStatus.style.color = '#f44336'; }
+                if (notifSoundStatus) { notifSoundStatus.textContent = 'Failed to save recording.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
             }
         };
         reader.readAsDataURL(blob);
@@ -5482,7 +7187,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (notifRecordBtn) {
         notifRecordBtn.addEventListener('click', function () {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
-                if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording not supported in this browser.'; notifSoundStatus.style.color = '#f44336'; }
+                if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording not supported in this browser.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
@@ -5503,7 +7208,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     cleanupNotifRecording();
                 };
                 _notifMediaRecorder.onerror = function () {
-                    if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording error occurred.'; notifSoundStatus.style.color = '#f44336'; }
+                    if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording error occurred.'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
                     cleanupNotifRecording();
                 };
                 _notifMediaRecorder.start();
@@ -5513,7 +7218,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _notifRecordTimer = setInterval(updateNotifRecordTimer, 200);
                 if (notifSoundStatus) notifSoundStatus.textContent = '';
             }).catch(function (err) {
-                if (notifSoundStatus) { notifSoundStatus.textContent = 'Microphone access denied. ' + err.message; notifSoundStatus.style.color = '#f44336'; }
+                if (notifSoundStatus) { notifSoundStatus.textContent = 'Microphone access denied. ' + err.message; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-3cbcede7'); }
             });
         });
     }
@@ -5534,7 +7239,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _notifMediaRecorder.stop();
             }
             cleanupNotifRecording();
-            if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording cancelled'; notifSoundStatus.style.color = 'var(--text-muted)'; }
+            if (notifSoundStatus) { notifSoundStatus.textContent = 'Recording cancelled'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-5872de20'); }
             setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 2000);
         });
     }
@@ -5842,12 +7547,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     _idbRingtonePut('name', file.name).catch(function () {});
                     try { localStorage.setItem('ringtone_name', file.name); } catch (_) {}
                     if (ringtoneFileName) { ringtoneFileName.textContent = file.name; ringtoneFileName.style.display = ''; }
-                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Ringtone saved (' + len + 's)!'; ringtoneStatus.style.color = '#4caf50'; }
+                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Ringtone saved (' + len + 's)!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                     setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                     syncRingtoneToServer(file);
                     hideRingTrim();
                 } catch (err) {
-                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save ringtone.'; ringtoneStatus.style.color = '#f44336'; }
+                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save ringtone.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                 }
             };
             reader.readAsDataURL(file);
@@ -5855,7 +7560,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (ringTrimCancelBtn) ringTrimCancelBtn.addEventListener('click', function () {
             hideRingTrim();
-            if (ringtoneStatus) { ringtoneStatus.textContent = 'Cancelled'; ringtoneStatus.style.color = 'var(--text-muted)'; }
+            if (ringtoneStatus) { ringtoneStatus.textContent = 'Cancelled'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-5872de20'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 2000);
         });
 
@@ -5863,14 +7568,14 @@ document.addEventListener('DOMContentLoaded', () => {
             var file = e.target.files[0];
             if (!file) return;
             if (!file.type.startsWith('audio/')) {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Please select an audio file (MP3, WAV, etc.)'; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Please select an audio file (MP3, WAV, etc.)'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             // Ringtones are capped at 30s. Large source files are allowed (they
             // get trimmed to a 30s WAV before storing), so only reject absurd
             // files that would be unwieldy to decode client-side.
             if (file.size > 200 * 1024 * 1024) {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'File too large (max 200 MB). Try a shorter or lower-quality audio file.'; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'File too large (max 200 MB). Try a shorter or lower-quality audio file.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             e.target.value = '';
@@ -5896,7 +7601,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (file.size > 20 * 1024 * 1024) {
                         if (ringtoneStatus) {
                             ringtoneStatus.textContent = 'File is under 30s but too large to store (max 20 MB). Use a compressed format (MP3) or a shorter clip.';
-                            ringtoneStatus.style.color = '#f44336';
+                            ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7');
                         }
                         setTimeout(function () { if (ringtoneStatus && ringtoneStatus.textContent.indexOf('under 30s') === 0) ringtoneStatus.textContent = ''; }, 6000);
                         return;
@@ -5912,11 +7617,11 @@ document.addEventListener('DOMContentLoaded', () => {
                             _idbRingtonePut('name', file.name).catch(function () {});
                             try { localStorage.setItem('ringtone_name', file.name); } catch (_) {}
                             if (ringtoneFileName) { ringtoneFileName.textContent = file.name; ringtoneFileName.style.display = ''; }
-                            if (ringtoneStatus) { ringtoneStatus.textContent = 'Custom ringtone saved!'; ringtoneStatus.style.color = '#4caf50'; }
+                            if (ringtoneStatus) { ringtoneStatus.textContent = 'Custom ringtone saved!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                             syncRingtoneToServer(file);
                         } catch (err) {
-                            if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save ringtone. IndexedDB may be unavailable.'; ringtoneStatus.style.color = '#f44336'; }
+                            if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save ringtone. IndexedDB may be unavailable.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                         }
                     };
                     reader.readAsDataURL(file);
@@ -5924,13 +7629,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     showRingTrim(buf.duration);
                     if (ringtoneStatus) {
                         ringtoneStatus.textContent = 'This audio is ' + fmtSec(buf.duration) + ' — pick the 1–30s part to keep.';
-                        ringtoneStatus.style.color = '#ff9800';
+                        ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-0857ace5');
                     }
                 }
             }).catch(function (err) {
                 if (ringtoneStatus) {
                     ringtoneStatus.textContent = 'Could not read that audio file: ' + (err && err.message ? err.message : 'decode failed');
-                    ringtoneStatus.style.color = '#f44336';
+                    ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7');
                 }
                 setTimeout(function () { if (ringtoneStatus && ringtoneStatus.textContent.indexOf('Could not') === 0) ringtoneStatus.textContent = ''; }, 5000);
             });
@@ -5945,7 +7650,7 @@ document.addEventListener('DOMContentLoaded', () => {
             _idbRingtoneDel('name').catch(function () {});
             try { localStorage.removeItem('ringtone_name'); } catch (_) {}
             if (ringtoneFileName) { ringtoneFileName.style.display = 'none'; ringtoneFileName.textContent = ''; }
-            if (ringtoneStatus) { ringtoneStatus.textContent = 'Reset to default ringtone'; ringtoneStatus.style.color = '#4caf50'; }
+            if (ringtoneStatus) { ringtoneStatus.textContent = 'Reset to default ringtone'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
             authFetch('/api/ringtone', { method: 'DELETE' }).catch(function () {});
         });
@@ -5953,7 +7658,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (ringtoneTestBtn) {
         ringtoneTestBtn.addEventListener('click', function () {
-            if (ringtoneStatus) { ringtoneStatus.textContent = 'Playing...'; ringtoneStatus.style.color = 'var(--text-muted)'; }
+            if (ringtoneStatus) { ringtoneStatus.textContent = 'Playing...'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-5872de20'); }
             // Play the ringtone once (non-looping) via the shared voice helper.
             var vm = window.VoiceManager;
             if (vm && typeof vm.testRingtone === 'function') {
@@ -5962,7 +7667,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (ringtoneTestBtn) ringtoneTestBtn.style.display = 'none';
                 startRingVisualizer(3500);
             } else {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Voice module not ready yet, try again in a moment'; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Voice module not ready yet, try again in a moment'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
             }
             setTimeout(function () { if (ringtoneStatus && ringtoneStatus.textContent === 'Playing...') ringtoneStatus.textContent = ''; }, 4000);
         });
@@ -5976,7 +7681,7 @@ document.addEventListener('DOMContentLoaded', () => {
             stopRingVisualizer();
             if (ringtoneStopBtn) ringtoneStopBtn.style.display = 'none';
             if (ringtoneTestBtn) ringtoneTestBtn.style.display = '';
-            if (ringtoneStatus) { ringtoneStatus.textContent = 'Stopped'; ringtoneStatus.style.color = '#ff9800'; }
+            if (ringtoneStatus) { ringtoneStatus.textContent = 'Stopped'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-0857ace5'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 2000);
         });
     }
@@ -6004,7 +7709,7 @@ document.addEventListener('DOMContentLoaded', () => {
             _ringMediaRecorder.stop();
             if (ringtoneStatus) {
                 ringtoneStatus.textContent = 'Recording stopped at the 30s max';
-                ringtoneStatus.style.color = '#ff9800';
+                ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-0857ace5');
             }
         }
     }
@@ -6029,11 +7734,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 _idbRingtonePut('name', fileName).catch(function () {});
                 try { localStorage.setItem('ringtone_name', fileName); } catch (_) {}
                 if (ringtoneFileName) { ringtoneFileName.textContent = fileName; ringtoneFileName.style.display = ''; }
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording saved as ringtone!'; ringtoneStatus.style.color = '#4caf50'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording saved as ringtone!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                 setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                 syncRingtoneToServer(file);
             } catch (err) {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save recording.'; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Failed to save recording.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
             }
         };
         reader.readAsDataURL(blob);
@@ -6042,7 +7747,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (ringtoneRecordBtn) {
         ringtoneRecordBtn.addEventListener('click', function () {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording not supported in this browser.'; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording not supported in this browser.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                 return;
             }
             navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
@@ -6063,7 +7768,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     cleanupRingRecording();
                 };
                 _ringMediaRecorder.onerror = function () {
-                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording error occurred.'; ringtoneStatus.style.color = '#f44336'; }
+                    if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording error occurred.'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
                     cleanupRingRecording();
                 };
                 _ringMediaRecorder.start();
@@ -6073,7 +7778,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _ringRecordTimer = setInterval(updateRingRecordTimer, 200);
                 if (ringtoneStatus) ringtoneStatus.textContent = '';
             }).catch(function (err) {
-                if (ringtoneStatus) { ringtoneStatus.textContent = 'Microphone access denied. ' + err.message; ringtoneStatus.style.color = '#f44336'; }
+                if (ringtoneStatus) { ringtoneStatus.textContent = 'Microphone access denied. ' + err.message; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
             });
         });
     }
@@ -6094,7 +7799,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _ringMediaRecorder.stop();
             }
             cleanupRingRecording();
-            if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording cancelled'; ringtoneStatus.style.color = 'var(--text-muted)'; }
+            if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording cancelled'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-5872de20'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 2000);
         });
     }
@@ -6167,6 +7872,17 @@ document.addEventListener('DOMContentLoaded', () => {
     // Clear all client-side data (localStorage, sessionStorage, non-HttpOnly cookies).
     // HttpOnly cookies can only be cleared by the server (see /api/logout GET).
     function clearAllClientData() {
+        // ONE wipe implementation now: app-overlay.js owns it, because the same
+        // wipe has to work on the login and address screens too (where this file
+        // is not loaded) and the always-on overlay button calls it. Delegating
+        // means "Clear All Data" here, the account-deletion path below and the
+        // overlay's "erase everything" can never disagree about what "all" is —
+        // which is exactly how the animated-wallpaper store nearly survived a
+        // wipe. The body underneath stays as the fallback for a page that loaded
+        // before the overlay file.
+        if (window.__appWipe && typeof window.__appWipe.wipe === 'function') {
+            return window.__appWipe.wipe();
+        }
         // Preserve the session-duration preference (Settings → Security): a
         // benign browser preference (a plain number, never keys or identity
         // data) that users shouldn't have to re-enter on every login. All
@@ -6281,6 +7997,562 @@ document.addEventListener('DOMContentLoaded', () => {
         window.location.href = '/login.html';
     });
 
+    // ── 5.3: panic wipe / auto-lock (FEATURE_PLAN.md) ──────────────────────
+    // ONE wipe path, and it is TOTAL: socket closed, session invalidated
+    // server-side, every at-rest copy dropped (localStorage except the benign
+    // session-duration preference, sessionStorage, cookies, the audio IDB,
+    // Cache Storage) plus the local search index (5.7) in the shell. A
+    // half-wipe that leaves an index or a cache behind is worse than none
+    // (R5), so everything wipeable is wiped HERE. No confirm dialog on the
+    // chord: it exists to be used in one motion under pressure.
+    window.panicWipe = async function (reason) {
+        try { console.warn('[wipe] local wipe:', reason || 'unspecified'); } catch (_) {}
+        try { if (window.VoiceManager && typeof VoiceManager.leaveVoiceChannel === 'function') VoiceManager.leaveVoiceChannel(); } catch (_) {}
+        if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+        try { await serverLogout(); } catch (_) {}
+        try { clearAllClientData(); } catch (_) {}
+        try {
+            if (window.caches && caches.keys) {
+                var _wc = await caches.keys();
+                for (var _wi = 0; _wi < _wc.length; _wi++) {
+                    try { await caches.delete(_wc[_wi]); } catch (_) {}
+                }
+            }
+        } catch (_) {}
+        try {
+            if (typeof indexedDB.databases === 'function') {
+                var _dbs = await indexedDB.databases();
+                for (var _di = 0; _di < _dbs.length; _di++) {
+                    if (_dbs[_di] && _dbs[_di].name) { try { indexedDB.deleteDatabase(_dbs[_di].name); } catch (_) {} }
+                }
+            }
+        } catch (_) {}
+        // 5.7's index is an ordinary localStorage key (encrypted at rest by
+        // secure-storage), so it went with everything else in
+        // clearAllClientData() above — there is no separate native store to
+        // drop. The in-memory copy dies with this page.
+        _localSearch = null;
+        window.location.href = '/login.html?wiped=1';
+    };
+
+    // Idle clock: ANY real input resets it. Default autoLockMinutes = 0 (off) —
+    // an auto-wipe that fires by surprise destroys data, so it is strictly
+    // opt-in, clamped to 0..1440 minutes.
+    var _autoLockMins = parseInt(localStorage.getItem('autoLockMinutes') || '0', 10);
+    if (isNaN(_autoLockMins) || _autoLockMins < 0) _autoLockMins = 0;
+    if (_autoLockMins > 1440) _autoLockMins = 1440;
+    var _lastActivityAt = Date.now();
+    ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove'].forEach(function (ev) {
+        window.addEventListener(ev, function () { _lastActivityAt = Date.now(); }, { passive: true, capture: true });
+    });
+    setInterval(function () {
+        if (!_autoLockMins || !token()) return;
+        if (Date.now() - _lastActivityAt >= _autoLockMins * 60000) window.panicWipe('auto-lock');
+    }, 15000);
+    // The hidden gesture: Alt+Shift+W. No confirmation, by design.
+    window.addEventListener('keydown', function (e) {
+        if (e.altKey && e.shiftKey && (e.key === 'W' || e.key === 'w') && !e.repeat) {
+            e.preventDefault();
+            window.panicWipe('panic-chord');
+        }
+    });
+    // Test hook (R8): the auto-lock DECISION on demand, against a controllable
+    // idle value — the timer wiring itself is the trivial setInterval above.
+    window.__autoLockTest = {
+        setMins: function (m) { _autoLockMins = Math.max(0, Math.min(1440, m | 0)); },
+        mins: function () { return _autoLockMins; },
+        tick: function (idleMinutes) {
+            if (!_autoLockMins || !token()) return false;
+            if (idleMinutes >= _autoLockMins) { window.panicWipe('auto-lock'); return true; }
+            return false;
+        },
+    };
+    // Settings → Privacy wiring.
+    var _alInput = document.getElementById('auto-lock-minutes');
+    if (_alInput) {
+        _alInput.value = String(_autoLockMins);
+        _alInput.addEventListener('change', function () {
+            var v = parseInt(this.value, 10);
+            if (isNaN(v) || v < 0) v = 0;
+            if (v > 1440) v = 1440;
+            this.value = String(v);
+            _autoLockMins = v;
+            localStorage.setItem('autoLockMinutes', String(v));
+            _lastActivityAt = Date.now();
+        });
+    }
+    // 5.3: there is deliberately no "wipe everything now" button in the user
+    // tab any more. The wipe paths are the panic chord (Alt+Shift+W, instant,
+    // no confirmation) and the auto-lock timer above; the manual, confirmed
+    // route is "Clear All Data & Sign Out", which runs the same
+    // window.panicWipe() and therefore cannot leave anything behind that the
+    // removed button would have caught.
+
+    // 5.7: device-only search preference. Turning it ON stops token uploads
+    // entirely (flushSearchIndex / queueSearchIndex check this every time), and
+    // search then runs against the local index instead.
+    var _lsoToggle = document.getElementById('local-search-only-toggle');
+    if (_lsoToggle) {
+        _lsoToggle.checked = localSearchOnlyEnabled();
+        _lsoToggle.addEventListener('change', function () {
+            try { localStorage.setItem('localSearchOnly', this.checked ? '1' : '0'); } catch (_) {}
+            if (typeof showToast === 'function') {
+                showToast(this.checked
+                    ? 'Search stays on this device now — no query tokens are sent.'
+                    : 'Search uses the server index again.');
+            }
+        });
+    }
+
+    // ── 5.5: encrypted local export (FEATURE_PLAN.md) ──────────────────────
+    // ONE passphrase-encrypted file: identity keys, settings, conversation
+    // metadata and the most recent messages you can already read — sealed with
+    // libsodium (Argon2id pwhash → crypto_secretbox) and written under a name
+    // that says it is ciphertext (never a name implying plaintext). The server
+    // never sees any of it. Bounded per conversation so the export cannot
+    // become an unbounded plaintext sweep (R5).
+    var EXPORT_MSG_LIMIT = 100;
+
+    async function _exportSeal(passphrase, json) {
+        await sodium.ready;
+        var salt = sodium.randombytes_buf(sodium.crypto_pwhash_SALTBYTES);
+        var key = sodium.crypto_pwhash(sodium.crypto_secretbox_KEYBYTES, passphrase, salt,
+            sodium.crypto_pwhash_OPSLIMIT_MODERATE, sodium.crypto_pwhash_MEMLIMIT_MODERATE,
+            sodium.crypto_pwhash_ALG_ARGON2ID13);
+        var nonce = sodium.randombytes_buf(sodium.crypto_secretbox_NONCEBYTES);
+        var ct = sodium.crypto_secretbox_easy(sodium.from_string(JSON.stringify(json)), nonce, key);
+        var magic = new TextEncoder().encode('E2EXP1\0');
+        var out = new Uint8Array(magic.length + salt.length + nonce.length + ct.length);
+        out.set(magic, 0);
+        out.set(salt, magic.length);
+        out.set(nonce, magic.length + salt.length);
+        out.set(ct, magic.length + salt.length + nonce.length);
+        sodium.memzero(key);
+        return out;
+    }
+
+    // The paired reader — also how you verify an export before relying on it.
+    window.e2eExportOpen = async function (b64, passphrase) {
+        await sodium.ready;
+        var raw = sodium.from_base64(b64);
+        if (raw.length < 7 + sodium.crypto_pwhash_SALTBYTES + sodium.crypto_secretbox_NONCEBYTES + 16
+            || new TextDecoder().decode(raw.slice(0, 7)) !== 'E2EXP1\0') {
+            throw new Error('not an E2E Chat export');
+        }
+        var salt = raw.slice(7, 7 + sodium.crypto_pwhash_SALTBYTES);
+        var off = 7 + sodium.crypto_pwhash_SALTBYTES;
+        var nonce = raw.slice(off, off + sodium.crypto_secretbox_NONCEBYTES);
+        var ct = raw.slice(off + sodium.crypto_secretbox_NONCEBYTES);
+        var key = sodium.crypto_pwhash(sodium.crypto_secretbox_KEYBYTES, passphrase, salt,
+            sodium.crypto_pwhash_OPSLIMIT_MODERATE, sodium.crypto_pwhash_MEMLIMIT_MODERATE,
+            sodium.crypto_pwhash_ALG_ARGON2ID13);
+        try {
+            var pt = sodium.crypto_secretbox_open_easy(ct, nonce, key);
+            return JSON.parse(sodium.to_string(pt));
+        } catch (_) {
+            throw new Error('wrong passphrase or corrupted file');
+        } finally {
+            sodium.memzero(key);
+        }
+    };
+
+    async function _exportPayload() {
+        var payload = {
+            v: 1,
+            format: 'E2EXP1 (Argon2id + XSalsa20-Poly1305, libsodium)',
+            exportedAt: new Date().toISOString(),
+            user: { id: user && user.id, username: user && user.username },
+            identity: null,
+            settings: {},
+            conversations: { servers: [], channels: [], dms: [] },
+            messages: { channels: {}, dms: {} },
+        };
+        // Identity keys — the reason this file must be encrypted.
+        try {
+            var kp = E2ECrypto.getIdentityKeyPair(user && user.id);
+            if (kp) payload.identity = {
+                publicKey: E2ECrypto.arrayBufferToBase64(kp.publicKey),
+                privateKey: E2ECrypto.arrayBufferToBase64(kp.privateKey),
+            };
+        } catch (_) {}
+        // Settings mirror: anything that smells like auth material (session
+        // token, storage bootstrap, key blobs) is skipped by construction —
+        // the export is your data, not another copy of your credentials.
+        try {
+            for (var i = 0; i < localStorage.length; i++) {
+                var k = localStorage.key(i);
+                if (!k) continue;
+                if (/token|password|secret|bootstrap|blob|session/i.test(k)) continue;
+                payload.settings[k] = localStorage.getItem(k);
+            }
+        } catch (_) {}
+        // Conversation metadata — ids + names, server-known, and this file is
+        // ciphertext anyway.
+        try {
+            dmConversations.forEach(function (c) {
+                payload.conversations.dms.push({
+                    id: c.dm_channel_id,
+                    name: (typeof userDisplayNameCache !== 'undefined' && userDisplayNameCache[c.other_user_id]) || null,
+                    other_user_id: c.other_user_id || null,
+                });
+            });
+        } catch (_) {}
+        try { servers.forEach(function (s) { payload.conversations.servers.push({ id: s.id, name: s.name }); }); } catch (_) {}
+        for (var si = 0; si < payload.conversations.servers.length; si++) {
+            try {
+                var cres = await authFetch('/api/servers/' + encodeURIComponent(payload.conversations.servers[si].id) + '/channels');
+                if (!cres.ok) continue;
+                var chs = await cres.json();
+                (Array.isArray(chs) ? chs : []).forEach(function (ch) {
+                    payload.conversations.channels.push({ id: ch.id, name: ch.name, server_id: payload.conversations.servers[si].id });
+                });
+            } catch (_) {}
+        }
+        // Recent messages, decrypted here and sealed into the file.
+        for (var ci = 0; ci < payload.conversations.channels.length; ci++) {
+            var ch2 = payload.conversations.channels[ci];
+            try {
+                var mres = await authFetch('/api/channels/' + encodeURIComponent(ch2.id) + '/messages?limit=' + EXPORT_MSG_LIMIT);
+                if (!mres.ok) continue;
+                var rows = await mres.json();
+                var out = [];
+                (Array.isArray(rows) ? rows : []).forEach(function (m) {
+                    var text = null;
+                    try { text = tryDecryptWithAllKeys(ch2.server_id, m.encrypted_content, m.nonce); } catch (_) {}
+                    out.push({ id: m.id, t: m.timestamp, sender: m.sender_user_id || null, text: text });
+                });
+                payload.messages.channels[ch2.id] = out;
+            } catch (_) {}
+        }
+        // DMs — X25519 with the OTHER party's identity works in both
+        // directions (same shared secret), so one identity fetch per DM.
+        for (var di = 0; di < payload.conversations.dms.length; di++) {
+            var dm = payload.conversations.dms[di];
+            try {
+                if (!dm.other_user_id) continue;
+                var ires = await authFetch('/api/identity/' + encodeURIComponent(dm.other_user_id));
+                if (!ires.ok) continue;
+                var idata = await ires.json();
+                var otherPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idata.identity_public_key));
+                var myKp = E2ECrypto.getIdentityKeyPair(user && user.id);
+                if (!myKp) continue;
+                var dres = await authFetch('/api/dm/' + encodeURIComponent(dm.id) + '/messages?limit=' + EXPORT_MSG_LIMIT);
+                if (!dres.ok) continue;
+                var drows = await dres.json();
+                var dout = [];
+                (Array.isArray(drows) ? drows : []).forEach(function (m) {
+                    var text = null;
+                    try { text = E2ECrypto.decryptDm(m.encrypted_content, m.nonce, dm.id, myKp.privateKey, otherPub, m.message_nonce); } catch (_) {}
+                    dout.push({ id: m.id, t: m.timestamp, sender: m.sender_user_id || null, text: text });
+                });
+                payload.messages.dms[dm.id] = dout;
+            } catch (_) {}
+        }
+        return payload;
+    }
+
+    // ── 5.5: export my data — with or without a passphrase ─────────────────
+    // The user picks, exactly like the appearance backup and the admin database
+    // export: encrypted (Argon2id + crypto_secretbox, `e2e-chat-export.enc`) or
+    // deliberately plain (`e2e-chat-export.json`). The plain path is not a
+    // convenience back door: it is behind its own checkbox, it says in the
+    // modal what it exposes (identity keys + message text, readable by anyone),
+    // and it is confirmed once more before a byte is written.
+    var _exportBtn = document.getElementById('export-data-btn');
+    var _exportModal = document.getElementById('export-pw-modal');
+    var _exportStatus = document.getElementById('export-status');
+
+    function exportSay(msg, kind) {
+        if (!_exportStatus) return;
+        _exportStatus.textContent = msg;
+        _exportStatus.style.color = kind === 'error' ? 'var(--danger)' : (kind === 'success' ? '#43b581' : 'var(--text-muted)');
+    }
+
+    function exportPwError(msg) {
+        var el = document.getElementById('export-pw-error');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.display = msg ? '' : 'none';
+    }
+
+    function exportPlainChosen() {
+        var cb = document.getElementById('export-pw-nopw');
+        return !!(cb && cb.checked);
+    }
+
+    function updateExportEncryptionUI() {
+        var plain = exportPlainChosen();
+        var fields = document.getElementById('export-pw-fields');
+        var note = document.getElementById('export-pw-nopw-note');
+        if (fields) fields.style.display = plain ? 'none' : '';
+        if (note) note.style.display = plain ? '' : 'none';
+        exportPwError('');
+    }
+
+    function closeExportModal() {
+        if (_exportModal) _exportModal.style.display = 'none';
+        exportPwError('');
+        var a = document.getElementById('export-pw-input');
+        var b = document.getElementById('export-pw-confirm-input');
+        if (a) a.value = '';
+        if (b) b.value = '';
+    }
+
+    function openExportModal() {
+        if (!_exportModal) return;
+        var cb = document.getElementById('export-pw-nopw');
+        if (cb) cb.checked = false;
+        updateExportEncryptionUI();
+        _exportModal.style.display = 'flex';
+        var a = document.getElementById('export-pw-input');
+        if (a) { try { a.focus(); } catch (_) {} }
+    }
+
+    /** The plain file's bytes: the payload, said out loud for whoever opens it. */
+    function exportPlainText(payload) {
+        payload.encrypted = false;
+        payload.note = 'UNENCRYPTED export — identity keys and message text are readable by anyone with this file.';
+        return JSON.stringify(payload, null, 2);
+    }
+
+    function downloadExport(blob, filename) {
+        // Exports are the one place a silent failure loses data, so this goes
+        // through the native save bridge inside a shell.
+        triggerBlobDownload(blob, filename);
+    }
+
+    async function confirmExport() {
+        var plain = exportPlainChosen();
+        var passphrase = '';
+        if (!plain) {
+            passphrase = (document.getElementById('export-pw-input') || {}).value || '';
+            var again = (document.getElementById('export-pw-confirm-input') || {}).value || '';
+            if (passphrase.length < 8) { exportPwError('Passphrase must be at least 8 characters.'); return; }
+            if (passphrase !== again) { exportPwError('Passphrases do not match.'); return; }
+        } else if (!(await uiConfirm('Export WITHOUT a passphrase? The file (e2e-chat-export.json) is plain JSON: your identity keys and recent message text in the clear, readable by anyone who gets it.'))) {
+            return;
+        }
+        closeExportModal();
+        exportSay(plain ? 'Collecting data (no encryption)…' : 'Collecting and encrypting…');
+        try {
+            var payload = await _exportPayload();
+            if (plain) {
+                // A marker INSIDE the file, so opening it in any editor states
+                // what it is. Nothing else about the payload changes.
+                downloadExport(new Blob([exportPlainText(payload)], { type: 'application/json' }), 'e2e-chat-export.json');
+                exportSay('Exported e2e-chat-export.json — NOT encrypted. Keep it somewhere safe.', 'error');
+            } else {
+                payload.encrypted = true;
+                var bytes = await _exportSeal(passphrase, payload);
+                downloadExport(new Blob([bytes], { type: 'application/octet-stream' }), 'e2e-chat-export.enc');
+                exportSay('Exported e2e-chat-export.enc — keep the passphrase with it; without it the file is unreadable.', 'success');
+            }
+        } catch (e) {
+            exportSay('Export failed: ' + (e && e.message ? e.message : e), 'error');
+        }
+    }
+
+    if (_exportBtn) _exportBtn.addEventListener('click', openExportModal);
+    var _exportCancelBtn = document.getElementById('export-pw-cancel-btn');
+    if (_exportCancelBtn) _exportCancelBtn.addEventListener('click', closeExportModal);
+    var _exportConfirmBtn = document.getElementById('export-pw-confirm-btn');
+    if (_exportConfirmBtn) _exportConfirmBtn.addEventListener('click', confirmExport);
+    var _exportNopw = document.getElementById('export-pw-nopw');
+    if (_exportNopw) _exportNopw.addEventListener('change', updateExportEncryptionUI);
+    if (_exportModal) {
+        _exportModal.addEventListener('click', function (e) {
+            if (e.target === _exportModal) closeExportModal();
+        });
+    }
+    var _exportConfirmInput = document.getElementById('export-pw-confirm-input');
+    if (_exportConfirmInput) {
+        _exportConfirmInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); confirmExport(); }
+        });
+    }
+    // Test hooks: the modal flow is what the tests drive, so expose the two
+    // decisions (plain vs sealed) without a click-through.
+    window.__exportUi = {
+        open: openExportModal,
+        close: closeExportModal,
+        plainChosen: exportPlainChosen,
+        confirm: confirmExport,
+    };
+
+    // Test hooks (R8): the exact seal/open pair and payload builder the modal
+    // uses — so the round-trip, the "ciphertext carries no plaintext" property
+    // and the "no credentials in the payload" rule are asserted directly.
+    window.__exportSealB64 = async function (passphrase, json) {
+        var bytes = await _exportSeal(passphrase, json);
+        return sodium.to_base64(bytes);
+    };
+    window.__exportPayload = function () { return _exportPayload(); };
+    // The plain path, spelled out as bytes: what the download actually contains.
+    window.__exportPlainBytes = async function () {
+        var payload = await _exportPayload();
+        return { text: exportPlainText(payload), filename: 'e2e-chat-export.json' };
+    };
+
+    // ── 5.6 (option): "ask for my password after a restart" ─────────────────
+    // The vault always seals the storage key under the password; this setting
+    // only decides whether the device ALSO keeps a copy of that key so a cold
+    // start can open without asking (see VAULT_ASK_KEY in secure-storage.js).
+    // Turning it off is a deliberate reduction in at-rest protection, so it is
+    // confirmed out loud, and turning it back on deletes the key copy
+    // immediately — the vault blob is never touched either way.
+    var _vaultToggle = document.getElementById('vault-ask-password-toggle');
+    var _vaultStatusLine = document.getElementById('vault-prompt-status');
+
+    function refreshVaultPromptUi() {
+        if (typeof window._secVaultStatus !== 'function') return;
+        var st = window._secVaultStatus();
+        if (!st) return;
+        var asks = st.asksPassword !== false;
+        if (_vaultToggle) {
+            _vaultToggle.checked = asks;
+            // Meaningless without a vault — nothing to unlock — so the switch
+            // says so instead of pretending to do something.
+            _vaultToggle.disabled = !st.vault;
+        }
+        if (_vaultStatusLine) {
+            _vaultStatusLine.textContent = !st.vault
+                ? 'This device has no key vault yet — it is created when you sign in.'
+                : (asks
+                    ? 'On — your password is required after a restart, and no readable copy of the key is kept on this device.'
+                    : 'Off — this device keeps the storage key, so a restart opens without your password.');
+            _vaultStatusLine.style.color = (st.vault && !asks) ? 'var(--warning,#f0b232)' : '';
+        }
+    }
+    window.__vaultPrompt = { refresh: refreshVaultPromptUi };
+
+    // ── The password gate on that setting ────────────────────────────────
+    // Flipping the switch is not a flag write: the password is typed into a
+    // modal, checked against THIS device's vault, and everything stored on the
+    // device is then re-encrypted with the key that password releases
+    // (secure-storage.js `_secVaultRequirePassword` / `_secVaultDropRequirement`).
+    // Turning it on takes the key off the device; turning it off keeps that
+    // same key. A wrong password leaves the setting, the key and every stored
+    // value exactly as they were.
+    var _vaultModal = document.getElementById('vault-pw-modal');
+    var _vaultPending = null;      // 'on' | 'off' — what the switch asked for
+
+    function vaultPwError(msg) {
+        var el = document.getElementById('vault-pw-error');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.display = msg ? '' : 'none';
+    }
+
+    function openVaultPwModal(direction) {
+        if (!_vaultModal) return false;
+        _vaultPending = direction;
+        var title = document.getElementById('vault-pw-title');
+        var hint = document.getElementById('vault-pw-hint');
+        if (title) title.textContent = direction === 'on' ? 'Require your password after a restart' : 'Open without asking for your password';
+        if (hint) {
+            hint.textContent = direction === 'on'
+                ? 'Your password is checked against this device\u2019s key vault, everything stored here is re-encrypted with the key it releases, and the copy of that key this device keeps is deleted. After this, a new tab or a restart will ask for your password.'
+                : 'Your password is checked against this device\u2019s key vault, everything stored here is re-encrypted with the key it releases, and this device then keeps that key so a restart can open without asking. Anyone who can read this device\u2019s storage will be able to decrypt your stored session without your password.';
+        }
+        var input = document.getElementById('vault-pw-input');
+        if (input) input.value = '';
+        vaultPwError('');
+        _vaultModal.style.display = 'flex';
+        if (input) { try { input.focus(); } catch (_) {} }
+        return true;
+    }
+
+    function closeVaultPwModal() {
+        _vaultPending = null;
+        if (_vaultModal) _vaultModal.style.display = 'none';
+        var input = document.getElementById('vault-pw-input');
+        if (input) input.value = '';
+        vaultPwError('');
+        refreshVaultPromptUi();
+    }
+
+    async function confirmVaultPw() {
+        var input = document.getElementById('vault-pw-input');
+        var btn = document.getElementById('vault-pw-confirm-btn');
+        var pw = input ? input.value : '';
+        if (!pw) { vaultPwError('Enter your password.'); return; }
+        var fn = _vaultPending === 'on' ? window._secVaultRequirePassword : window._secVaultDropRequirement;
+        if (typeof fn !== 'function') { vaultPwError('The vault is not available on this device.'); return; }
+        var label = btn ? btn.innerHTML : '';
+        if (btn) { btn.disabled = true; btn.textContent = 'Checking\u2026'; }
+        vaultPwError('');
+        var res = null;
+        try { res = await fn(pw); } catch (_) { res = null; }
+        if (btn) { btn.disabled = false; btn.innerHTML = label; }
+        if (!res || !res.ok) {
+            vaultPwError(res && res.reason === 'wrong-password'
+                ? 'That password does not open this device\u2019s key vault. Nothing has changed.'
+                : 'Could not change the vault setting on this device. Nothing has changed.');
+            if (input) input.value = '';
+            return;
+        }
+        var wasOn = _vaultPending === 'on';
+        closeVaultPwModal();
+        if (typeof showToast === 'function') {
+            showToast(wasOn
+                ? 'Your password is required after a restart, and this device no longer keeps the key.'
+                : 'This device keeps the key and will open without asking for your password.');
+        }
+    }
+
+    if (_vaultToggle) {
+        refreshVaultPromptUi();
+        _vaultToggle.addEventListener('change', function () {
+            var want = this.checked;
+            if (!openVaultPwModal(want ? 'on' : 'off')) {
+                this.checked = !want;
+                refreshVaultPromptUi();
+            }
+        });
+    }
+    var _vaultPwCancel = document.getElementById('vault-pw-cancel-btn');
+    if (_vaultPwCancel) _vaultPwCancel.addEventListener('click', closeVaultPwModal);
+    var _vaultPwConfirm = document.getElementById('vault-pw-confirm-btn');
+    if (_vaultPwConfirm) _vaultPwConfirm.addEventListener('click', confirmVaultPw);
+    var _vaultPwToggleVis = document.getElementById('toggle-vault-pw');
+    if (_vaultPwToggleVis) {
+        _vaultPwToggleVis.addEventListener('click', function () {
+            var inp = document.getElementById('vault-pw-input');
+            if (!inp) return;
+            var visible = inp.type === 'text';
+            inp.type = visible ? 'password' : 'text';
+            this.innerHTML = visible ? icon('eye') : icon('eye-off');
+            this.classList.toggle('active', !visible);
+        });
+    }
+    var _vaultPwInput = document.getElementById('vault-pw-input');
+    if (_vaultPwInput) {
+        _vaultPwInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); confirmVaultPw(); }
+        });
+    }
+    if (_vaultModal) {
+        _vaultModal.addEventListener('click', function (e) {
+            if (e.target === _vaultModal) closeVaultPwModal();
+        });
+    }
+    // Test hook: drive the same modal the user sees.
+    window.__vaultPromptModal = {
+        open: openVaultPwModal,
+        confirm: confirmVaultPw,
+        close: closeVaultPwModal,
+        isOpen: function () { return !!_vaultModal && _vaultModal.style.display !== 'none'; },
+        pending: function () { return _vaultPending; },
+    };
+
+    // ── 5.1 (removed): fingerprint unlock ───────────────────────────────
+    // Biometric unlock is gone from the app: no seal is written, the login page
+    // offers the password form only, and the vault lock screen unlocks with the
+    // password. Anything an older build left behind (the old `e2e_bio_*` seal
+    // keys, named nowhere else in the codebase) is now wiped with the rest of
+    // the keys by the login page's clear and by the panic wipe, because it is
+    // no longer preserved.
+
     // Security tab - session countdown
     function updateSessionCountdown() {
         const countdownEl = document.getElementById('session-countdown');
@@ -6332,7 +8604,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // refreshAll(): the default-on group runs unless explicitly toggled off
     // (!== 'false'), the opt-in group only runs once the user enables it
     // (=== 'true'). The checkbox state mirrors the ACTUAL runtime behavior.
-    var refreshCheckboxes = ['hb_refresh_keys', 'hb_refresh_profiles', 'hb_refresh_members', 'hb_refresh_messages'];
+    var refreshCheckboxes = ['hb_refresh_keys', 'hb_refresh_pq_identity', 'hb_refresh_profiles', 'hb_refresh_members', 'hb_refresh_messages'];
     refreshCheckboxes.forEach(function(id) {
         var cb = document.getElementById(id);
         if (!cb) return;
@@ -6345,7 +8617,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Opt-in heartbeat actions: heavier refreshes that rebuild DOM sections
     // (DM sidebar, server strip) or hit extra endpoints. Disabled until the
     // user explicitly enables them.
-    var optInRefreshCheckboxes = ['hb_refresh_dms', 'hb_refresh_servers', 'hb_refresh_friend_requests', 'hb_refresh_presence', 'hb_refresh_voice', 'hb_refresh_channels'];
+    var optInRefreshCheckboxes = ['hb_refresh_dms', 'hb_refresh_servers', 'hb_refresh_friend_requests', 'hb_refresh_presence', 'hb_refresh_voice', 'hb_refresh_channels',
+        'hb_refresh_client_config', 'hb_refresh_security_panel', 'hb_refresh_soundboard', 'hb_refresh_stickers'];
     optInRefreshCheckboxes.forEach(function(id) {
         var cb = document.getElementById(id);
         if (!cb) return;
@@ -6427,7 +8700,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     sendPassword = await computeHashedPasswordGlobal(password);
                 } catch (_) {
-                    sendPassword = password; // Fall back to raw password for legacy accounts
+                    reauthError.textContent = 'Session key unavailable — sign in again before re-authenticating.';
+                    reauthError.style.display = 'block';
+                    return;
                 }
                 // Custom session duration chosen in settings (clamped 1min–30 days;
                 // the server clamps again defensively).
@@ -6536,6 +8811,14 @@ document.addEventListener('DOMContentLoaded', () => {
             old_password: E2ECrypto.hmacHex(hashKeyBytes, oldPw),
             new_password: E2ECrypto.hmacHex(hashKeyBytes, newPw)
         };
+        // F3/PQ — the signed-login key is derived from (hash_key, password), so
+        // it rotates with the password; send the new HYBRID public key
+        // (Ed25519 + ML-DSA-65) so the server keeps enforcing nonce-signed
+        // logins and a pre-hybrid account upgrades on its next change. The
+        // server refuses an Ed25519-only key here, so load the PQ library
+        // first rather than downgrade.
+        await E2ECrypto.pqReady();
+        payload.login_public_key = E2ECrypto.deriveLoginPublicKeyBundle(hashKeyBytes, newPw);
 
         // 3. Re-encrypt everything with the NEW password.
         var encHashKey = E2ECrypto.encryptWithPassword(hashKeyB64, newPw);
@@ -6568,7 +8851,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // 4. Submit — the server verifies the old hash (constant-time) and
-        //    swaps every blob in one go.
+        //    swaps every blob in one go. Nothing must be composing a save with
+        //    the password that is about to be retired, so drop the debounce and
+        //    the queued flag here: an in-flight PUT still gets 409 (the change
+        //    bumps the revision) and retries under the new password.
+        try {
+            if (_keyBlobTimer) { clearTimeout(_keyBlobTimer); _keyBlobTimer = null; }
+            _keyBlobQueued = false;
+        } catch (_) {}
         var res = await authFetch('/api/password/change', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -6581,6 +8871,16 @@ document.addEventListener('DOMContentLoaded', () => {
         //    at-rest secure storage to the new password-derived key, so this
         //    device keeps auto-hashing with the new password.
         try {
+            // The key-blob mirror reads its wrapping password through
+            // loadDecryptedPassword(), whose FIRST source is this session
+            // variable — set by the unlock/login and never touched by the
+            // rekey. Leaving it at the OLD password meant the next mirror save
+            // (a second later, from the very storage writes below) re-wrapped
+            // the blob with the old password and overwrote the change. Swap it
+            // here, synchronously, before any queued save can run, and adopt
+            // the revision the server just created.
+            window._vaultSessionPassword = newPw;
+            if (typeof data.rev === 'number') _rememberBlobRev(data.rev);
             if (window._secRekeyToPassword) {
                 window._secRekeyToPassword(newPw);
             } else {
@@ -6589,6 +8889,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     var dk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(devKey));
                     localStorage.setItem('e2e_encrypted_password', E2ECrypto.encodeEncryptedFileKey(btoa(newPw), dk));
                 }
+            }
+            // 5.6: re-seal the vault under the NEW password. Without this the
+            // vault would still open with the old password and yield the old
+            // key — a cold start would look empty even to the person who just
+            // changed it. _kvMigrate() reads the key synchronously before it
+            // awaits anything, so calling it here sees the freshly re-keyed
+            // storage, and it deletes the bootstrap the line above just wrote.
+            // AWAITED: it also rewrites the vault ticket (the password the next
+            // page load reads through loadDecryptedPassword()). Firing it and
+            // moving on left a window where the ticket still held the OLD
+            // password and a reload handed that to the blob mirror.
+            if (window._kvMigrate) {
+                try { await Promise.resolve(window._kvMigrate(newPw)); } catch (_) {}
             }
         } catch (_) {}
     }
@@ -6646,15 +8959,13 @@ document.addEventListener('DOMContentLoaded', () => {
         saveBackupNowBtn.addEventListener('click', async function () {
             saveBackupNowBtn.disabled = true;
             saveBackupNowBtn.innerHTML = icon('refresh') + ' Saving...';
-            if (saveBackupStatus) { saveBackupStatus.textContent = 'Encrypting keys...'; saveBackupStatus.style.color = 'var(--text-muted)'; }
+            if (saveBackupStatus) { saveBackupStatus.textContent = 'Encrypting keys...'; saveBackupStatus.style.color = '', saveBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), saveBackupStatus.classList.add('u-5872de20'); }
             try {
-                var encPw = localStorage.getItem('e2e_encrypted_password');
-                var devKeyStr = localStorage.getItem('e2e_device_key');
-                if (!encPw || !devKeyStr) throw new Error('Not logged in');
-                var dk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(devKeyStr));
-                var pwB64 = E2ECrypto.decodeEncryptedFileKey(encPw, dk);
-                if (!pwB64) throw new Error('Could not decode password');
-                var pw = atob(pwB64);
+                // The password no longer lives in a localStorage bootstrap
+                // (the vault owns it now) — read it through the one accessor
+                // that knows about both the legacy blob and the session ticket.
+                var pw = (typeof loadDecryptedPassword === 'function') ? loadDecryptedPassword() : null;
+                if (!pw) throw new Error('Enter your password to save a backup');
                 var t = localStorage.getItem('token');
                 if (!t) throw new Error('No auth token');
                 var bundle = E2ECrypto.buildKeyBundle();
@@ -6666,11 +8977,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify({ encrypted_blob: enc.encrypted_private_key, salt: enc.salt, nonce: enc.nonce })
                 });
                 if (!res.ok) throw new Error('Server returned ' + res.status);
-                if (saveBackupStatus) { saveBackupStatus.textContent = 'Backup saved! (' + Object.keys(bundle).length + ' keys encrypted)'; saveBackupStatus.style.color = '#43b581'; }
+                if (saveBackupStatus) { saveBackupStatus.textContent = 'Backup saved! (' + Object.keys(bundle).length + ' keys encrypted)'; saveBackupStatus.style.color = '', saveBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), saveBackupStatus.classList.add('u-72a78706'); }
                 // Refresh the status indicator
                 fetchBackupStatus();
             } catch (e) {
-                if (saveBackupStatus) { saveBackupStatus.textContent = (e.message || 'Save failed'); saveBackupStatus.style.color = 'var(--danger)'; }
+                if (saveBackupStatus) { saveBackupStatus.textContent = (e.message || 'Save failed'); saveBackupStatus.style.color = '', saveBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), saveBackupStatus.classList.add('u-497726e8'); }
             } finally {
                 saveBackupNowBtn.disabled = false;
                 saveBackupNowBtn.innerHTML = icon('download') + ' Save Backup Now';
@@ -6718,7 +9029,7 @@ document.addEventListener('DOMContentLoaded', () => {
         restoreBackupConfirmBtn.addEventListener('click', async function () {
             var pw = restoreBackupPassword ? restoreBackupPassword.value.trim() : '';
             if (!pw) {
-                if (restoreBackupStatus) { restoreBackupStatus.textContent = 'Please enter your password.'; restoreBackupStatus.style.color = 'var(--danger)'; }
+                if (restoreBackupStatus) { restoreBackupStatus.textContent = 'Please enter your password.'; restoreBackupStatus.style.color = '', restoreBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), restoreBackupStatus.classList.add('u-497726e8'); }
                 return;
             }
             restoreBackupConfirmBtn.disabled = true;
@@ -6727,11 +9038,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (restoreBackupStatus) { restoreBackupStatus.textContent = msg; restoreBackupStatus.style.color = color || 'var(--text-muted)'; }
             });
             if (result.ok) {
-                if (restoreBackupStatus) { restoreBackupStatus.textContent = 'Keys restored successfully! All encryption keys, server keys, media caches, and friend code have been recovered.'; restoreBackupStatus.style.color = '#43b581'; }
+                if (restoreBackupStatus) { restoreBackupStatus.textContent = 'Keys restored successfully! All encryption keys, server keys, media caches, and friend code have been recovered.'; restoreBackupStatus.style.color = '', restoreBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), restoreBackupStatus.classList.add('u-72a78706'); }
                 if (restoreBackupPassword) restoreBackupPassword.value = '';
             } else if (restoreBackupStatus) {
                 restoreBackupStatus.textContent = result.error;
-                restoreBackupStatus.style.color = 'var(--danger)';
+                restoreBackupStatus.style.color = '', restoreBackupStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), restoreBackupStatus.classList.add('u-497726e8');
             }
             restoreBackupConfirmBtn.disabled = false;
             restoreBackupConfirmBtn.innerHTML = icon('refresh') + ' Restore';
@@ -6775,6 +9086,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (disable2faBtn) disable2faBtn.style.display = on ? '' : 'none';
         } catch (_) {}
     }
+    // The refresh heartbeat re-reads this while the settings modal is open (it
+    // cannot reach into this closure), so a change made on another device shows
+    // up without a reload.
+    window._load2FaStatus = load2FaStatus;
 
     // 2FA flows are security-sensitive: these modals are deliberately NOT
     // dismissible by clicking the backdrop or pressing Escape — the only way
@@ -6891,14 +9206,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 'only way back into the account if you lose your authenticator app.\n\n' +
                 lines + '\n';
             var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-            var url = URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = url;
-            a.download = 'e2e-chat-2fa-recovery-codes.txt';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+            triggerBlobDownload(blob, 'e2e-chat-2fa-recovery-codes.txt');
             var st = document.getElementById('twofa-copy-status');
             if (st) { st.textContent = 'Saved!'; setTimeout(function () { st.textContent = ''; }, 2000); }
         });
@@ -7036,6 +9344,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if (ksRemoveBtn) ksRemoveBtn.style.display = on ? '' : 'none';
         } catch (_) {}
     }
+    // Exposed for the refresh heartbeat (see refreshAll) — same reason as
+    // window._load2FaStatus above.
+    window._loadKillSwitchStatus = loadKillSwitchStatus;
     if (ksSetBtn) {
         ksSetBtn.addEventListener('click', function () {
             var open = ksSetSection.style.display !== 'block';
@@ -7195,16 +9506,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     var data = await res.json();
                     if (res.ok) {
                         sdStatus.textContent = days > 0 ? 'Self-destruct set: account deletes after ' + days + ' days of inactivity' : 'Self-destruct disabled';
-                        sdStatus.style.color = 'var(--accent,#4fc3f7)';
+                        sdStatus.style.color = '', sdStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), sdStatus.classList.add('u-c7853c39');
                         sdPwSection.style.display = 'none';
                         resetPwInputs();
                     } else {
                         sdStatus.textContent = data.error || 'Failed to save';
-                        sdStatus.style.color = 'var(--danger,#ed4245)';
+                        sdStatus.style.color = '', sdStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), sdStatus.classList.add('u-68b8dbec');
                     }
                 } catch (e) {
                     sdStatus.textContent = 'Server not reachable';
-                    sdStatus.style.color = 'var(--danger,#ed4245)';
+                    sdStatus.style.color = '', sdStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), sdStatus.classList.add('u-68b8dbec');
                 }
             });
         }
@@ -7272,6 +9583,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }).then(hideLoadingOverlay).catch(hideLoadingOverlay);
     loadFriendRequestBadge();
+    // PQ: best-effort publication of this account's ML-KEM-768 identity key
+    // (hybrid envelopes + hybrid offline-notification escrow).
+    publishIdentityPqKeyIfNeeded();
     loadBlockedUsers();
     loadEmojiCache(); // Load custom emojis
     loadMyProfile(); // Load own profile for sidebar footer
@@ -7284,6 +9598,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (local) applyCustomCss(local);
         }
     })();
+    // F15: Apply the account's active custom icon pack (decrypted locally with
+    // the identity key; the server only ever held ciphertext).
+    if (window.IconPacks && typeof window.IconPacks.init === 'function') {
+        window.IconPacks.init();
+    }
     requestNotificationPermission();
     setupMentionAutocomplete();
     initMentionsInbox();
@@ -7368,11 +9687,13 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('profile-avatar-remove-btn').addEventListener('click', function () {
             profilePfpFileId = null;
             profilePfpFileKey = null;
+            profilePfpThumbFileId = null;
+            profilePfpThumbFileKey = null;
             _removePfpFlag = true;
             var avatarEl = document.getElementById('profile-edit-avatar');
             // Show initial letter instead of removed PFP
             var dn = document.getElementById('profile-edit-display-name').value || 'U';
-            avatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
+            avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
             avatarEl.style.background = document.getElementById('profile-edit-color').value || '#4fc3f7';
             document.getElementById('profile-avatar-remove-btn').style.display = 'none';
         });
@@ -7532,7 +9853,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // HMAC hashes are 64 hex characters, raw UUIDs are 36 characters with hyphens
                 if (profileUserId && profileUserId.length === 64 && /^[a-f0-9]{64}$/i.test(profileUserId)) {
                     // Value is an HMAC hash, not a raw UUID — check if it's our own hash
-                    var _hmacKey = localStorage.getItem('e2e_hmac_key');
+                    var _hmacKey = cachedHmacKey();
                     var _myId = user ? user.id : null;
                     var _myHmac = (_hmacKey && _myId) ? E2ECrypto.hmacHex(_hmacKey, _myId) : null;
                     if (_myHmac && profileUserId === _myHmac) {
@@ -7960,6 +10281,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     document.getElementById('file-input').addEventListener('change', handleFileSelect);
+    // Cancel closes the modal when nothing is running and really cancels the
+    // upload when something is (closeUploadModal routes to cancelUpload).
     document.getElementById('cancel-upload').addEventListener('click', closeUploadModal);
 
     // Upload quick action buttons
@@ -7973,7 +10296,10 @@ document.addEventListener('DOMContentLoaded', () => {
             var blob = new Blob([file], { type: file.type });
             window.DocPreview.openPdfEditor(blob, file.name);
         }
-        else if (file.type.startsWith('text/') || file.name.match(/\.(txt|md|json|html|css|js|ts|py|java|c|cpp|h|hpp|rs|go|rb|php|xml|yaml|yml|toml|ini|cfg|conf|log|env|csv|tsv|sql|sh|bat|ps1|cmd|vue|svelte|jsx|tsx)$/i)) {
+        else if (isSheetFile(file.name, file.type)) {
+            openSheetEditor(file);
+        }
+        else if (isEditableTextFile(file.name, file.type)) {
             openTextEditorModal(file);
         }
     });
@@ -8078,37 +10404,37 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraCaptureModal = document.createElement('div');
             _cameraCaptureModal.className = 'modal';
             _cameraCaptureModal.style.cssText = 'display:flex;z-index:2000;background:rgba(0,0,0,0.9);';
-            _cameraCaptureModal.innerHTML = '<div class="camera-capture-content" style="position:relative;width:100%;max-width:500px;margin:auto;text-align:center;">'
-                + '<button class="camera-capture-close" style="position:absolute;top:10px;right:14px;background:none;border:none;color:#fff;font-size:28px;cursor:pointer;z-index:10;line-height:1;">&times;</button>'
-                + '<video id="camera-capture-video" autoplay playsinline style="width:100%;max-height:60vh;border-radius:12px;object-fit:contain;background:#000;"></video>'
-                + '<div class="camera-countdown" id="camera-countdown" style="display:none;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#fff;font-size:72px;font-weight:700;text-shadow:0 0 20px rgba(0,0,0,0.8);z-index:5;pointer-events:none;"></div>'
+            _cameraCaptureModal.innerHTML = '<div class="camera-capture-content u-97eb3485" >'
+                + '<button class="camera-capture-close u-01073ed5" >&times;</button>'
+                + '<video class="u-e7e9cf5d" id="camera-capture-video" autoplay playsinline ></video>'
+                + '<div class="camera-countdown u-4793c3fa" id="camera-countdown" style="display:none"></div>'
                 // Timer row
-                + '<div class="camera-timer-row" style="display:flex;align-items:center;justify-content:center;gap:8px;margin-top:10px;padding:0 16px;">'
-                + '<span style="color:#aaa;font-size:12px;">⏱</span>'
-                + '<button class="camera-timer-btn" data-timer="0" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.3);border-radius:4px;color:#fff;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">Instant</button>'
-                + '<button class="camera-timer-btn" data-timer="3" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">3s</button>'
-                + '<button class="camera-timer-btn" data-timer="5" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">5s</button>'
-                + '<button class="camera-timer-btn" data-timer="10" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">10s</button>'
-                + '<input type="number" id="camera-custom-timer" min="1" max="99" placeholder="s" style="width:40px;padding:4px;border:1px solid rgba(255,255,255,0.2);border-radius:4px;background:transparent;color:#fff;font-size:11px;text-align:center;display:none;">'
+                + '<div class="camera-timer-row u-1cb91999" style="display:flex">'
+                + '<span class="u-da4463b9" >⏱</span>'
+                + '<button class="camera-timer-btn u-ab633f52" data-timer="0" >Instant</button>'
+                + '<button class="camera-timer-btn u-01674bb9" data-timer="3" >3s</button>'
+                + '<button class="camera-timer-btn u-01674bb9" data-timer="5" >5s</button>'
+                + '<button class="camera-timer-btn u-01674bb9" data-timer="10" >10s</button>'
+                + '<input class="u-c81256c9" type="number" id="camera-custom-timer" min="1" max="99" placeholder="s" style="display:none">'
                 + '</div>'
                 // Resolution selector for photo
-                + '<div class="camera-res-row" style="display:flex;align-items:center;justify-content:center;gap:6px;margin-top:8px;padding:0 16px;">'
-                + '<span style="color:#888;font-size:11px;">' + icon('monitor') + '</span>'
-                + '<button class="camera-res-btn" data-res="720p" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.3);border-radius:4px;color:#fff;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;font-weight:600;">720p</button>'
-                + '<button class="camera-res-btn" data-res="1080p" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">1080p</button>'
-                + '<button class="camera-res-btn" data-res="4K" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">4K</button>'
+                + '<div class="camera-res-row u-d9d0ca43" style="display:flex">'
+                + '<span class="u-13e3cfbc" >' + icon('monitor') + '</span>'
+                + '<button class="camera-res-btn u-0ee30450" data-res="720p" >720p</button>'
+                + '<button class="camera-res-btn u-01674bb9" data-res="1080p" >1080p</button>'
+                + '<button class="camera-res-btn u-01674bb9" data-res="4K" >4K</button>'
                 + '</div>'
-                + '<div class="camera-zoom-row" style="display:none;align-items:center;justify-content:center;gap:8px;margin-top:8px;padding:0 20px;">'
-                + '<span style="color:#888;font-size:11px;">' + icon('search') + '</span>'
-                + '<input type="range" id="camera-zoom-slider" min="1" max="3" step="0.1" value="1" style="flex:1;max-width:140px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer;">'
-                + '<span id="camera-zoom-label" style="color:#aaa;font-size:11px;min-width:28px;text-align:center;">1.0×</span>'
+                + '<div class="camera-zoom-row u-c4cc10d3" style="display:none">'
+                + '<span class="u-13e3cfbc" >' + icon('search') + '</span>'
+                + '<input class="u-b97ec8b4" type="range" id="camera-zoom-slider" min="1" max="3" step="0.1" value="1" >'
+                + '<span class="u-09ecd9e1" id="camera-zoom-label" >1.0×</span>'
                 + '</div>'
-                + '<div style="display:flex;align-items:center;justify-content:center;gap:16px;margin-top:4px;padding:0 10px;">'
-                + '<button class="camera-flash-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all 0.15s;" title="Flash">' + icon('flash') + '</button>'
-                + '<button class="camera-mirror-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all 0.15s;" title="Mirror">' + icon('mirror') + '</button>'
-                + '<button class="camera-flip-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('flip') + '</button>'
-                + '<button class="camera-capture-btn" style="background:#fff;border:none;border-radius:50%;width:56px;height:56px;aspect-ratio:1;flex-shrink:0;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(255,255,255,0.3);transition:transform 0.1s;"><div style="width:46px;height:46px;border-radius:50%;background:#fff;border:2px solid #333;"></div></button>'
-                + '<button class="camera-cancel-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:42px;height:42px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('close') + '</button>'
+                + '<div class="u-97a80618" style="display:flex">'
+                + '<button class="camera-flash-btn u-289d12e3" style="display:flex" title="Flash">' + icon('flash') + '</button>'
+                + '<button class="camera-mirror-btn u-289d12e3" style="display:flex" title="Mirror">' + icon('mirror') + '</button>'
+                + '<button class="camera-flip-btn u-abb5a37c" style="display:flex">' + icon('flip') + '</button>'
+                + '<button class="camera-capture-btn u-96a4b844" style="display:flex"><div class="u-348991e0" ></div></button>'
+                + '<button class="camera-cancel-btn u-f9ab2ed1" style="display:flex">' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_cameraCaptureModal);
             _cameraCaptureVideo = _cameraCaptureModal.querySelector('#camera-capture-video');
@@ -8123,9 +10449,9 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraBrightnessCtrl = document.createElement('div');
             _cameraBrightnessCtrl.id = 'camera-brightness-ctrl';
             _cameraBrightnessCtrl.style.cssText = 'display:none;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2004;background:rgba(0,0,0,0.6);border-radius:10px;padding:8px 16px;align-items:center;gap:8px;';
-            _cameraBrightnessCtrl.innerHTML = '<span style="color:#FFD700;font-size:14px;">' + icon('lightbulb') + '</span>'
-                + '<input type="range" id="camera-flash-intensity" min="0" max="100" step="1" value="35" style="width:120px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer;">'
-                + '<span id="camera-flash-intensity-label" style="color:#FFD700;font-size:12px;min-width:32px;text-align:center;">35%</span>';
+            _cameraBrightnessCtrl.innerHTML = '<span class="u-ebae5d0c" >' + icon('lightbulb') + '</span>'
+                + '<input class="u-87f04ca6" type="range" id="camera-flash-intensity" min="0" max="100" step="1" value="35" >'
+                + '<span class="u-f6f10f84" id="camera-flash-intensity-label" >35%</span>';
             document.body.appendChild(_cameraBrightnessCtrl);
             
             // Close button
@@ -8170,10 +10496,10 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraCaptureModal.querySelectorAll('.camera-res-btn').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     _cameraCaptureModal.querySelectorAll('.camera-res-btn').forEach(function (b) {
-                        b.style.background = 'transparent';
-                        b.style.color = '#aaa';
-                        b.style.borderColor = 'rgba(255,255,255,0.2)';
-                        b.style.fontWeight = '400';
+                        b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-a8869dbe');
+                        b.style.color = '', b.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), b.classList.add('u-1d85e1b4');
+                        b.style.borderColor = '', b.classList.remove('u-f37f29a3', 'u-6b7e0115'), b.classList.add('u-f37f29a3');
+                        b.style.fontWeight = '', b.classList.remove('u-7e3a9447', 'u-eed0f8fb'), b.classList.add('u-7e3a9447');
                     });
                     var res = btn.dataset.res;
                     btn.style.background = 'rgba(255,255,255,0.2)';
@@ -8269,9 +10595,9 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraCaptureModal.querySelectorAll('.camera-timer-btn').forEach(function (btn) {
                 btn.addEventListener('click', function () {
                     _cameraCaptureModal.querySelectorAll('.camera-timer-btn').forEach(function (b) {
-                        b.style.background = 'transparent';
-                        b.style.color = '#aaa';
-                        b.style.borderColor = 'rgba(255,255,255,0.2)';
+                        b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-a8869dbe');
+                        b.style.color = '', b.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), b.classList.add('u-1d85e1b4');
+                        b.style.borderColor = '', b.classList.remove('u-f37f29a3', 'u-6b7e0115'), b.classList.add('u-f37f29a3');
                     });
                     var timer = parseInt(btn.dataset.timer, 10);
                     btn.style.background = 'rgba(255,255,255,0.2)';
@@ -8292,9 +10618,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if (customTimerInput) {
                 customTimerInput.addEventListener('focus', function () {
                     _cameraCaptureModal.querySelectorAll('.camera-timer-btn').forEach(function (b) {
-                        b.style.background = 'transparent';
-                        b.style.color = '#aaa';
-                        b.style.borderColor = 'rgba(255,255,255,0.2)';
+                        b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-a8869dbe');
+                        b.style.color = '', b.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), b.classList.add('u-1d85e1b4');
+                        b.style.borderColor = '', b.classList.remove('u-f37f29a3', 'u-6b7e0115'), b.classList.add('u-f37f29a3');
                     });
                     customTimerInput.style.display = '';
                 });
@@ -8319,12 +10645,12 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraPhotoPreviewEl = document.createElement('div');
             _cameraPhotoPreviewEl.className = 'modal';
             _cameraPhotoPreviewEl.style.cssText = 'display:none;z-index:2001;background:rgba(0,0,0,0.95);';
-            _cameraPhotoPreviewEl.innerHTML = '<div class="camera-capture-content" style="position:relative;width:100%;max-width:500px;margin:auto;text-align:center;">'
-                + '<img id="camera-photo-preview-img" style="width:100%;max-height:70vh;border-radius:12px;object-fit:contain;background:#000;">'
-                + '<div style="display:flex;align-items:center;justify-content:center;gap:40px;margin-top:16px;padding:0 20px;">'
-                + '<button class="camera-retake-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('refresh') + ' Retake</button>'
-                + '<button class="camera-accept-btn" style="background:#4caf50;border:none;border-radius:50%;width:64px;height:64px;aspect-ratio:1;flex-shrink:0;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(76,175,80,0.3);transition:transform 0.1s;"><div style="width:54px;height:54px;border-radius:50%;background:#4caf50;border:2px solid #fff;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;">' + icon('check') + '</div></button>'
-                + '<button class="camera-cancel-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('close') + '</button>'
+            _cameraPhotoPreviewEl.innerHTML = '<div class="camera-capture-content u-97eb3485" >'
+                + '<img class="u-13a8174d" id="camera-photo-preview-img" >'
+                + '<div class="u-c507e864" style="display:flex">'
+                + '<button class="camera-retake-btn u-57a959da" style="display:flex">' + icon('refresh') + ' Retake</button>'
+                + '<button class="camera-accept-btn u-d7ccf639" style="display:flex"><div class="u-72370601" style="display:flex">' + icon('check') + '</div></button>'
+                + '<button class="camera-cancel-btn u-dd89cb6a" style="display:flex">' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_cameraPhotoPreviewEl);
             
@@ -8731,30 +11057,30 @@ document.addEventListener('DOMContentLoaded', () => {
             _videoRecModal = document.createElement('div');
             _videoRecModal.className = 'modal';
             _videoRecModal.style.cssText = 'display:flex;z-index:2000;background:rgba(0,0,0,0.9);';
-            _videoRecModal.innerHTML = '<div style="position:relative;width:100%;max-width:500px;margin:auto;text-align:center;">'
-                + '<button class="video-rec-close" style="position:absolute;top:10px;right:14px;background:none;border:none;color:#fff;font-size:28px;cursor:pointer;z-index:10;line-height:1;">&times;</button>'
-                + '<video id="video-rec-preview" autoplay playsinline muted style="width:100%;max-height:55vh;border-radius:12px;object-fit:contain;background:#000;"></video>'
+            _videoRecModal.innerHTML = '<div class="u-97eb3485" >'
+                + '<button class="video-rec-close u-01073ed5" >&times;</button>'
+                + '<video class="u-a511b8ad" id="video-rec-preview" autoplay playsinline muted ></video>'
                 // Zoom row
-                + '<div class="video-rec-zoom-row" style="display:none;align-items:center;justify-content:center;gap:8px;margin-top:8px;padding:0 20px;">'
-                + '<span style="color:#888;font-size:11px;">' + icon('search') + '</span>'
-                + '<input type="range" id="video-rec-zoom-slider" min="1" max="3" step="0.1" value="1" style="flex:1;max-width:140px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer;">'
-                + '<span id="video-rec-zoom-label" style="color:#aaa;font-size:11px;min-width:28px;text-align:center;">1.0×</span>'
+                + '<div class="video-rec-zoom-row u-c4cc10d3" style="display:none">'
+                + '<span class="u-13e3cfbc" >' + icon('search') + '</span>'
+                + '<input class="u-b97ec8b4" type="range" id="video-rec-zoom-slider" min="1" max="3" step="0.1" value="1" >'
+                + '<span class="u-09ecd9e1" id="video-rec-zoom-label" >1.0×</span>'
                 + '</div>'
                 // Resolution selector
-                + '<div class="video-rec-res-row" style="display:flex;align-items:center;justify-content:center;gap:6px;margin-top:8px;padding:0 16px;">'
-                + '<span style="color:#888;font-size:11px;">' + icon('monitor') + '</span>'
-                + '<button class="video-rec-res-btn" data-res="720p" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.3);border-radius:4px;color:#fff;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;font-weight:600;">720p</button>'
-                + '<button class="video-rec-res-btn" data-res="1080p" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">1080p</button>'
-                + '<button class="video-rec-res-btn" data-res="4K" style="background:transparent;border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#aaa;padding:4px 10px;font-size:11px;cursor:pointer;transition:all 0.15s;">4K</button>'
+                + '<div class="video-rec-res-row u-d9d0ca43" style="display:flex">'
+                + '<span class="u-13e3cfbc" >' + icon('monitor') + '</span>'
+                + '<button class="video-rec-res-btn u-0ee30450" data-res="720p" >720p</button>'
+                + '<button class="video-rec-res-btn u-01674bb9" data-res="1080p" >1080p</button>'
+                + '<button class="video-rec-res-btn u-01674bb9" data-res="4K" >4K</button>'
                 + '</div>'
-                + '<div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-top:4px;padding:0 16px;">'
-                + '<span id="video-rec-timer" style="color:#fff;font-size:16px;font-weight:600;min-width:60px;font-variant-numeric:tabular-nums;">0:00</span>'
-                + '<button id="video-rec-flash-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all 0.15s;" title="Flash">' + icon('sun') + '</button>'
-                + '<button id="video-rec-mirror-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#aaa;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all 0.15s;" title="Mirror">' + icon('mirror') + '</button>'
-                + '<button id="video-rec-flip-btn" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;" title="Flip camera">' + icon('flip') + '</button>'
-                + '<button id="video-rec-toggle-btn" style="background:#f44336;border:none;border-radius:50%;width:64px;height:64px;aspect-ratio:1;flex-shrink:0;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(244,67,54,0.3);transition:all 0.15s;"><div style="width:28px;height:28px;border-radius:50%;background:#fff;"></div></button>'
-                + '<button id="video-rec-finish-btn" style="display:none;background:#4caf50;border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;cursor:pointer;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(76,175,80,0.3);transition:all 0.15s;color:#fff;font-size:22px;">' + icon('check') + '</button>'
-                + '<button class="video-rec-cancel" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:40px;height:40px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('close') + '</button>'
+                + '<div class="u-e9022760" style="display:flex">'
+                + '<span class="u-3e3c3fbd" id="video-rec-timer" >0:00</span>'
+                + '<button class="u-fddf7c3f" id="video-rec-flash-btn" style="display:flex" title="Flash">' + icon('sun') + '</button>'
+                + '<button class="u-fddf7c3f" id="video-rec-mirror-btn" style="display:flex" title="Mirror">' + icon('mirror') + '</button>'
+                + '<button class="u-01742899" id="video-rec-flip-btn" style="display:flex" title="Flip camera">' + icon('flip') + '</button>'
+                + '<button class="u-fab4d0c2" id="video-rec-toggle-btn" style="display:flex"><div class="u-b4d0bdf6" ></div></button>'
+                + '<button class="u-b07e007e" id="video-rec-finish-btn" style="display:none">' + icon('check') + '</button>'
+                + '<button class="video-rec-cancel u-9dd24f8e" style="display:flex">' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_videoRecModal);
             _videoRecVideo = _videoRecModal.querySelector('#video-rec-preview');
@@ -8768,9 +11094,9 @@ document.addEventListener('DOMContentLoaded', () => {
             _videoBrightnessCtrl = document.createElement('div');
             _videoBrightnessCtrl.id = 'video-rec-brightness-ctrl';
             _videoBrightnessCtrl.style.cssText = 'display:none;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2003;background:rgba(0,0,0,0.6);border-radius:10px;padding:8px 16px;align-items:center;gap:8px;';
-            _videoBrightnessCtrl.innerHTML = '<span style="color:#FFD700;font-size:14px;">' + icon('lightbulb') + '</span>'
-                + '<input type="range" id="video-rec-flash-intensity" min="0" max="100" step="1" value="25" style="width:120px;height:4px;-webkit-appearance:none;appearance:none;background:#555;border-radius:2px;outline:none;cursor:pointer;">'
-                + '<span id="video-rec-flash-intensity-label" style="color:#FFD700;font-size:12px;min-width:32px;text-align:center;">25%</span>';
+            _videoBrightnessCtrl.innerHTML = '<span class="u-ebae5d0c" >' + icon('lightbulb') + '</span>'
+                + '<input class="u-87f04ca6" type="range" id="video-rec-flash-intensity" min="0" max="100" step="1" value="25" >'
+                + '<span class="u-f6f10f84" id="video-rec-flash-intensity-label" >25%</span>';
             document.body.appendChild(_videoBrightnessCtrl);
             
             // Zoom slider
@@ -8889,10 +11215,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Don't switch resolution while recording or paused — would break the MediaRecorder
                     if (_videoRecorder && _videoRecorder.state !== 'inactive') return;
                     _videoRecModal.querySelectorAll('.video-rec-res-btn').forEach(function (b) {
-                        b.style.background = 'transparent';
-                        b.style.color = '#aaa';
-                        b.style.borderColor = 'rgba(255,255,255,0.2)';
-                        b.style.fontWeight = '400';
+                        b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-a8869dbe');
+                        b.style.color = '', b.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), b.classList.add('u-1d85e1b4');
+                        b.style.borderColor = '', b.classList.remove('u-f37f29a3', 'u-6b7e0115'), b.classList.add('u-f37f29a3');
+                        b.style.fontWeight = '', b.classList.remove('u-7e3a9447', 'u-eed0f8fb'), b.classList.add('u-7e3a9447');
                     });
                     var res = btn.dataset.res;
                     btn.style.background = 'rgba(255,255,255,0.2)';
@@ -8913,13 +11239,13 @@ document.addEventListener('DOMContentLoaded', () => {
             _videoRecPreviewEl = document.createElement('div');
             _videoRecPreviewEl.className = 'modal';
             _videoRecPreviewEl.style.cssText = 'display:none;z-index:2002;background:rgba(0,0,0,0.95);';
-            _videoRecPreviewEl.innerHTML = '<div style="position:relative;width:100%;max-width:500px;margin:auto;text-align:center;">'
-                + '<video id="video-rec-preview-playback" autoplay loop playsinline muted style="width:100%;max-height:60vh;border-radius:12px;object-fit:contain;background:#000;"></video>'
-                + '<div id="video-rec-preview-duration" style="color:#aaa;font-size:12px;margin-top:6px;"></div>'
-                + '<div style="display:flex;align-items:center;justify-content:center;gap:40px;margin-top:16px;padding:0 20px;">'
-                + '<button class="video-rec-preview-retake" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('refresh') + ' Retake</button>'
-                + '<button class="video-rec-preview-accept" style="background:#4caf50;border:none;border-radius:50%;width:64px;height:64px;aspect-ratio:1;flex-shrink:0;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(76,175,80,0.3);transition:transform 0.1s;"><div style="width:54px;height:54px;border-radius:50%;background:#4caf50;border:2px solid #fff;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;">' + icon('check') + '</div></button>'
-                + '<button class="video-rec-preview-cancel" style="background:rgba(255,255,255,0.15);border:none;border-radius:50%;width:48px;height:48px;aspect-ratio:1;flex-shrink:0;color:#fff;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background 0.15s;">' + icon('close') + '</button>'
+            _videoRecPreviewEl.innerHTML = '<div class="u-97eb3485" >'
+                + '<video class="u-e7e9cf5d" id="video-rec-preview-playback" autoplay loop playsinline muted ></video>'
+                + '<div class="u-0dea4edb" id="video-rec-preview-duration" ></div>'
+                + '<div class="u-c507e864" style="display:flex">'
+                + '<button class="video-rec-preview-retake u-57a959da" style="display:flex">' + icon('refresh') + ' Retake</button>'
+                + '<button class="video-rec-preview-accept u-d7ccf639" style="display:flex"><div class="u-72370601" style="display:flex">' + icon('check') + '</div></button>'
+                + '<button class="video-rec-preview-cancel u-dd89cb6a" style="display:flex">' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_videoRecPreviewEl);
             
@@ -9046,7 +11372,7 @@ document.addEventListener('DOMContentLoaded', () => {
             var btn = document.getElementById('video-rec-toggle-btn');
             if (btn) {
                 btn.style.background = '#ff9800';
-                btn.innerHTML = '<div style="width:0;height:0;border-left:20px solid #fff;border-top:14px solid transparent;border-bottom:14px solid transparent;margin-left:4px;"></div>';
+                btn.innerHTML = '<div class="u-0679e94b" ></div>';
                 btn.style.boxShadow = '0 0 0 4px rgba(255,152,0,0.3)';
             }
             return;
@@ -9057,7 +11383,7 @@ document.addEventListener('DOMContentLoaded', () => {
             var btn = document.getElementById('video-rec-toggle-btn');
             if (btn) {
                 btn.style.background = '#fff';
-                btn.innerHTML = '<div style="width:26px;height:26px;border-radius:4px;background:#f44336;"></div>';
+                btn.innerHTML = '<div class="u-7055bac0" ></div>';
                 btn.style.boxShadow = '0 0 0 4px rgba(255,255,255,0.3)';
             }
             return;
@@ -9143,7 +11469,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var btn = document.getElementById('video-rec-toggle-btn');
         if (btn) {
             btn.style.background = '#fff';
-            btn.innerHTML = '<div style="width:26px;height:26px;border-radius:4px;background:#f44336;"></div>';
+            btn.innerHTML = '<div class="u-7055bac0" ></div>';
             btn.style.boxShadow = '0 0 0 4px rgba(255,255,255,0.3)';
         }
     }
@@ -9162,9 +11488,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // Reset toggle button to initial state
         var toggleBtn = document.getElementById('video-rec-toggle-btn');
         if (toggleBtn) {
-            toggleBtn.style.background = '#f44336';
-            toggleBtn.innerHTML = '<div style="width:28px;height:28px;border-radius:50%;background:#fff;"></div>';
-            toggleBtn.style.boxShadow = '0 0 0 4px rgba(244,67,54,0.3)';
+            toggleBtn.style.background = '', toggleBtn.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), toggleBtn.classList.add('u-a09de3c8');
+            toggleBtn.innerHTML = '<div class="u-b4d0bdf6" ></div>';
+            toggleBtn.style.boxShadow = '', toggleBtn.classList.remove('u-fd59c43f', 'u-50e90d8f', 'u-9456933b'), toggleBtn.classList.add('u-9456933b');
         }
         var finishBtn = document.getElementById('video-rec-finish-btn');
         if (finishBtn) finishBtn.style.display = 'none';
@@ -9437,6 +11763,39 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('media-viewer-close').addEventListener('click', closeMediaViewer);
     document.getElementById('media-viewer-backdrop').addEventListener('click', closeMediaViewer);
 
+    // 3.5: drag a decrypted file out to the desktop (see warmDragOut above).
+    // Armed on press — a drag always starts with one — and attached at
+    // dragstart, where the data transfer is snapshotted.
+    (function setupDragOut() {
+        const list = document.getElementById('message-list');
+        if (!list) return;
+        list.addEventListener('pointerdown', (e) => {
+            const card = e.target.closest ? e.target.closest('.file-card, .audio-file-card') : null;
+            if (!card) return;
+            card.draggable = true;
+            warmDragOut(card); // fire and forget: ready by the time the drag starts
+        });
+        list.addEventListener('dragstart', (e) => {
+            const card = e.target.closest ? e.target.closest('.file-card, .audio-file-card') : null;
+            if (!card || !e.dataTransfer) return;
+            const cached = _dragOutCache[card.dataset.fileId];
+            if (!cached) {
+                // Still decrypting: refuse THIS drag rather than hand a drop
+                // target an empty payload, and say so once.
+                warmDragOut(card);
+                e.preventDefault();
+                if (typeof showToast === 'function') showToast('Preparing that file \u2014 drag it again in a moment.');
+                return;
+            }
+            try {
+                e.dataTransfer.effectAllowed = 'copy';
+                // Chromium's OS drop format: mime:filename:url
+                e.dataTransfer.setData('DownloadURL', cached.mime + ':' + cached.name + ':' + cached.url);
+                e.dataTransfer.setData('text/uri-list', cached.url);
+            } catch (_) {}
+        });
+    })();
+
     // Event delegation for file download buttons
     document.getElementById('message-list').addEventListener('click', (e) => {
         const dlBtn = e.target.closest('.file-download-btn');
@@ -9619,42 +11978,159 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
-    // Global Escape key closes the topmost visible modal
-    document.addEventListener('keydown', function (e) {
-        if (e.key !== 'Escape') return;
-        // Security-sensitive flows are Cancel-only: while one of these modals
-        // is open, Escape must not close anything underneath (e.g. the
-        // settings modal behind the enrollment/confirmation popup).
-        var enroll2fa = document.getElementById('twofa-enroll-modal');
-        var disable2fa = document.getElementById('twofa-disable-modal');
-        var changePwConfirm = document.getElementById('change-pw-confirm-modal');
-        var kickAllConfirm = document.getElementById('kick-all-confirm-modal');
-        if ((enroll2fa && enroll2fa.style.display !== 'none' && enroll2fa.style.display !== '') ||
-            (disable2fa && disable2fa.style.display !== 'none' && disable2fa.style.display !== '') ||
-            (changePwConfirm && changePwConfirm.style.display !== 'none' && changePwConfirm.style.display !== '') ||
-            (kickAllConfirm && kickAllConfirm.style.display !== 'none' && kickAllConfirm.style.display !== '')) {
-            return;
+    // ── The topmost open layer: Escape, and Android's Back button ────────
+    //
+    // One implementation with two callers. Escape (below) closes the top layer
+    // and stops there; the box's Android shell (static/box-shell.js) asks the
+    // page to close the top layer and only leaves the app when there was
+    // nothing to close — which is why this reports whether it handled the
+    // press instead of returning nothing. Sharing the function is the point:
+    // Back walking through a security confirm, or closing a layer Escape does
+    // not, is exactly the kind of drift two copies would produce.
+
+    /** Whether a layer is currently on screen (class-toggled or inline-styled). */
+    function boxLayerOpen(el) {
+        if (!el) return false;
+        if (el.classList.contains('open') || el.classList.contains('active')) return true;
+        return window.getComputedStyle(el).display !== 'none';
+    }
+
+    /** Hide a layer that has no closer of its own (panels, drawers, bubbles). */
+    function boxHideLayer(el) {
+        el.classList.remove('open', 'active', 'show');
+        if (window.getComputedStyle(el).display !== 'none') el.style.display = 'none';
+    }
+
+    /**
+     * Close `id`, preferring its own cancel control (so whatever teardown the
+     * app does — stopping a trim preview, dropping a pending download, aborting
+     * a crop — still runs) and falling back to hiding it.
+     */
+    function boxCloseLayer(id, closer) {
+        var el = document.getElementById(id);
+        if (!boxLayerOpen(el)) return false;
+        if (closer) {
+            closer();
+            return true;
         }
-        // Find the first (topmost) visible modal and close it
+        // The app's own Cancel/Close affordances, by the id convention it uses
+        // everywhere (`cancel-server-choice`, `close-search-panel`, …). Clicking
+        // one is the same path the user's tap takes.
+        var own = el.querySelector('[id^="cancel-"], [id^="close-"]');
+        if (own && own !== el) {
+            own.click();
+            return true;
+        }
+        boxHideLayer(el);
+        return true;
+    }
+
+    /**
+     * Close the topmost open layer. Returns true when something was closed (or
+     * when the press had to be swallowed on purpose), false when the page had
+     * nothing to close — Android's Back uses that answer to decide whether to
+     * leave the app.
+     */
+    function boxCloseTopLayer() {
+        // Security-sensitive flows are Cancel-only: while one of these modals
+        // is open, nothing underneath may close (e.g. the settings modal behind
+        // the enrollment/confirmation popup). Reported as handled, so Android's
+        // Back cannot close the app out from under a half-finished 2FA setup.
+        if (boxLayerOpen(document.getElementById('twofa-enroll-modal')) ||
+            boxLayerOpen(document.getElementById('twofa-disable-modal')) ||
+            boxLayerOpen(document.getElementById('change-pw-confirm-modal')) ||
+            boxLayerOpen(document.getElementById('kick-all-confirm-modal'))) {
+            return true;
+        }
+
+        // Modals, topmost first: they cover everything else.
         var modals = ['emoji-download-modal', 'friend-code-password-modal', 'sticker-upload-modal', 'upload-modal',
                       'settings-modal', 'server-settings-modal', 'friend-requests-modal',
-                      'add-friend-modal', 'join-server-modal', 'create-server-modal', 'server-choice-modal'];
+                      'add-friend-modal', 'join-server-modal', 'create-server-modal', 'server-choice-modal',
+                      'photo-edit-modal', 'video-edit-modal', 'audio-edit-modal', 'profile-edit-modal',
+                      'create-channel-modal', 'channel-rename-modal', 'category-name-modal', 'channel-perm-modal',
+                      'schedule-msg-modal', 'forward-modal', 'dm-forward-modal', 'invite-modal',
+                      'vault-modal', 'vault-send-modal', 'qr-scanner-modal'];
         for (var i = 0; i < modals.length; i++) {
             var el = document.getElementById(modals[i]);
-            if (el && el.style.display !== 'none' && el.style.display !== '') {
-                el.style.display = 'none';
-                if (el.id === 'settings-modal') {
-                    if (window._stopRingTrimPreview) window._stopRingTrimPreview();
-                    if (window._stopNotifTrimPreview) window._stopNotifTrimPreview();
-                }
-                // Escaping the emoji-download confirm is a Cancel: drop the
-                // pending download so a later Confirm can't save a stale emoji.
-                if (el.id === 'emoji-download-modal') {
-                    _pendingEmojiDownload = null;
-                }
-                break;
+            if (!boxLayerOpen(el)) continue;
+            // The upload modal is not just a panel to hide: it owns a file list and
+            // a transfer that may be running. Escaping it has to be the same
+            // Cancel the button is, or the upload keeps going invisibly.
+            if (el.id === 'upload-modal') {
+                closeUploadModal();
+                return true;
+            }
+            el.style.display = 'none';
+            if (el.id === 'settings-modal') {
+                if (window._stopRingTrimPreview) window._stopRingTrimPreview();
+                if (window._stopNotifTrimPreview) window._stopNotifTrimPreview();
+            }
+            // Escaping the emoji-download confirm is a Cancel: drop the
+            // pending download so a later Confirm can't save a stale emoji.
+            if (el.id === 'emoji-download-modal') {
+                _pendingEmojiDownload = null;
+            }
+            return true;
+        }
+
+        // Then the named layers with closers of their own.
+        if (boxCloseLayer('pins-modal', closePinsModal)) return true;
+        if (boxCloseLayer('profile-modal', closeProfileModal)) return true;
+        if (boxCloseLayer('search-panel', closeSearchPanel)) return true;
+
+        // The voice/DM call view: close *the view*, exactly like its own X —
+        // the call itself keeps running (back must never hang up on the user).
+        if (window.VoiceManager && window.VoiceManager.getState && window.VoiceManager.exitVoiceChannelView) {
+            var vs = null;
+            try { vs = window.VoiceManager.getState(); } catch (_) { vs = null; }
+            if (vs && vs.popupOpen) {
+                window.VoiceManager.exitVoiceChannelView();
+                return true;
             }
         }
+
+        // Finally the panels and drawers: on a phone these are the layers a user
+        // actually sees most, and the first Back used to close the whole app.
+        if (sidebar && sidebar.classList.contains('open')) { closeSidebar(); return true; }
+        if (membersPanelOpen) {
+            membersPanelOpen = false;
+            document.getElementById('members-panel').classList.remove('open');
+            return true;
+        }
+        var panels = ['mentions-panel', 'sticker-panel', 'attach-popup'];
+        for (var p = 0; p < panels.length; p++) {
+            var pel = document.getElementById(panels[p]);
+            if (boxLayerOpen(pel)) {
+                if (panels[p] === 'attach-popup') closeAttachPopup();
+                else boxHideLayer(pel);
+                return true;
+            }
+        }
+        return false;
+    }
+    // Android's hardware Back button (static/box-shell.js) asks for this.
+    window._boxCloseTopLayer = boxCloseTopLayer;
+
+    // Global Escape key closes the topmost visible layer
+    document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape') return;
+        boxCloseTopLayer();
+    });
+
+    // Enter confirms the upload while the upload modal is the open layer, so the
+    // whole flow can be a file picker, a look at the preview, and one key. The
+    // modal has no text field of its own, so Enter here can only mean "upload".
+    document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        var modal = document.getElementById('upload-modal');
+        if (!modal || modal.style.display !== 'flex') return;
+        if (isUploading) return; // the button is disabled mid-transfer; so is this
+        var t = e.target;
+        if (t && t.closest && t.closest('textarea, [contenteditable="true"], [contenteditable=""]')) return;
+        if (e.target && e.target.id === 'add-more-file-input') return;
+        e.preventDefault();
+        startFileUpload();
     });
 
     // Server choice modal buttons
@@ -10116,6 +12592,25 @@ function stopNotifVisualizer() {
 
 function playNotificationSound(force) {
     if (!force && localStorage.getItem('notif_background_only') === 'true' && !document.hidden) return;
+    // 2.6 (FEATURE_PLAN.md): the phone's own ringer mode / do-not-disturb state
+    // governs OUR chime too. Android suppresses the *system* notification by
+    // itself, but this cue is WebAudio — SystemUI knows nothing about it, so a
+    // silenced phone still chimed. The profile is re-read before answering (the
+    // ringer can change while we sit backgrounded, which is exactly when this
+    // fires); off-box there is no profile and the helper resolves immediately.
+    // `force` is the Settings "Test sound" button — the user asking to hear it —
+    // and the pure-tone path below stays synchronous for it.
+    var vm = window.VoiceManager;
+    if (!force && vm && typeof vm.notificationSoundAllowed === 'function') {
+        vm.notificationSoundAllowed().then(function (ok) {
+            if (ok) _playNotificationSoundNow();
+        }).catch(function () { _playNotificationSoundNow(); });
+        return;
+    }
+    _playNotificationSoundNow();
+}
+
+function _playNotificationSoundNow() {
     stopNotificationSound();
     var customSoundUrl = _notifCachedUrl || localStorage.getItem('notification_sound_url');
     if (customSoundUrl) {
@@ -10413,6 +12908,57 @@ function startNotifVisualizer(durationMs) {
     draw();
 }
 
+// ── Notification wording: never who, never where, never what ────────────────
+// One place builds every message notification's title + body, so what a
+// notification may say is decided in exactly one spot — and since 0.2.30 that
+// is: "something happened", and nothing else.
+//
+// The OS keeps whatever a notification says. On Windows the text lands in
+// Explorer's notification database, and on a phone it lands in the notification
+// shade (and on the lock screen); a decrypted message preview handed to the OS
+// outlives the app and is readable by anything with access to the device's
+// notification store — the exact class of leak behind the "an OS handed over
+// Signal's notifications" reports. So no sender name, no channel, no server and
+// no content are ever handed over, on any platform, with no setting to turn it
+// off (the toggle this used to be is gone). The notification still deep-links
+// to the right conversation, and streamer mode still blanks the *screen*.
+function notifContentHidden() {
+    return true;
+}
+
+/**
+ * @param {'dm'|'mention'|'reply'|'call'} kind
+ * @param {{username?:string, userId?:string, dm?:boolean, text?:string}} o
+ *
+ * The second argument is accepted and deliberately ignored — callers still pass
+ * the sender so the call sites read clearly, but nothing about them can reach
+ * the OS. `kind` only chooses between fixed, name-free sentences.
+ */
+function notifText(kind) {
+    if (kind === 'call') return { title: 'E2E Chat', body: 'Call activity' };
+    if (kind === 'dm') return { title: 'E2E Chat', body: 'New direct message' };
+    if (kind === 'mention') return { title: 'E2E Chat', body: 'You were mentioned in a server' };
+    if (kind === 'reply') return { title: 'E2E Chat', body: 'New reply in a server' };
+    return { title: 'E2E Chat', body: 'New message in a server' };
+}
+
+// Is this the Android app (rather than a browser or the desktop box)? It is the
+// box if the Tauri bridge is present *and* the webview is Android — desktop has
+// the bridge but no Android shell.
+function isAndroidBox() {
+    try {
+        var tauri = window.__TAURI__;
+        return !!(tauri && tauri.core && typeof tauri.core.invoke === 'function')
+            && /Android/i.test(navigator.userAgent || '');
+    } catch (_) { return false; }
+}
+
+// Monotonic id for notifications posted through the Android plugin shim
+// (F3): an explicit id is what makes `plugin:notification|cancel` able to
+// remove the card later — the shim's object has no close(). Starts in a range
+// that cannot collide with the call-service notifier's fixed ids (4711/4712).
+var _notifSerial = 0;
+
 function showBrowserNotification(title, body, onClick) {
     // No box-specific branch needed: inside the box the notification plugin's
     // init script has already replaced `window.Notification` with a shim that
@@ -10423,8 +12969,59 @@ function showBrowserNotification(title, body, onClick) {
     // and the rejected promise went unhandled. On Android the shim is also the
     // only option: the WebView has no Web Notification API at all.
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    // The Android app only posts *background* notifications: while it is open the
+    // user is looking at it, and the badge, the toast and the sound have already
+    // said everything a shade notification would say. One posted anyway outlives
+    // the visit — the notification plugin's shim posts a plain object with no
+    // `close()` — so the shade filled up with messages the user had just read.
+    // Desktop keeps using the per-user "only when not in the app" preference
+    // instead, which is what gates playNotificationSound().
+    if (isAndroidBox() && !document.hidden) return;
+
+    var _bridge = window.__TAURI__;
+    var _hasBridge = !!(_bridge && _bridge.core && typeof _bridge.core.invoke === 'function');
+    var _android = isAndroidBox();
+
+    // F3 (FEATURE_PLAN.md) — DESKTOP box: ask Rust for the toast over the
+    // event channel instead of the plugin's shim. tauri-plugin-notification
+    // registers only `notify` on desktop — there is no close/cancel command
+    // at all — so shim toasts piled up in the Windows Action Center database
+    // until the user cleared them: durable OS-held copies of notification
+    // text, exactly the retention class the FBI recovered decrypted Signal
+    // previews from on iOS. The Rust side (`box:notify` → src-toast.rs) shows
+    // the same toast with a fixed tag (replaces, never queues) and an
+    // expiration, so Windows itself expires it out of Action Center. It is an
+    // event — not a command — for the same reason `box:change-server` is:
+    // Tauri refuses app commands to remote origins.
+    if (_hasBridge && !_android && _bridge.event && typeof _bridge.event.emit === 'function') {
+        try {
+            _bridge.event.emit('box:notify', { title: title, body: body, ttl: 10 });
+        } catch (e) {
+            console.warn('box:notify failed:', e);
+        }
+        return;
+    }
+
+    // ANDROID box: post through the shim with an EXPLICIT id so it can be
+    // cancelled below — the shim object has no close(), so without this the
+    // shade (and Android's notification history) accumulated every card the
+    // user had already read.
+    var notifId = (_android && _hasBridge) ? (0x2E000000 + (++_notifSerial)) : 0;
     try {
-        var notif = new Notification(title, { body, icon: '/favicon.ico' });
+        // The app's own icon (generated from the single source of truth by
+        // `npm run icon`) — not /favicon.ico, which never existed, so every
+        // notification used to come out with the browser's generic placeholder.
+        //
+        // The two platforms resolve `icon` differently, so it has two forms: a
+        // browser/desktop notification takes a URL, while the Android box's
+        // notification plugin resolves the string as a `res/drawable` NAME.
+        // The Android drawable is the app mark in silhouette, because Android
+        // masks a small icon down to its alpha — the full-colour icon there
+        // came out as a shapeless white blob.
+        var notifIcon = _android ? 'ic_notification' : '/icons/icon-192.png';
+        var opts = { body: body, icon: notifIcon };
+        if (notifId) opts.id = notifId;
+        var notif = new Notification(title, opts);
         if (onClick) {
             var cb = onClick;
             notif.onclick = function () {
@@ -10433,9 +13030,23 @@ function showBrowserNotification(title, body, onClick) {
                 if (this && this.close) this.close();
             };
         }
-        // The plugin shim's notification is a plain object with no close(), so
-        // guard it — otherwise this timer throws on every single notification.
-        setTimeout(function () { if (notif && notif.close) notif.close(); }, 10000);
+        // Retention (F3): remove the OS-held copy shortly after it posts.
+        //  - Android: cancel by id — the shim's object has no close(), and the
+        //    guard below would otherwise throw on every single notification.
+        //  - Browser: real Web Notification close(), which also clears it from
+        //    the OS notification centre.
+        //  - Desktop box never reaches here (box:notify branch above); an
+        //    older cached page without the event bridge degrades to the shim,
+        //    where cancel is simply not registered and the catch is a no-op.
+        var closeAfter = (typeof showBrowserNotification.closeMs === 'number')
+            ? showBrowserNotification.closeMs : 10000;
+        setTimeout(function () {
+            if (notifId && _hasBridge) {
+                _bridge.core.invoke('plugin:notification|cancel', { notifications: [notifId] })
+                    .catch(function () { /* not registered on this platform: fine */ });
+            }
+            if (notif && notif.close) notif.close();
+        }, closeAfter);
     } catch (e) {
         console.warn('Notification failed:', e);
     }
@@ -10455,7 +13066,7 @@ function showMissedActivityNotification(newDms, newServerMsgs) {
     if (toast) {
         toast.innerHTML = icon('send') + ' ' + msg;
         toast.style.display = 'block';
-        toast.style.background = 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)';
+        toast.style.background = '', toast.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), toast.classList.add('u-b57bdb15');
         toast.onclick = function () {
             toast.style.display = 'none';
             toast.onclick = null;
@@ -10615,7 +13226,7 @@ async function syncNotificationSoundToServer(file) {
         var identity = E2ECrypto.getIdentityKeyPair();
         if (!identity) {
             var statusEl = document.getElementById('notif-sound-status');
-            if (statusEl) { statusEl.textContent = 'Encryption keys not ready, sound not synced to server'; statusEl.style.color = '#f44336'; }
+            if (statusEl) { statusEl.textContent = 'Encryption keys not ready, sound not synced to server'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); }
             return;
         }
         // Encrypt file_name with a key derived from identity public key (SHA-256)
@@ -10637,7 +13248,7 @@ async function syncNotificationSoundToServer(file) {
         });
         if (!uploadRes.ok) {
             var statusEl = document.getElementById('notif-sound-status');
-            if (statusEl) { statusEl.textContent = 'Server sync failed, sound may not persist across refresh'; statusEl.style.color = '#f44336'; }
+            if (statusEl) { statusEl.textContent = 'Server sync failed, sound may not persist across refresh'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); }
         }
     } catch (e) {
         console.warn('Failed to sync notification sound:', e);
@@ -10704,7 +13315,7 @@ async function syncRingtoneToServer(file) {
         var identity = E2ECrypto.getIdentityKeyPair();
         if (!identity) {
             var statusEl = document.getElementById('ringtone-status');
-            if (statusEl) { statusEl.textContent = 'Encryption keys not ready, ringtone not synced to server'; statusEl.style.color = '#f44336'; }
+            if (statusEl) { statusEl.textContent = 'Encryption keys not ready, ringtone not synced to server'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); }
             return;
         }
         var rawFileName = file.name || 'ringtone.mp3';
@@ -10724,7 +13335,7 @@ async function syncRingtoneToServer(file) {
         });
         if (!uploadRes.ok) {
             var statusEl = document.getElementById('ringtone-status');
-            if (statusEl) { statusEl.textContent = 'Server sync failed, ringtone may not persist across refresh'; statusEl.style.color = '#f44336'; }
+            if (statusEl) { statusEl.textContent = 'Server sync failed, ringtone may not persist across refresh'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); }
         }
     } catch (e) {
         console.warn('Failed to sync ringtone:', e);
@@ -10883,7 +13494,7 @@ function renderMentionsInbox() {
     var list = document.getElementById('mentions-inbox-list');
     if (!list) return;
     if (mentionItems.length === 0) {
-        list.innerHTML = '<div style="color:#888;text-align:center;padding:40px 20px;font-size:14px;">No unread notifications</div>';
+        list.innerHTML = '<div class="u-ce728f3d" >No unread notifications</div>';
         return;
     }
     var html = '';
@@ -11026,6 +13637,40 @@ function updateServerBadges() {
     });
 }
 
+// ── 4.6: tray parity (desktop) ──────────────────────────────────────────
+// The desktop tray shows call state and the unread count, and nothing else:
+// only booleans and one integer cross to Rust (see `tray_status` in
+// src-tauri/src/lib.rs). No channel name, no partner name, no nickname — the
+// tray is an OS surface, so it follows the same rule as notifications (R1).
+// Emitted as an event because Tauri refuses app commands to the remote origin,
+// exactly like `box:notify` and `box:change-server`.
+function updateBoxTrayState() {
+    var tauri = window.__TAURI__;
+    if (!tauri || !tauri.event || typeof tauri.event.emit !== 'function') return;
+    // A phone has no tray — skip the IPC entirely there.
+    if (/Android/i.test(navigator.userAgent || '')) return;
+    var cs = null;
+    try {
+        cs = (window.VoiceManager && VoiceManager.trayCallState) ? VoiceManager.trayCallState() : null;
+    } catch (_) { cs = null; }
+    var unread = 0;
+    try {
+        Object.keys(unreadMentionsByChannel || {}).forEach(function (cid) {
+            var info = unreadMentionsByChannel[cid];
+            unread += (info && info.count) || 0;
+        });
+        Object.keys(unreadDms || {}).forEach(function (dmId) { unread += unreadDms[dmId] || 0; });
+    } catch (_) {}
+    try {
+        tauri.event.emit('box:tray-state', {
+            in_call: !!(cs && cs.inCall),
+            muted: !!(cs && cs.muted),
+            deafened: !!(cs && cs.deafened),
+            unread: unread,
+        });
+    } catch (_) {}
+}
+
 function updateChannelBadges() {
     document.querySelectorAll('.channel-item').forEach(function (el) {
         var cid = el.dataset.id;
@@ -11045,6 +13690,8 @@ function updateChannelBadges() {
     if (typeof window.updateCategoryIndicators === 'function') {
         window.updateCategoryIndicators();
     }
+    // 4.6: the unread half of the tray state is computed from these maps.
+    updateBoxTrayState();
 }
 
 // --- Channel Context Menu (Right-click to mute) ---
@@ -11233,7 +13880,7 @@ function showServerContextMenu(e, serverId, serverName) {
                     currentServerId = null;
                     currentChannelId = null;
                     document.getElementById('server-name').textContent = '';
-                    document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Select a server</div>';
+                    document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Select a server</div>';
                     document.getElementById('channel-name').textContent = 'Select a channel';
                     document.getElementById('message-list').innerHTML = '<div class="welcome">' +
                         (data.server_deleted ? 'Server has been deleted' : 'Select a server and channel to start chatting') + '</div>';
@@ -11311,13 +13958,13 @@ function showMentionToast(username, serverId, channelId, messageId) {
     if (_mentionToastTimer) clearTimeout(_mentionToastTimer);
     toast.textContent = 'New mention from @' + (username || 'Someone');
     toast.style.display = '';
-    toast.style.animation = 'mentionToastSlideIn 0.25s ease-out';
+    toast.classList.remove('u-170bef3e', 'u-4ff789dc'), toast.classList.add('u-170bef3e');
     toast.onclick = function () {
         navigateToMessage(serverId, channelId, null, messageId);
     };
     // Auto-hide after 5 seconds
     _mentionToastTimer = setTimeout(function () {
-        toast.style.animation = 'mentionToastFadeOut 0.3s ease-out';
+        toast.classList.remove('u-170bef3e', 'u-4ff789dc'), toast.classList.add('u-4ff789dc');
         setTimeout(function () { toast.style.display = 'none'; }, 300);
     }, 5000);
 }
@@ -11666,6 +14313,54 @@ function refreshAll() {
             }
         }
         retryFailedStickers();
+    }
+
+    // 11. Re-publish our PQ identity key if the server doesn't have it yet —
+    //     default-on. The publish at load is best-effort; retrying on the
+    //     heartbeat is how an account that failed once (offline blip, restarted
+    //     server) still ends up with hybrid v2 envelopes instead of silently
+    //     staying v1-only forever. Idempotent: one GET, and a POST only when the
+    //     stored key differs (see publishIdentityPqKeyIfNeeded).
+    if (localStorage.getItem('hb_refresh_pq_identity') !== 'false' && user) {
+        publishIdentityPqKeyIfNeeded();
+    }
+
+    // 12. Refresh the admin-panel-driven client limits (max upload size, icon
+    //     slot cap) — opt-in. Without this the page keeps whatever it read at
+    //     load until a full reload.
+    if (localStorage.getItem('hb_refresh_client_config') === 'true') {
+        loadClientConfig();
+    }
+
+    // 13. Refresh the security panel while the settings modal is open — opt-in.
+    //     Signed-in devices, 2FA status and kill-switch status are all
+    //     server-persisted and can change from another device; a quiet device
+    //     re-render avoids the "Loading devices…" flash on every tick.
+    if (localStorage.getItem('hb_refresh_security_panel') === 'true' && user) {
+        var _settingsModal = document.getElementById('settings-modal');
+        if (_settingsModal && _settingsModal.style.display !== 'none') {
+            try { renderDevicesPanel(true); } catch (_) {}
+            if (window._load2FaStatus) { try { window._load2FaStatus(); } catch (_) {} }
+            if (window._loadKillSwitchStatus) { try { window._loadKillSwitchStatus(); } catch (_) {} }
+        }
+    }
+
+    // 14. Refresh the soundboard clip list while the overlay is open — opt-in.
+    //     Clips are per-account and identity-encrypted; an upload or delete from
+    //     another device otherwise only shows up after reopening the overlay.
+    if (localStorage.getItem('hb_refresh_soundboard') === 'true') {
+        var _sbOverlayEl = document.getElementById('soundboard-overlay');
+        if (_sbOverlayEl && _sbOverlayEl.style.display !== 'none') {
+            if (window._loadSoundboardClips) { try { window._loadSoundboardClips(); } catch (_) {} }
+            if (window._loadDisabledSoundboardUsers) { try { window._loadDisabledSoundboardUsers(); } catch (_) {} }
+        }
+    }
+
+    // 15. Refresh the custom-sticker grid while the sticker panel is on the
+    //     stickers tab — opt-in. 'upload' is deliberately skipped: re-rendering
+    //     it would wipe a half-filled upload form.
+    if (localStorage.getItem('hb_refresh_stickers') === 'true' && stickerPanelOpen && activePanelTab === 'stickers') {
+        try { renderPanelTab('stickers'); } catch (_) {}
     }
 }
 
@@ -12073,7 +14768,10 @@ function connectWebSocket(t) {
                             updateDmStripBadge();
                             updateMentionsBadge();
                             saveMentionState();
-                            showBrowserNotification('New DM', data.message.sender_username + ' sent you a message');
+                            var _dmNotif = notifText('dm', { userId: msgSenderUserId, dm: true });
+                            showBrowserNotification(_dmNotif.title, _dmNotif.body, function () {
+                                navigateToMessage(data.server_id, data.channel_id, data.dm_channel_id, data.message.id);
+                            });
                             playNotificationSound();
                             // New message from a DM conversation → vibrate (mobile).
                             fireNotifHaptic('notifDm');
@@ -12243,7 +14941,7 @@ function connectWebSocket(t) {
                             currentServerId = null;
                             currentChannelId = null;
                             document.getElementById('server-name').textContent = '';
-                            document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Select a server</div>';
+                            document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Select a server</div>';
                             document.getElementById('channel-name').textContent = 'Select a channel';
                             document.getElementById('message-list').innerHTML = '<div class="welcome">Select a server and channel to start chatting</div>';
                             document.getElementById('message-input').disabled = true;
@@ -12313,7 +15011,7 @@ function connectWebSocket(t) {
                         currentChannelId = null;
                         viewMode = 'servers';
                         document.getElementById('server-name').textContent = '';
-                        document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Select a server</div>';
+                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Select a server</div>';
                         document.getElementById('channel-name').textContent = 'Select a channel';
                         document.getElementById('message-list').innerHTML = '<div class="welcome">Select a server and channel to start chatting</div>';
                         document.getElementById('message-input').disabled = true;
@@ -12330,26 +15028,22 @@ function connectWebSocket(t) {
                     if (data.device_id === _myWsDeviceId()) break;
                 }
                 try {
-                    // Re-fetch the key blob from server and re-apply groups
-                    var encPw = localStorage.getItem('e2e_encrypted_password');
-                    var devKeyStr = localStorage.getItem('e2e_device_key');
-                    if (encPw && devKeyStr) {
-                        var dk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(devKeyStr));
-                        var pwB64 = E2ECrypto.decodeEncryptedFileKey(encPw, dk);
-                        if (pwB64) {
-                            var pw = atob(pwB64);
-                            var t = localStorage.getItem('token');
-                            var blobResp = await fetch('/api/key-blob', { headers: { 'Authorization': 'Bearer ' + t } });
-                            if (blobResp.ok) {
-                                var blobData = await blobResp.json();
-                                if (blobData.encrypted_blob) {
-                                    var bundle = E2ECrypto.decryptKeyBundle(blobData.encrypted_blob, pw, blobData.salt, blobData.nonce);
-                                    if (bundle) {
-                                        E2ECrypto.restoreKeyBundle(bundle);
-                                        loadServerGroupsLocal();
-                                        renderServerList();
-                                        // No re-save needed: restoreKeyBundle is additive.
-                                    }
+                    // Re-fetch the key blob from server and re-apply groups.
+                    // The vault owns the password now; loadDecryptedPassword()
+                    // hands it back to a live session (session ticket).
+                    var pw = (typeof loadDecryptedPassword === 'function') ? loadDecryptedPassword() : null;
+                    if (pw) {
+                        var t = localStorage.getItem('token');
+                        var blobResp = await fetch('/api/key-blob', { headers: { 'Authorization': 'Bearer ' + t } });
+                        if (blobResp.ok) {
+                            var blobData = await blobResp.json();
+                            if (blobData.encrypted_blob) {
+                                var bundle = E2ECrypto.decryptKeyBundle(blobData.encrypted_blob, pw, blobData.salt, blobData.nonce);
+                                if (bundle) {
+                                    E2ECrypto.restoreKeyBundle(bundle);
+                                    loadServerGroupsLocal();
+                                    renderServerList();
+                                    // No re-save needed: restoreKeyBundle is additive.
                                 }
                             }
                         }
@@ -12363,13 +15057,10 @@ function connectWebSocket(t) {
                 if (data.device_id && data.device_id === _myWsDeviceId()) break;
                 (async function() {
                     try {
-                        var _encPw = localStorage.getItem('e2e_encrypted_password');
-                        var _devKeyStr = localStorage.getItem('e2e_device_key');
-                        if (!_encPw || !_devKeyStr) return;
-                        var _dk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_devKeyStr));
-                        var _pwB64 = E2ECrypto.decodeEncryptedFileKey(_encPw, _dk);
-                        if (!_pwB64) return;
-                        var _pw = atob(_pwB64);
+                        // The vault owns the password now; loadDecryptedPassword()
+                        // hands it back to a live session (session ticket).
+                        var _pw = (typeof loadDecryptedPassword === 'function') ? loadDecryptedPassword() : null;
+                        if (!_pw) return;
                         var _t = localStorage.getItem('token');
                         var _blobResp = await fetch('/api/key-blob', { headers: { 'Authorization': 'Bearer ' + _t } });
                         if (!_blobResp.ok) return;
@@ -12401,7 +15092,7 @@ function connectWebSocket(t) {
                         currentServerId = null;
                         currentChannelId = null;
                         document.getElementById('server-name').textContent = '';
-                        document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Select a server</div>';
+                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Select a server</div>';
                         document.getElementById('channel-name').textContent = 'Select a channel';
                         document.getElementById('message-list').innerHTML = '<div class="welcome">This server has been deleted</div>';
                         document.getElementById('message-input').disabled = true;
@@ -12639,6 +15330,23 @@ function connectWebSocket(t) {
                                     scheduleUserDisplayNameSave();
                                     getProfilePicUrl(cacheKeyId, data.user_id);
                                 }
+                                // 360x360 preview key: cached under the thumb's own id so
+                                // getProfilePicUrl can serve the small file to every avatar.
+                                if (data.encrypted_profile_thumb_key && data.profile_thumb_key_nonce && data.profile_picture_thumb_file_id) {
+                                    try {
+                                        var decThumbKey = E2ECrypto.decryptDm(data.encrypted_profile_thumb_key, data.profile_thumb_key_nonce, data.dm_channel_id, kpSync.privateKey, otherPubKeySync, data.profile_thumb_key_message_nonce || null);
+                                        if (decThumbKey) {
+                                            if (!userDisplayNameCache[data.user_id]) userDisplayNameCache[data.user_id] = {};
+                                            userDisplayNameCache[data.user_id].profile_picture_thumb_file_id = data.profile_picture_thumb_file_id;
+                                            userDisplayNameCache[data.user_id].profile_picture_thumb_file_key = decThumbKey;
+                                            profileKeyCache[data.user_id + ':' + data.profile_picture_thumb_file_id] = decThumbKey;
+                                            try { fileKeyCache.set(data.profile_picture_thumb_file_id, decThumbKey); } catch (_) {}
+                                            scheduleProfileKeySave();
+                                            scheduleUserDisplayNameSave();
+                                            getProfilePicUrl(cacheKeyId, data.user_id);
+                                        }
+                                    } catch (e) {}
+                                }
                             } catch (e) {
                                 console.warn('Failed to decrypt profile key sync:', e);
                             }
@@ -12744,6 +15452,21 @@ function connectWebSocket(t) {
                                     var picHash = data.profile_picture_file_id_hash || data.profile_picture_file_id;
                                     profileKeyCache[data.user_id + ':' + picHash] = decryptedPicKey;
                                     scheduleProfileKeySave();
+                                }
+                                // 360x360 preview key (same key the whole server shares).
+                                if (data.encrypted_profile_thumb_key && data.profile_thumb_key_nonce && data.profile_picture_thumb_file_id) {
+                                    try {
+                                        var decThumbKey2 = new TextDecoder().decode(E2ECrypto.aeadDecrypt(data.encrypted_profile_thumb_key, serverKeyForSync, data.profile_thumb_key_nonce));
+                                        if (decThumbKey2) {
+                                            if (!userDisplayNameCache[data.user_id]) userDisplayNameCache[data.user_id] = {};
+                                            userDisplayNameCache[data.user_id].profile_picture_thumb_file_id = data.profile_picture_thumb_file_id;
+                                            userDisplayNameCache[data.user_id].profile_picture_thumb_file_key = decThumbKey2;
+                                            profileKeyCache[data.user_id + ':' + data.profile_picture_thumb_file_id] = decThumbKey2;
+                                            try { fileKeyCache.set(data.profile_picture_thumb_file_id, decThumbKey2); } catch (_) {}
+                                            scheduleProfileKeySave();
+                                            scheduleUserDisplayNameSave();
+                                        }
+                                    } catch (e) {}
                                 }
                                 // Also decrypt banner key if available
                                 if (data.encrypted_banner_key && data.banner_key_nonce && data.profile_banner_file_id) {
@@ -12887,6 +15610,11 @@ function connectWebSocket(t) {
                                 // Use !== undefined so explicit null (field was removed) clears myProfile.
                                 // The old if(value) check was falsy for null, making removals invisible.
                                 if (decryptedProfileUpdate.profile_picture_file_id !== undefined) myProfile.profile_picture_file_id = decryptedProfileUpdate.profile_picture_file_id;
+                                // The 360x360 preview rides along with the picture in the
+                                // decrypted blob (raw key included), so own avatars update
+                                // without a profile re-fetch.
+                                if (decryptedProfileUpdate.profile_picture_thumb_file_id !== undefined) myProfile.profile_picture_thumb_file_id = decryptedProfileUpdate.profile_picture_thumb_file_id;
+                                if (decryptedProfileUpdate.profile_picture_thumb_file_key !== undefined) myProfile.profile_picture_thumb_file_key = decryptedProfileUpdate.profile_picture_thumb_file_key;
                                 if (decryptedProfileUpdate.profile_banner_file_id !== undefined) myProfile.profile_banner_file_id = decryptedProfileUpdate.profile_banner_file_id;
                                 if (decryptedProfileUpdate.encrypted_pic_key) {
                                     myProfile.encrypted_pic_key = decryptedProfileUpdate.encrypted_pic_key;
@@ -12925,6 +15653,20 @@ function connectWebSocket(t) {
                             myProfile.profile_picture_file_id = data.profile_picture_file_id !== undefined ? data.profile_picture_file_id : myProfile.profile_picture_file_id;
                             myProfile.profile_picture_file_id_hash = data.profile_picture_file_id_hash !== undefined ? data.profile_picture_file_id_hash : myProfile.profile_picture_file_id_hash;
                             myProfile.profile_picture_file_key = data.profile_picture_file_key !== undefined ? data.profile_picture_file_key : myProfile.profile_picture_file_key;
+                            myProfile.profile_picture_thumb_file_id = data.profile_picture_thumb_file_id !== undefined ? data.profile_picture_thumb_file_id : myProfile.profile_picture_thumb_file_id;
+                        }
+                        // Own thumb key: the server only ever holds the identity-key
+                        // encrypted copy, so decrypt it here like the picture key.
+                        if (data.encrypted_pic_thumb_key && data.pic_thumb_key_nonce && profileIdentForDec) {
+                            try {
+                                var ownThumbRaw = E2ECrypto.decodeEncryptedFileKey(data.encrypted_pic_thumb_key + ':' + data.pic_thumb_key_nonce, profileIdentForDec.privateKey);
+                                if (ownThumbRaw) {
+                                    myProfile.profile_picture_thumb_file_key = ownThumbRaw;
+                                    if (myProfile.profile_picture_thumb_file_id) {
+                                        try { fileKeyCache.set(myProfile.profile_picture_thumb_file_id, ownThumbRaw); } catch (_) {}
+                                    }
+                                }
+                            } catch (e) {}
                         }
                         localStorage.setItem('user', JSON.stringify(user));
                         updateSidebarFooter();
@@ -12936,6 +15678,13 @@ function connectWebSocket(t) {
                     // (display_name, username_color, border_color are no longer sent as plaintext)
                     if (!userDisplayNameCache[data.user_id]) userDisplayNameCache[data.user_id] = {};
                     if (data.profile_picture_file_id !== undefined) userDisplayNameCache[data.user_id].profile_picture_file_id = data.profile_picture_file_id;
+                    if (data.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[data.user_id].profile_picture_thumb_file_id = data.profile_picture_thumb_file_id;
+                    if (data.encrypted_pic_thumb_key && data.pic_thumb_key_nonce && data.user_id === user.id && profileIdentForDec) {
+                        try {
+                            var thumbRawKey = E2ECrypto.decodeEncryptedFileKey(data.encrypted_pic_thumb_key + ':' + data.pic_thumb_key_nonce, profileIdentForDec.privateKey);
+                            if (thumbRawKey) userDisplayNameCache[data.user_id].profile_picture_thumb_file_key = thumbRawKey;
+                        } catch (e) {}
+                    }
                     // Explicitly trigger PFP re-fetch for updated profile pictures
                     if (data.profile_picture_file_id && data.user_id) {
                         getProfilePicUrl(data.profile_picture_file_id, data.user_id);
@@ -12946,6 +15695,10 @@ function connectWebSocket(t) {
                         if (decryptedProfileUpdate.username_border_color !== undefined) userDisplayNameCache[data.user_id].username_border_color = decryptedProfileUpdate.username_border_color;
                         // Store pic/banner keys in userDisplayNameCache from decrypted profile data
                         if (decryptedProfileUpdate.profile_picture_file_id) userDisplayNameCache[data.user_id].profile_picture_file_id = decryptedProfileUpdate.profile_picture_file_id;
+                        // Raw thumb id + key ride in the same decrypted blob, so other
+                        // clients can render the small avatar without a profile fetch.
+                        if (decryptedProfileUpdate.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[data.user_id].profile_picture_thumb_file_id = decryptedProfileUpdate.profile_picture_thumb_file_id;
+                        if (decryptedProfileUpdate.profile_picture_thumb_file_key !== undefined) userDisplayNameCache[data.user_id].profile_picture_thumb_file_key = decryptedProfileUpdate.profile_picture_thumb_file_key;
                         if (decryptedProfileUpdate.profile_banner_file_id) userDisplayNameCache[data.user_id].profile_banner_file_id = decryptedProfileUpdate.profile_banner_file_id;
                         // Decrypt and cache pic key in userDisplayNameCache
                         if (decryptedProfileUpdate.encrypted_pic_key && decryptedProfileUpdate.pic_key_nonce && data.user_id === user.id && profileIdentForDec) {
@@ -13125,8 +15878,8 @@ function connectWebSocket(t) {
                     if (!isMuted(data.server_id, data.channel_id) && !isUserMuted(data.sender_user_id || data.sender_id)) {
                         trackUnreadMention(data.server_id, data.channel_id, data.dm_channel_id, data.message_id, decSender, decChannel, decServer, 'mention', data.sender_user_id || data.sender_id, data.sender_profile_pic);
                         playNotificationSound();
-                        var loc = decChannel ? decChannel : (data.dm_channel_id ? 'your DM' : 'a channel');
-                        showBrowserNotification('Mentioned by ' + decSender, 'You were mentioned in ' + (decServer ? decServer + ' ' : '') + loc, function () {
+                        var _mNotif = notifText('mention', { username: decSender, dm: !!data.dm_channel_id });
+                        showBrowserNotification(_mNotif.title, _mNotif.body, function () {
                             navigateToMessage(data.server_id, data.channel_id, data.dm_channel_id, data.message_id);
                         });
                         // Show in-app toast + flash server icon if currently viewing this channel
@@ -13181,8 +15934,8 @@ function connectWebSocket(t) {
                     if (!isMuted(data.server_id, data.channel_id) && !isUserMuted(data.sender_user_id || data.sender_id)) {
                         trackUnreadMention(data.server_id, data.channel_id, data.dm_channel_id, data.message_id, decSender, decChannel, decServer, 'reply', data.sender_user_id || data.sender_id, data.sender_profile_pic);
                         playNotificationSound();
-                        var loc = decChannel ? decChannel : (data.dm_channel_id ? 'your DM' : 'a channel');
-                        showBrowserNotification('Reply from ' + decSender, decSender + ' replied to you in ' + (decServer ? decServer + ' ' : '') + loc, function () {
+                        var _rNotif = notifText('reply', { username: decSender, dm: !!data.dm_channel_id });
+                        showBrowserNotification(_rNotif.title, _rNotif.body, function () {
                             navigateToMessage(data.server_id, data.channel_id, data.dm_channel_id, data.message_id);
                         });
                     }
@@ -13206,18 +15959,43 @@ function connectWebSocket(t) {
         // Use the reconnection guard to avoid cascading reconnections
         // when multiple close events fire in quick succession.
         if (!_wsReconnectTimer) {
-            _wsReconnectTimer = setTimeout(function() {
-                _wsReconnectTimer = null;
-                // Reconnect with the CURRENT token from localStorage, not the
-                // stale `t` captured at page load: after a re-auth (which mints
-                // a NEW server-side session and revokes the old one on this
-                // device), a reconnect with the old token would be rejected.
-                var fresh = token();
-                if (fresh) connectWebSocket(fresh);
-            }, 1000);
+            // 6.5 (FEATURE_PLAN.md): while the OS says the network is gone,
+            // stop hammering a dead socket every second — the `online` listener
+            // below reconnects the instant it returns. (navigator.onLine is a
+            // local radio fact; a captive portal can lie, so we still retry
+            // promptly whenever it claims to be up.)
+            var offlineNow = (typeof navigator !== 'undefined' && navigator.onLine === false);
+            if (!offlineNow) {
+                _wsReconnectTimer = setTimeout(function() {
+                    _wsReconnectTimer = null;
+                    // Reconnect with the CURRENT token from localStorage, not the
+                    // stale `t` captured at page load: after a re-auth (which mints
+                    // a NEW server-side session and revokes the old one on this
+                    // device), a reconnect with the old token would be rejected.
+                    var fresh = token();
+                    if (fresh) connectWebSocket(fresh);
+                }, 1000);
+            }
         }
     };
 }
+
+// ── 6.5 (FEATURE_PLAN.md): smarter reconnect ────────────────────────────
+// The network coming back — or the app returning to the foreground after the
+// radio dropped — reconnects NOW instead of waiting out a timer that may not
+// even be scheduled (the offline path above deliberately skips it). Guarded
+// exactly like the onclose timer so the three triggers can't cascade, and a
+// no-op before login (no token) or when the socket is already live.
+function _reconnectNowIfDown() {
+    if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = null; }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    var fresh = token();
+    if (fresh) connectWebSocket(fresh);
+}
+window.addEventListener('online', _reconnectNowIfDown);
+document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') _reconnectNowIfDown();
+});
 
 // --- E2E Key Management ---
 
@@ -13282,6 +16060,13 @@ async function ensureIdentityKeys() {
         // (instead of the random fallback key that _secInit() uses when no password is available).
         if (window._secReKey) {
             try { window._secReKey(); } catch (_) {}
+        }
+
+        // 5.6: the key is password-derived again, so seal it back into the vault
+        // and drop the password blob this recovery had to recreate. _kvMigrate()
+        // reads the key synchronously, so it must come after _secReKey().
+        if (window._kvMigrate) {
+            Promise.resolve(window._kvMigrate(password)).catch(function () {});
         }
 
         return !!E2ECrypto.getIdentityKeyPair(user.id);
@@ -13426,6 +16211,12 @@ async function restoreKeysFromBackup(password, onStatus) {
         // Re-key secure-storage onto the password-derived key
         if (window._secReKey) { try { window._secReKey(); } catch (_) {} }
         storeEncryptedPassword(password);
+        // 5.6: fold the password blob back into the vault (see the note in
+        // _recoverFromBlob): it exists only because the vault no longer keeps a
+        // readable copy of the password.
+        if (window._kvMigrate) {
+            Promise.resolve(window._kvMigrate(password)).catch(function () {});
+        }
         if (bundle['e2e_friend_code']) myFriendCode = bundle['e2e_friend_code'];
 
         // The blob can predate the current server key (rotation) or omit a key
@@ -13496,7 +16287,7 @@ async function rotateServerKey(serverId) {
                 const recipientData = await recipientRes.json();
                 if (!recipientData.identity_public_key) continue;
                 const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                const encrypted = E2ECrypto.envelopeEncrypt(keyToUpload, recipientPub, identity.privateKey);
+                const encrypted = E2ECrypto.envelopeEncrypt(keyToUpload, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
                 const keyRes = await authFetch(`/api/servers/${serverId}/keys`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -13608,7 +16399,7 @@ async function uploadServerKeyForUser(serverId, targetUserId) {
     var anySuccess = false;
     for (var vi = 0; vi < allKeys.length; vi++) {
         try {
-            const encrypted = E2ECrypto.envelopeEncrypt(allKeys[vi], recipientPubKey, identity.privateKey);
+            const encrypted = E2ECrypto.envelopeEncrypt(allKeys[vi], recipientPubKey, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
             const res = await authFetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -13656,7 +16447,7 @@ async function uploadServerKeysForOwnedServers() {
                     const recipientData = await recipientRes.json();
                     if (!recipientData.identity_public_key) continue;
                     const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey);
+                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
                     await authFetch(`/api/servers/${s.id}/keys`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -13771,7 +16562,7 @@ async function loadServers() {
             selectServer(servers[0].id);
         } else if (servers.length === 0 && viewMode === 'servers') {
             document.getElementById('server-name').textContent = 'No servers yet';
-            document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Create or join a server</div>';
+            document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Create or join a server</div>';
         }
     } catch (err) {
         console.error('Failed to load servers:', err);
@@ -13824,17 +16615,10 @@ var _dmDragPendingRerender = false;
 var _dmDragSourceEl = null;
 var _dmDragWatchdog = null;
 var _dmTouchDragActive = false;
-var _chTapPending = false; // true during channel double-tap detection window
-// DM double-tap → context menu. Detection is driven off the delayed single-tap
-// action: the first tap schedules the selection 150 ms out, and a second tap on
-// the same row before that timer fires cancels it and opens the context menu.
-// This keeps the detection window and the action delay in lockstep instead of
-// comparing touch timestamps that can drift from the click that actually acts.
-// State lives at module scope (not inside renderDmSidebar) because the selection
-// rebuilds the whole list, wiping per-item closure state mid-gesture.
-var _DM_DOUBLE_TAP_MS = 150;  // how long a single tap waits before acting
-var _dmTapLastId = null;      // dm-id whose selection is pending
-var _dmTapActionTimer = null; // the delayed selection: pending == double-tap window open
+// NOTE: the mobile double-tap actions that used to live here (and a 150 ms
+// delayed selection that existed only to detect them) are gone. Holding a row
+// still now opens its right-click menu, and a tap selects immediately — see
+// `window.attachHoldGesture`.
 var _dmDragEndedAt = 0;       // guards the click that follows a drag release
 function _dmDragJustEnded() { return Date.now() - _dmDragEndedAt < 400; }
 
@@ -14142,22 +16926,10 @@ function renderServerList() {
         div.title = dn;
         div.dataset.id = s.id;
         if (!opts.noSelect) {
-            // Touch-based double-tap for servers: double-tap opens context menu
-            var _svLastTE = 0, _svLastTETarget = null;
-            div.addEventListener('touchend', function () {
-                if (Date.now() - _serverTouchDragEndedAt < 400) return;
-                var now = Date.now();
-                if (div === _svLastTETarget && (now - _svLastTE) < 150) {
-                    _svLastTETarget = null;
-                    window._doubleTapJustFired = true;
-                    if (!opts.noSelect) showServerContextMenu({ clientX: 0, clientY: 0, preventDefault: function(){}, stopPropagation: function(){} }, s.id, s.name);
-                    return;
-                }
-                _svLastTETarget = div;
-                _svLastTE = now;
-            }, { passive: true });
+            // No touch double-tap any more: on a phone the right-click menu is
+            // opened by holding the icon still for the hold window, which the
+            // rail's touch gesture (setupTouchDragItem) handles. A tap just taps.
             div.addEventListener('click', function(e) {
-                if (window._doubleTapJustFired) { window._doubleTapJustFired = false; return; }
                 if (Date.now() - _serverTouchDragEndedAt < 400) return;
                 if (e.isTrusted && window.VoiceManager && window.VoiceManager.exitVoiceChannelView) {
                     try { window.VoiceManager.exitVoiceChannelView(); } catch (_) {}
@@ -14176,6 +16948,11 @@ function renderServerList() {
         });
         div.addEventListener('dblclick', function(e) {
             if (opts.noSelect) return;
+            // Mouse double-click is a desktop convenience (and the desktop-only
+            // half of the old double-tap family). A touch screen synthesises
+            // `dblclick` from two taps, and two taps must do nothing but what a
+            // tap does: hold is how a menu is asked for on a phone.
+            if (!window.hasFinePointer || !window.hasFinePointer()) return;
             e.preventDefault();
             e.stopPropagation();
             showServerContextMenu(e, s.id, s.name);
@@ -14242,22 +17019,9 @@ function renderServerList() {
                 badge.className = 'group-badge';
                 badge.textContent = groupServers.length;
                 header.appendChild(badge);
-                // Touch-based double-tap for collapsed group header
-                var _grpLastTE = 0, _grpLastTETarget = null;
-                header.addEventListener('touchend', function () {
-                    if (_touchDragJustEnded()) return;
-                    var now = Date.now();
-                    if (header === _grpLastTETarget && (now - _grpLastTE) < 150) {
-                        _grpLastTETarget = null;
-                        window._doubleTapJustFired = true;
-                        showGroupContextMenu({ clientX: 0, clientY: 0, preventDefault: function(){}, stopPropagation: function(){} }, g);
-                        return;
-                    }
-                    _grpLastTETarget = header;
-                    _grpLastTE = now;
-                }, { passive: true });
+                // The folder's context menu on a phone is the hold gesture (see
+                // setupTouchDragItem); there is no double-tap to guard here.
                 header.addEventListener('click', function(e) {
-                    if (window._doubleTapJustFired) { window._doubleTapJustFired = false; return; }
                     if (e.target !== header || _touchDragJustEnded()) return;
                     toggleGroup(g.id);
                 });
@@ -14271,22 +17035,8 @@ function renderServerList() {
                 }
                 toggle.textContent = '\u25BC ' + g.name;
                 toggle.title = 'Click to collapse ' + g.name;
-                // Touch-based double-tap for expanded group toggle
-                var _grpLastTE2 = 0, _grpLastTETarget2 = null;
-                toggle.addEventListener('touchend', function () {
-                    if (_touchDragJustEnded()) return;
-                    var now = Date.now();
-                    if (toggle === _grpLastTETarget2 && (now - _grpLastTE2) < 150) {
-                        _grpLastTETarget2 = null;
-                        window._doubleTapJustFired = true;
-                        showGroupContextMenu({ clientX: 0, clientY: 0, preventDefault: function(){}, stopPropagation: function(){} }, g);
-                        return;
-                    }
-                    _grpLastTETarget2 = toggle;
-                    _grpLastTE2 = now;
-                }, { passive: true });
+                // Held-to-menu, as everywhere else on touch.
                 toggle.addEventListener('click', function(e) {
-                    if (window._doubleTapJustFired) { window._doubleTapJustFired = false; return; }
                     if (_touchDragJustEnded()) return;
                     toggleGroup(g.id);
                 });
@@ -14298,6 +17048,9 @@ function renderServerList() {
                 showGroupContextMenu(e, g);
             });
             header.addEventListener('dblclick', function(e) {
+                // Desktop-only, for the same reason as the server row above: on a
+                // phone the two taps that make a `dblclick` stay ordinary taps.
+                if (!window.hasFinePointer || !window.hasFinePointer()) return;
                 e.preventDefault();
                 e.stopPropagation();
                 showGroupContextMenu(e, g);
@@ -14682,112 +17435,78 @@ function renderServerList() {
         });
     }
 
-    // Touch drag: long-press to pick something up, drag, release. State is per
-    // element (not one object shared by every icon) so a re-render or a second
-    // finger can never leave half a gesture behind on another icon.
+    // Touch gesture on a rail item: the shared hold-or-drag rule (see
+    // `window.attachHoldGesture`) wired to the rail's drag body. A finger that
+    // stays put for the hold window opens that server's/folder's right-click
+    // menu; a finger that moves past the Touch Drag distance is picking it up.
     // `kind` is 'server' (el = the icon) or 'group' (el = the folder wrapper,
-    // handleEl = the header that carries `draggable`).
-    function setupTouchDragItem(el, kind, handleEl) {
-        var LONG_PRESS_MS = 350;
+    // handleEl = the header that carries `draggable`), and `onHold(x, y)` opens
+    // the matching context menu.
+    function setupTouchDragItem(el, kind, handleEl, onHold) {
         var isGroup = kind === 'group';
-        var st = {
-            timer: null, active: false, ghost: null,
-            id: '', startX: 0, startY: 0, lastX: 0, lastY: 0,
-        };
-        el.addEventListener('touchstart', function(e) {
-            var t = e.touches[0];
-            if (!t) return;
-            // Members of an expanded folder are their own drag sources, so a
-            // touch on one belongs to it — except the mini icons of a collapsed
-            // folder, which are part of the folder's own handle.
-            if (isGroup && e.target.closest && e.target.closest('.server-icon')
-                && !e.target.closest('.server-group-collapsed-grid')) return;
-            st.id = isGroup ? (el.dataset.groupId || '') : (el.dataset.id || '');
-            if (!st.id) return;
-            // Take the element off the browser's own long-press drag path. On a
-            // phone a long press on a draggable element starts a *native* drag,
-            // which cancels this gesture's touch stream about half a second in —
-            // right when the long press arms — so the ghost vanished and the
-            // release had nothing left to drop onto.
-            if (handleEl) handleEl.draggable = false;
-            st.startX = st.lastX = t.clientX;
-            st.startY = st.lastY = t.clientY;
-            st.timer = setTimeout(function() {
-                st.timer = null;
-                st.active = true;
+        var st = { ghost: null, id: '' };
+        window.attachHoldGesture(el, {
+            // Take the item off the browser's own long-press drag path while
+            // the gesture runs (see `attachHoldGesture`).
+            draggableEl: handleEl || el,
+            admit: function(e) {
+                // Members of an expanded folder are their own drag sources, so a
+                // touch on one belongs to it — except the mini icons of a
+                // collapsed folder, which are part of the folder's own handle.
+                if (isGroup && e.target.closest && e.target.closest('.server-icon')
+                    && !e.target.closest('.server-group-collapsed-grid')) return false;
+                st.id = isGroup ? (el.dataset.groupId || '') : (el.dataset.id || '');
+                return !!st.id;
+            },
+            onHold: function(x, y) {
+                if (onHold) onHold(x, y);
+            },
+            onDragStart: function(x, y) {
                 el.classList.add('dragging');
                 beginServerDrag(handleEl || el);
-                // Ghost goes at the finger's CURRENT position, not where the
-                // press started — that is stale by the time the timer fires.
-                st.ghost = makeTouchGhost(handleEl || el, st.lastX, st.lastY);
-                if (navigator.vibrate) navigator.vibrate(30);
-            }, LONG_PRESS_MS);
-        }, { passive: false });
-        // Suppress the browser's native context menu on mobile when a
-        // long-press timer is pending (prevents the menu from popping up
-        // while the user intends to drag).
-        el.addEventListener('contextmenu', function(e) {
-            if (st.timer || st.active) { e.preventDefault(); }
-        });
-        el.addEventListener('touchmove', function(e) {
-            var t = e.touches[0];
-            if (t) { st.lastX = t.clientX; st.lastY = t.clientY; }
-            if (st.timer) {
-                // Any real movement means the user is scrolling — abort the
-                // pending long-press instead of hijacking the scroll.
-                if (t && (Math.abs(t.clientX - st.startX) > 10 || Math.abs(t.clientY - st.startY) > 10)) {
-                    clearTimeout(st.timer);
-                    st.timer = null;
+                // The ghost goes at the finger's current position.
+                st.ghost = makeTouchGhost(handleEl || el, x, y);
+                if (window.boxBuzz) window.boxBuzz(30);
+            },
+            onDragMove: function(x, y) {
+                moveTouchGhost(st.ghost, x, y);
+                // Holding near the rail's edge scrolls it, so a server can be
+                // dragged onto a folder that is currently off-screen. Feeding the
+                // shared probe (rather than scrolling here) lets the rAF ticker
+                // keep scrolling while the finger rests at the edge.
+                _stripAutoScroll.x = x;
+                _stripAutoScroll.y = y;
+                var under = document.elementFromPoint(x, y);
+                var gap = under && under.closest ? under.closest('.server-drop-gap') : null;
+                // Slots inside a folder only take servers; a folder drag skips them.
+                if (gap && isGroup && gap.dataset.inside) gap = null;
+                clearServerDragIndicators(gap);
+                if (gap) { gap.classList.add('drop-active'); return; }
+                if (!isGroup) {
+                    var icon = under && under.closest ? under.closest('.server-icon') : null;
+                    if (icon && icon.dataset.id && icon.dataset.id !== st.id
+                        && !icon.closest('.server-group-collapsed-grid')) {
+                        icon.classList.add('drag-over-group');
+                        return;
+                    }
                 }
-            }
-            if (!st.active) return;
-            e.preventDefault();
-            moveTouchGhost(st.ghost, st.lastX, st.lastY);
-            // Holding near the rail's edge scrolls it, so a server can be
-            // dragged onto a folder that is currently off-screen. Feeding the
-            // shared probe (rather than scrolling here) lets the rAF ticker keep
-            // scrolling while the finger rests at the edge.
-            _stripAutoScroll.x = st.lastX;
-            _stripAutoScroll.y = st.lastY;
-            var under = document.elementFromPoint(st.lastX, st.lastY);
-            var gap = under && under.closest ? under.closest('.server-drop-gap') : null;
-            // Slots inside a folder only take servers; a folder drag skips them.
-            if (gap && isGroup && gap.dataset.inside) gap = null;
-            clearServerDragIndicators(gap);
-            if (gap) { gap.classList.add('drop-active'); return; }
-            if (!isGroup) {
-                var icon = under && under.closest ? under.closest('.server-icon') : null;
-                if (icon && icon.dataset.id && icon.dataset.id !== st.id
-                    && !icon.closest('.server-group-collapsed-grid')) {
-                    icon.classList.add('drag-over-group');
-                    return;
+                var wrapper = under && under.closest ? under.closest('.server-group') : null;
+                if (wrapper && wrapper.dataset.groupId && wrapper.dataset.groupId !== st.id) {
+                    var handle = wrapper.querySelector('.server-group-header') || wrapper;
+                    wrapper.classList.add(zoneClass(dragZone(handle, y)));
                 }
-            }
-            var wrapper = under && under.closest ? under.closest('.server-group') : null;
-            if (wrapper && wrapper.dataset.groupId && wrapper.dataset.groupId !== st.id) {
-                var handle = wrapper.querySelector('.server-group-header') || wrapper;
-                wrapper.classList.add(zoneClass(dragZone(handle, st.lastY)));
-            }
-        }, { passive: false });
-        el.addEventListener('touchend', function(e) {
-            if (handleEl) handleEl.draggable = true;
-            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-            if (!st.active) return;
-            st.active = false;
-            _serverTouchDragEndedAt = Date.now();
-            var t = e.changedTouches[0];
-            if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-            endServerDrag();
-            if (t) resolveTouchDrop(kind, st.id, t.clientX, t.clientY);
-        });
-        el.addEventListener('touchcancel', function() {
-            if (handleEl) handleEl.draggable = true;
-            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-            if (!st.active) return;
-            st.active = false;
-            _serverTouchDragEndedAt = Date.now();
-            if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-            endServerDrag();
+            },
+            onDragEnd: function(x, y) {
+                _serverTouchDragEndedAt = Date.now();
+                if (st.ghost) { st.ghost.remove(); st.ghost = null; }
+                endServerDrag();
+                resolveTouchDrop(kind, st.id, x, y);
+            },
+            onCancel: function() {
+                _serverTouchDragEndedAt = Date.now();
+                if (st.ghost) { st.ghost.remove(); st.ghost = null; }
+                endServerDrag();
+            },
         });
     }
 
@@ -14839,7 +17558,10 @@ function renderServerList() {
         if (el.closest('.server-group-collapsed-grid')) return;
         setupDraggableServer(el);
         setupDropOnServerIcon(el);
-        setupTouchDragItem(el, 'server', el);
+        setupTouchDragItem(el, 'server', el, function(x, y) {
+            var sv = servers.find(function(s) { return s.id === el.dataset.id; });
+            showServerContextMenu(window.touchMenuEvent(x, y), el.dataset.id, sv ? sv.name : null);
+        });
     });
 
     // Setup drag on group wrappers: header = drag source, whole wrapper = drop target
@@ -14864,8 +17586,12 @@ function renderServerList() {
             });
         }
         // A long press picks the folder up on a phone too: same gesture, same
-        // slots, same resolution as a server drag.
-        setupTouchDragItem(wrapper, 'group', hdr || wrapper);
+        // slots, same resolution as a server drag — and a *still* finger opens
+        // the folder's menu instead.
+        setupTouchDragItem(wrapper, 'group', hdr || wrapper, function(x, y) {
+            var g = serverGroups.find(function(gr) { return gr.id === gId; });
+            if (g) showGroupContextMenu(window.touchMenuEvent(x, y), g);
+        });
 
         // The whole wrapper is a drop target. Its handle decides which of the
         // three things a drop means: above it, into it, or below it. For a
@@ -14954,37 +17680,6 @@ function renderServerList() {
         });
     }
 
-    // Mobile double-tap on group headers for context menu
-    if (('ontouchstart' in window || navigator.maxTouchPoints > 0) && !list._grpTapBound) {
-        list._grpTapBound = true;
-        var _grpLastTap = null, _grpLastTapTime = 0;
-        list.addEventListener('touchend', function(e) {
-            var hdr = e.target.closest('.server-group-header');
-            if (!hdr) { _grpLastTap = null; return; }
-            // A long press that picked the folder up was a drag, not a tap.
-            if (Date.now() - _serverTouchDragEndedAt < 400) { _grpLastTap = null; return; }
-            var now = Date.now();
-            if (hdr === _grpLastTap && (now - _grpLastTapTime) < 350) {
-                e.preventDefault();
-                e.stopPropagation();
-                var touch = e.changedTouches ? e.changedTouches[0] : null;
-                if (touch) {
-                    var w = hdr.closest('.server-group');
-                    if (w && w.dataset.groupId) {
-                        var g = serverGroups.find(function(g) { return g.id === w.dataset.groupId; });
-                        if (g) {
-                            var fakeEvt = { clientX: touch.clientX, clientY: touch.clientY, preventDefault: function(){}, stopPropagation: function(){} };
-                            showGroupContextMenu(fakeEvt, g);
-                        }
-                    }
-                }
-                _grpLastTap = null;
-            } else {
-                _grpLastTap = hdr;
-                _grpLastTapTime = now;
-            }
-        });
-    }
 
     function reorderServers(ids) {
         // The rail renders from `position`, so record the new sequence locally
@@ -15297,23 +17992,23 @@ async function selectServer(serverId) {
         }
         if (!ok && !serverDisplayName) {
             if (isOwner) {
-                document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#f44336;cursor:default">Cannot decrypt server key. <a href="#" id="regenerate-server-key-btn" style="color:#4fc3f7;text-decoration:underline">Regenerate server key</a></div>';
+                document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Cannot decrypt server key. <a class="u-9ba877cd" href="#" id="regenerate-server-key-btn" >Regenerate server key</a></div>';
                 document.getElementById('regenerate-server-key-btn').addEventListener('click', async (e) => {
                     e.preventDefault();
-                    document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Regenerating server key...</div>';
+                    document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Regenerating server key...</div>';
                     const ok2 = await rotateServerKey(serverId);
                     if (ok2) {
                         await loadChannels(serverId);
                         loadMembers(serverId);
                     } else {
-                        document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#f44336;cursor:default">Failed to regenerate server key</div>';
+                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Failed to regenerate server key</div>';
                     }
                 });
             } else {
-                document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#f44336;cursor:default">Cannot decrypt server key <a href="#" id="retry-server-key-btn" style="color:#4fc3f7;text-decoration:underline">Retry now</a></div>';
+                document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Cannot decrypt server key <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
                 document.getElementById('retry-server-key-btn').addEventListener('click', async function retryKeyFn(e) {
                     e.preventDefault();
-                    document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Retrying...</div>';
+                    document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Retrying...</div>';
                     var retryOk = await fetchAndDecryptServerKey(serverId);
                     if (retryOk) {
                         // Re-decrypt server name
@@ -15326,7 +18021,7 @@ async function selectServer(serverId) {
                         await loadChannels(serverId);
                         loadMembers(serverId);
                     } else {
-                        document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#f44336;cursor:default">Cannot decrypt server key <a href="#" id="retry-server-key-btn" style="color:#4fc3f7;text-decoration:underline">Retry now</a></div>';
+                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Cannot decrypt server key <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
                         document.getElementById('retry-server-key-btn').addEventListener('click', retryKeyFn);
                     }
                 });
@@ -15439,7 +18134,7 @@ async function loadChannels(serverId) {
         list.innerHTML = '';
 
         if (!Array.isArray(channels) || channels.length === 0) {
-            list.innerHTML = '<div class="channel-item" style="color:#666;cursor:default">No channels yet</div>';
+            list.innerHTML = '<div class="channel-item u-aff4273c" >No channels yet</div>';
             document.getElementById('channel-name').textContent = 'Select a channel';
             document.getElementById('message-input').disabled = true;
             document.getElementById('send-btn').disabled = true;
@@ -15476,7 +18171,11 @@ async function loadChannels(serverId) {
             updateChannelBadges();
             updateChannelMutedUI();
             if (window.innerWidth > 768 && !currentChannelId) {
-                var firstCh = list.querySelector('.channel-item');
+                // Auto-enter the first TEXT channel only. A click on a voice row
+                // *joins* it, so auto-selecting the first row in the list used to
+                // drop the user straight into voice whenever the first channel of
+                // the server happened to be a voice channel.
+                var firstCh = list.querySelector('.channel-item:not(.channel-item-voice)');
                 if (firstCh) firstCh.click();
             }
             return;
@@ -15527,7 +18226,7 @@ async function loadChannels(serverId) {
             }
             const nameSpan = document.createElement('span');
             nameSpan.textContent = (isVoice ? '\ud83d\udd0a ' : '# ') + chDisplayName;
-            nameSpan.style.flex = '1';
+            nameSpan.classList.add('u-97445a8d');
             div.appendChild(nameSpan);
             if (isOwner) {
                 const delBtn = document.createElement('button');
@@ -15573,7 +18272,10 @@ async function loadChannels(serverId) {
         });
 
         if (window.innerWidth > 768 && !currentChannelId) {
-            list.children[0].click();
+            // Same rule as the categorized path: never auto-click a voice row —
+            // that click joins voice instead of selecting a text channel.
+            var firstTextCh = list.querySelector('.channel-item:not(.channel-item-voice)');
+            if (firstTextCh) firstTextCh.click();
         }
     } catch (err) {
         console.error('Failed to load channels:', err);
@@ -15601,15 +18303,10 @@ async function selectChannel(channelId, channelName, element) {    markChannelR
 
     await loadMessages(channelId);
 
-    // On mobile, delay sidebar close so a second tap can reach the channel item
-    // for double-tap → context menu.
-    if (window._closeSidebar) {
-        if (_chTapPending) {
-            // Sidebar will close after the double-tap window expires.
-        } else {
-            window._closeSidebar();
-        }
-    }
+    // On mobile the sidebar closes as soon as a channel is chosen. There is no
+    // double-tap window to keep it open for any more: the context menu is a
+    // hold, and a tap is a tap.
+    if (window._closeSidebar) window._closeSidebar();
 }
 
 // --- Messages ---
@@ -15720,7 +18417,7 @@ async function loadMessages(channelId, aroundMessageId, skipBottomScroll) {
         }
         var fetched = await fetchAndDecryptServerKey(currentServerId);
         if (!fetched) {
-            list.innerHTML = '<div class="welcome" style="color:#f44336">Cannot load messages: encryption key unavailable</div>';
+            list.innerHTML = '<div class="welcome u-3cbcede7" >Cannot load messages: encryption key unavailable</div>';
             return;
         }
     }
@@ -15818,7 +18515,7 @@ async function loadMessages(channelId, aroundMessageId, skipBottomScroll) {
         ackOpenConversationRead(channelId, false);
     } catch (err) {
         console.error('Failed to load messages:', err);
-        list.innerHTML = '<div class="welcome" style="color:#f44336">Failed to load messages</div>';
+        list.innerHTML = '<div class="welcome u-3cbcede7" >Failed to load messages</div>';
     }
 }
 
@@ -16263,7 +18960,7 @@ async function appendMessage(msg) {
     // session from before the key existed), fetch it now so the HMAC fallback
     // below can never silently fail. ensureHmacKey() returns instantly when the
     // key is already present, so this is a no-op in the common path.
-    var hmacKey = localStorage.getItem('e2e_hmac_key');
+    var hmacKey = cachedHmacKey();
     if (!hmacKey && myUserId) {
         hmacKey = await ensureHmacKey();
     }
@@ -16479,9 +19176,9 @@ async function appendMessage(msg) {
     // Backfill the E2E search index for history we've just decrypted.
     // Polls index their question text so polls are searchable too.
     if (pollData) {
-        queueSearchIndex(currentChannelId, null, msg.id, JSON.stringify({ type: 'text', text: pollData.question || '' }));
+        queueSearchIndex(currentChannelId, null, msg.id, JSON.stringify({ type: 'text', text: pollData.question || '' }), msg);
     } else {
-        queueSearchIndex(currentChannelId, null, msg.id, textContent);
+        queueSearchIndex(currentChannelId, null, msg.id, textContent, msg);
     }
 
     // Disappearing message: server-enforced wall-clock expiry. A row that
@@ -16553,7 +19250,7 @@ async function appendMessage(msg) {
         }
         // Render rich media preview for forwards that contain GIF/sticker/file
         if (forwardData.gif) {
-            contentHtml += '<div class="gif-message" style="margin-top:4px">' +
+            contentHtml += '<div class="gif-message u-96ad6099" >' +
                 '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
                 '</div>';
         } else if (forwardData.sticker) {
@@ -16567,7 +19264,7 @@ async function appendMessage(msg) {
         if (gifData.text) contentHtml += '<div class="text">' + renderEmojiText(gifData.text) + editedHtml + '<span class="time-hover">' + time + '</span></div>';
         contentHtml += '<div class="gif-message">' +
             '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
-            '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif">⬇</button>' +
+            '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
             '</div>';
     } else if (stickerData) {
         if (stickerData.text) contentHtml += '<div class="text">' + renderEmojiText(stickerData.text) + editedHtml + '<span class="time-hover">' + time + '</span></div>';
@@ -16643,6 +19340,10 @@ async function appendMessage(msg) {
         '<button class="msg-action-btn" data-action="react" title="React">&#x1F642;</button>' +
         (isOwn ? '<button class="msg-action-btn" data-action="edit" title="Edit">&#x270E;</button>' : '') +
         (isOwn ? '<button class="msg-action-btn" data-action="delete" title="Delete">&#x2715;</button>' : '') +
+        // The way into the message menu that needs neither a hover nor a right
+        // button — the only control a phone can reach (see the touch rule in
+        // style.css), and a shortcut on a desktop trackpad.
+        '<button class="msg-action-btn" data-action="more" title="More" aria-label="More actions">&#x22EF;</button>' +
         '</div>';
 
     // E2E reactions: decrypt each reaction row with the server key (or its
@@ -16798,6 +19499,8 @@ if (expiresAt) {
         insertMessageChronologically(list, div, msg);
         list.scrollTop = list.scrollHeight;
     }
+    // Bounded history: never let one channel grow an unbounded row count.
+    _scheduleMessagePrune();
 }
 
 async function loadStickerPreview(container, stickerData) {
@@ -17021,6 +19724,15 @@ function setupMessageActions() {
             togglePinMessage(messageId, false);
         } else if (action === 'thread') {
             openThreadPanel(messageId, currentChannelId);
+        } else if (action === 'more') {
+            // Same menu the right-click opens, anchored under the button.
+            // The click must not reach the document: a document-level handler
+            // dismisses any open menu on click, and it would close this one in
+            // the same breath it was opened (the right-click path already
+            // stops propagation for the same reason).
+            e.stopPropagation();
+            var moreRect = btn.getBoundingClientRect();
+            openMessageContextMenu(msgDiv, moreRect.left, moreRect.bottom);
         }
     });
 
@@ -17060,38 +19772,175 @@ document.getElementById('message-list').addEventListener('click', function(e) {
     }
 });
 
+// ─── What may be selected ────────────────────────────────────────────────────
+// style.css marks the chrome `user-select: none`, but a list of selectors can
+// never be complete — new panels, rows and labels appear all the time — so this
+// is the catch-all: a selection gesture is refused unless it starts on
+// something that is meant to be selected. Those exceptions are the ones asked
+// for in as many words: form fields (you have to be able to select what you
+// typed), the values that exist to be copied (invite code, friend code,
+// identity key), and message text on a machine with a pointer — the very same
+// media query the CSS uses, evaluated live, so the two cannot disagree.
+//
+// `preventDefault()` on `selectstart` is the one hook that stops a mouse drag
+// and a keyboard selection alike, and it is safe to refuse: everything that
+// genuinely needs selecting is allowed below.
+// Every read-only piece of TEXT the app shows, as one selector: message bodies
+// (`selectstart` names the block the selection would live in — `.content` for a
+// message — not the `.text` inside it, so both are listed), a forwarded
+// message's body, the pinned-messages list, and the text viewers: the
+// full-screen text/code viewer, a message's own text preview, and a document
+// preview's extracted text, Word pages and PDF text layer.
+//
+// The chrome around that text — display names, timestamps, badges, avatars,
+// channel and server rows — is deliberately absent, and the CSS list plus this
+// catch-all are what keep it unselectable.
+var SELECTABLE_TEXT_SELECTOR = [
+    '.message .content',
+    '.message .text',
+    '.forwarded .content',
+    '.forwarded .text',
+    '.pins-item-text',
+    '.text-viewer-content',
+    '.text-preview',
+    '.doc-view-text',
+    '.doc-view-docx',
+    '.doc-view-pdf .textLayer',
+].join(', ');
+
+/**
+ * Whether this device is one that selects text: a machine with a FINE pointer
+ * somewhere (a mouse, a trackpad, a stylus).
+ *
+ * `(any-pointer: fine)`, not `(pointer: fine)`: the question is whether the
+ * device *has* a text cursor to place, and a touch-screen laptop — or a phone
+ * with a mouse attached — answers yes to that through `any-pointer` even when
+ * its primary pointer is the finger. A phone with nothing attached has no fine
+ * pointer at all, so message text stays unselectable there, which is the rule
+ * this whole function exists for.
+ *
+ * Read live from `matchMedia` (so a mouse plugged into an Android tablet is
+ * noticed on the next gesture) and mirrored onto `<html>` as `.select-text`,
+ * which is the single switch both this and the CSS read — the two cannot
+ * disagree about the same device.
+ */
+function selectionFinePointer() {
+    try {
+        return window.matchMedia('(any-pointer: fine)').matches;
+    } catch (_) {
+        return false;
+    }
+}
+
+// One answer for "does this device have a mouse/stylus?", used by the selection
+// rule above and by the double-click shortcuts in the rail: both are the
+// desktop half of an affordance whose touch half is a hold.
+window.hasFinePointer = selectionFinePointer;
+
+function applySelectionPointerClass() {
+    try {
+        document.documentElement.classList.toggle('select-text', selectionFinePointer());
+    } catch (_) {}
+}
+applySelectionPointerClass();
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applySelectionPointerClass);
+// A pointer can appear or go away while the app runs (a mouse plugged in, a
+// tablet undocked): re-answer then, not just at boot.
+(function watchSelectionPointer() {
+    try {
+        var mq = window.matchMedia('(any-pointer: fine)');
+        if (mq.addEventListener) mq.addEventListener('change', applySelectionPointerClass);
+        else if (mq.addListener) mq.addListener(applySelectionPointerClass);
+    } catch (_) {}
+})();
+
+/**
+ * The element a `selectstart` target belongs to.
+ *
+ * The event's `target` is **not** reliably an element. Chromium names the DIV
+ * the text lives in for a drag that runs one way and reports something without
+ * a `closest` (a text node, or the document) for the same drag running the
+ * other way — measured on a real message body. The guard used to hand whatever
+ * it got straight to `selectionAllowed`, whose first line is "`typeof
+ * target.closest !== 'function'` -> refuse", so a legitimate drag that started
+ * on message text selected nothing at all, while the same message selected fine
+ * when the drag began elsewhere in the line. That asymmetry is the "selection
+ * works sometimes" report.
+ *
+ * A text node is answered by its parent element, which is the element the
+ * selection would live in.
+ */
+function selectionElementFrom(node) {
+    if (!node) return null;
+    if (typeof node.closest === 'function') return node;
+    var parent = node.parentElement;
+    return parent && typeof parent.closest === 'function' ? parent : null;
+}
+
+/**
+ * Where the gesture that is running was **pressed**, remembered from the press
+ * itself: the fallback for a `selectstart` whose target resolves to no element
+ * at all (Chromium reports the document that way for a drag whose press landed
+ * just outside the text it then selects). The press is the honest answer to
+ * "did this gesture start on something selectable?" — and on a phone no press
+ * is ever remembered as selectable, so the touch rule is untouched.
+ */
+var selectionGestureTarget = null;
+document.addEventListener('pointerdown', function (e) {
+    selectionGestureTarget = e.target;
+}, true);
+
+function selectionAllowed(target) {
+    target = selectionElementFrom(target);
+    if (!target) return false;
+    if (target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) return true;
+    if (target.closest('.identity-key-display, .friend-code-display, .identity-key-box .key-value')) return true;
+    if (target.closest(SELECTABLE_TEXT_SELECTOR)) return selectionFinePointer();
+    return false;
+}
+
+document.addEventListener('selectstart', function (e) {
+    // Whichever of the two names an element: the event's own target, or the
+    // press that began the gesture (see `selectionElementFrom`).
+    if (!selectionAllowed(selectionElementFrom(e.target) || selectionGestureTarget)) e.preventDefault();
+});
+
 // Message Right-Click Context Menu
 
-document.getElementById('message-list').addEventListener('contextmenu', function(e) {
-
-    var msgDiv = e.target.closest('.message');
-
-    if (!msgDiv) return;
-
-    // Attachments / emojis / stickers / GIFs have their own menu (download +
-    // copy to clipboard). This handler stops propagation, so the media menu
-    // MUST be dispatched from here — a document-level listener never sees it.
-    if (handleMediaContextMenu(e)) {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-    }
-
-    e.preventDefault();
-
-    e.stopPropagation();
+/**
+ * Build and show one message's action menu at a point on screen.
+ *
+ * There is exactly ONE menu: the right-click handler and the ⋯ button on the
+ * message both come through here, so the two cannot drift apart — and a device
+ * with no right button (a phone, or a desktop trackpad) still reaches every
+ * action the context menu offers.
+ */
+function openMessageContextMenu(msgDiv, x, y) {
 
     var msgId = msgDiv.getAttribute('data-message-id');
 
-    var senderId = msgDiv.getAttribute('data-sender-id');
+    // `data-sender-id` is the HMAC'd sender hash; `data-sender-user-id` is the
+    // raw UUID. isOwn and the block call both need the raw id — comparing a
+    // hash to your own id is why Edit/Delete never appeared in this menu.
+    var senderId = msgDiv.getAttribute('data-sender-user-id') || msgDiv.getAttribute('data-sender-id');
 
-    var isOwn = senderId === (typeof myUserId !== 'undefined' ? myUserId : '');
+    var isOwn = senderId === signedInUserId();
 
     var msgText = '';
 
+    // The timestamp is not a sibling of the message text: it lives *inside*
+    // `.text` as a `.time-hover` span (and edits add an `.edited-label`), which
+    // is what positions it at the end of the line on hover. Reading
+    // `textContent` off the element therefore appended "14:32" (and "(edited)")
+    // to every copied message. Copy the element, drop the chrome, keep the words.
     var textEl = msgDiv.querySelector('.text');
 
-    if (textEl) msgText = textEl.textContent || '';
+    if (textEl) {
+        var textCopy = textEl.cloneNode(true);
+        var chrome = textCopy.querySelectorAll('.time-hover, .edited-label');
+        for (var ci = 0; ci < chrome.length; ci++) chrome[ci].remove();
+        msgText = (textCopy.textContent || '').trim();
+    }
 
     var items = [];
 
@@ -17151,7 +20000,7 @@ document.getElementById('message-list').addEventListener('contextmenu', function
     }});
 
     // Block/Unblock
-    if (senderId && senderId !== (typeof myUserId !== 'undefined' ? myUserId : '')) {
+    if (senderId && senderId !== signedInUserId()) {
         items.push('---');
         if (isUserBlocked(senderId)) {
             items.push({ label: 'Unblock User', icon: 'unlock', action: function() { unblockUser(senderId); }});
@@ -17162,9 +20011,32 @@ document.getElementById('message-list').addEventListener('contextmenu', function
 
     if (typeof window.showContextMenu === 'function') {
 
-        window.showContextMenu(e.clientX, e.clientY, items);
+        window.showContextMenu(x, y, items);
 
     }
+
+}
+
+document.getElementById('message-list').addEventListener('contextmenu', function(e) {
+
+    var msgDiv = e.target.closest('.message');
+
+    if (!msgDiv) return;
+
+    // Attachments / emojis / stickers / GIFs have their own menu (download +
+    // copy to clipboard). This handler stops propagation, so the media menu
+    // MUST be dispatched from here — a document-level listener never sees it.
+    if (handleMediaContextMenu(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+    }
+
+    e.preventDefault();
+
+    e.stopPropagation();
+
+    openMessageContextMenu(msgDiv, e.clientX, e.clientY);
 
 });
 
@@ -17502,7 +20374,7 @@ function handleReply(messageId, msgDiv) {
     };
     const replyBar = document.getElementById('reply-bar');
     if (replyBar) {
-        replyBar.innerHTML = 'Replying to <strong>@' + escapeHtml(username) + '</strong>: ' + escapeHtml(preview) + ' <button id="cancel-reply" style="margin-left:8px;background:none;border:none;color:#aaa;cursor:pointer">&#x2715;</button>';
+        replyBar.innerHTML = 'Replying to <strong>@' + escapeHtml(username) + '</strong>: ' + escapeHtml(preview) + ' <button class="u-1d3db62b" id="cancel-reply" >&#x2715;</button>';
         replyBar.style.display = 'flex';
         document.getElementById('cancel-reply')?.addEventListener('click', () => {
             pendingReply = null;
@@ -17549,8 +20421,8 @@ function handleEdit(messageId, msgDiv) {
     const btnRow = document.createElement('div');
     btnRow.className = 'edit-buttons';
     btnRow.style.cssText = 'display:flex;gap:8px;margin-top:6px';
-    btnRow.innerHTML = '<button class="edit-save-btn" style="background:#569cd6;color:#fff;border:none;padding:4px 12px;border-radius:4px;cursor:pointer">Save</button>' +
-        '<button class="edit-cancel-btn" style="background:#666;color:#fff;border:none;padding:4px 12px;border-radius:4px;cursor:pointer">Cancel</button>';
+    btnRow.innerHTML = '<button class="edit-save-btn u-a81f5077" >Save</button>' +
+        '<button class="edit-cancel-btn u-1433b212" >Cancel</button>';
 
     // Remove old text and actions
     const oldText = contentEl.querySelector('.text');
@@ -18011,10 +20883,10 @@ function showForwardAllModal() {
 async function loadAllForwardChannels() {
     const list = document.getElementById('forward-channel-list');
     if (!list) return;
-    list.innerHTML = '<div style="color:#888">Loading all servers...</div>';
+    list.innerHTML = '<div class="u-8b490eb6" >Loading all servers...</div>';
     try {
         if (!servers || servers.length === 0) {
-            list.innerHTML = '<div style="color:#888">No servers available</div>';
+            list.innerHTML = '<div class="u-8b490eb6" >No servers available</div>';
             return;
         }
         let html = '';
@@ -18039,9 +20911,9 @@ async function loadAllForwardChannels() {
             serverHtml += '</div>';
             if (channelCount > 0) html += serverHtml;
         }
-        list.innerHTML = html || '<div style="color:#888">No channels found</div>';
+        list.innerHTML = html || '<div class="u-8b490eb6" >No channels found</div>';
     } catch (e) {
-        list.innerHTML = '<div style="color:#888">Failed to load servers</div>';
+        list.innerHTML = '<div class="u-8b490eb6" >Failed to load servers</div>';
     }
     // Wire up search
     var searchInput = document.getElementById('forward-channel-search');
@@ -18651,7 +21523,7 @@ function refreshDmSidebarItem(userId) {
             // screen until the list happened to re-render.
             if (avatarEl) {
                 avatarEl.innerHTML = displayName.charAt(0).toUpperCase();
-                avatarEl.style.background = '';
+                avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db');
                 avatarEl.setAttribute('data-profile-pic-load', cacheKey);
             }
             // Trigger async fetch now that userDisplayNameCache has the key
@@ -18668,16 +21540,16 @@ function renderDmSidebar() {
     _dmDragPendingRerender = false;
     const container = document.getElementById('channel-list');
     let html = '<div class="dm-header">';
-    html += '<div class="identity-key-box" style="margin-bottom:10px">';
+    html += '<div class="identity-key-box u-761d3add" >';
     html += '<span class="key-value" id="my-friend-code">••••••••••••••••</span>';
     html += '<button class="key-action-btn" id="toggle-friend-code-btn" title="Show/Hide">' + icon('eye') + '</button>';
     html += '<button class="key-action-btn" id="copy-friend-code-btn" title="Copy">' + icon('copy') + '</button>';
     html += '<button class="key-action-btn" id="friend-qr-btn" title="Show QR Code">' + icon('camera') + '</button>';
     html += '<button class="key-action-btn" id="get-friend-code-btn" title="Get friend code from server">' + icon('lock') + '</button>';
-    html += '<button class="key-action-btn" id="regen-friend-code-btn" title="Generate new friend code" style="color:#ff9800;">' + icon('refresh') + '</button>';
+    html += '<button class="key-action-btn u-886a61a0" id="regen-friend-code-btn" title="Generate new friend code" >' + icon('refresh') + '</button>';
     html += '</div>';
-    html += '<div id="friend-code-status" class="friend-code-status" style="font-size:11px;color:#888;margin-top:4px;text-align:center;"></div>';
-    html += '<div id="friend-qr-container" class="qr-code-container" style="display:none;margin-top:10px;margin-bottom:10px;">';
+    html += '<div id="friend-code-status" class="friend-code-status u-01a658d0" ></div>';
+    html += '<div id="friend-qr-container" class="qr-code-container u-e1ff6bda" style="display:none">';
     html += '<div id="friend-qr-canvas" class="qr-code-canvas"></div>';
     html += '<p class="qr-warning">' + icon('warning') + ' This shows your friend code. Only show to trusted people.</p>';
     html += '<div class="qr-actions">';
@@ -18692,7 +21564,7 @@ function renderDmSidebar() {
     html += '<input type="text" class="dm-search" id="dm-search" placeholder="Search conversations..." autocomplete="off" spellcheck="false">';
     html += '<div class="channel-list dm-list" id="dm-list">';
     if (dmConversations.length === 0) {
-        html += '<div style="color:#666;padding:12px;font-size:13px">No conversations yet</div>';
+        html += '<div class="u-0c1eff4e" >No conversations yet</div>';
     } else {
         // Slot above the first conversation — the same in-between space the
         // server rail has, so a row can be dropped between two others instead of
@@ -18735,12 +21607,28 @@ function renderDmSidebar() {
                         preview = parsed.files.length + ' files';
                     } else if (parsed && parsed.type === 'file') {
                         preview = getFileIcon(parsed.mime_type) + ' ' + (parsed.filename || 'File');
+                    } else if (parsed && parsed.type === 'gif') {
+                        preview = 'GIF';
+                    } else if (parsed && parsed.type === 'sticker') {
+                        preview = 'Sticker';
+                    } else if (parsed && parsed.type === 'forward') {
+                        preview = 'Forwarded message';
+                    } else if (parsed && parsed.type === 'poll') {
+                        preview = 'Poll: ' + (parsed.question || '');
+                    } else if (parsed && typeof parsed.text === 'string') {
+                        // A plain message is JSON on the wire — `{"type":"text",
+                        // "text":"hello"}` — so the preview has to unwrap it.
+                        // Printing `decrypted` here showed the raw JSON in the DM
+                        // list instead of the message.
+                        preview = parsed.text;
                     } else {
                         preview = decrypted.substring(0, 40);
                     }
                 } catch (_) {
                     preview = decrypted.substring(0, 40);
                 }
+                // One line, no runs of whitespace: a preview is a single row.
+                preview = String(preview).replace(/\s+/g, ' ').trim().substring(0, 40);
             } catch (e) {
                 preview = '[encrypted]';
             }
@@ -18793,48 +21681,23 @@ function renderDmSidebar() {
     html += '</div>';
     container.innerHTML = html;
 
-    // Event delegation for DM items.
-    // A touch double-tap mirrors right-click: it opens the DM context menu.
-    // Detection is purely "is the previous tap's selection still waiting?": if a
-    // second tap lands on the same row before the 150 ms timer fires it becomes
-    // the context menu instead, so there is no separate window that can drift.
+    // Event delegation for DM items. No touch double-tap: holding the row still
+    // opens its context menu (the touch gesture below), so a tap is only ever a
+    // tap and selects immediately — no 150 ms delay before the DM opens.
     document.querySelectorAll('.dm-item[data-dm-id]').forEach(item => {
         item.addEventListener('click', (e) => {
             // The click synthesized on release of a long-press drag is not a tap.
             if (_dmDragJustEnded()) return;
             var dmId = item.dataset.dmId;
-            if (_dmTapActionTimer && dmId === _dmTapLastId) {
-                // Second tap before the pending selection fired → double tap.
-                clearTimeout(_dmTapActionTimer);
-                _dmTapActionTimer = null;
-                _dmTapLastId = null;
-                // Don't let this click bubble to the menu's outside-click handler.
-                e.stopPropagation();
-                var r = item.getBoundingClientRect();
-                showDmContextMenu(
-                    { clientX: e.clientX || (r.left + 24), clientY: e.clientY || (r.top + r.height / 2), preventDefault: function(){}, stopPropagation: function(){} },
-                    dmId, item.dataset.username || 'user'
-                );
-                return;
-            }
-            // First tap: wait 150 ms before acting so a second tap can be seen.
-            if (_dmTapActionTimer) clearTimeout(_dmTapActionTimer);
-            _dmTapLastId = dmId;
             var userId = item.dataset.userId;
             var username = item.dataset.username;
-            var isTrusted = e.isTrusted;
-            _dmTapActionTimer = setTimeout(function () {
-                _dmTapActionTimer = null;
-                _dmTapLastId = null;
-                if (isTrusted && window.VoiceManager && window.VoiceManager.exitVoiceChannelView) {
-                    try { window.VoiceManager.exitVoiceChannelView(); } catch (_) {}
-                }
-                selectDmChannel(dmId, userId, username, item);
-            }, _DM_DOUBLE_TAP_MS);
+            if (e.isTrusted && window.VoiceManager && window.VoiceManager.exitVoiceChannelView) {
+                try { window.VoiceManager.exitVoiceChannelView(); } catch (_) {}
+            }
+            selectDmChannel(dmId, userId, username, item);
         });
         // Right-click context menu for mute/unmute
         item.addEventListener('contextmenu', function (e) {
-            if (_dmDragTimerPending) return; // suppress during long-press
             e.preventDefault();
             e.stopPropagation();
             var dmId = item.dataset.dmId;
@@ -18844,7 +21707,6 @@ function renderDmSidebar() {
     });
     
     // DM drag-to-reorder
-    var _dmDragTimerPending = false; // true while any DM long-press timer is ticking
     document.querySelectorAll('.dm-item[data-dm-id]').forEach(function(el) {
         el.draggable = true;
         el.addEventListener('dragstart', function(e) {
@@ -18856,86 +21718,58 @@ function renderDmSidebar() {
         el.addEventListener('dragend', function() {
             endDmDrag();
         });
-        // Touch drag support for mobile — mirrors the server rail's
-        // setupTouchDragItem but targets DM gaps instead of server gaps.
+        // Touch gesture for mobile — the same hold-or-drag rule the rail uses
+        // (window.attachHoldGesture), targeting DM gaps instead of server gaps.
         (function () {
-            var LONG_PRESS_MS = 350;
-            var st = { timer: null, active: false, ghost: null, id: '', startX: 0, startY: 0, lastX: 0, lastY: 0 };
-            el.addEventListener('touchstart', function (e) {
-                var t = e.touches[0];
-                if (!t) return;
-                st.id = el.dataset.dmId || '';
-                if (!st.id) return;
-                el.draggable = false;
-                st.startX = st.lastX = t.clientX;
-                st.startY = st.lastY = t.clientY;
-                _dmDragTimerPending = true;
-                st.timer = setTimeout(function () {
-                    st.timer = null;
-                    _dmDragTimerPending = false;
-                    st.active = true;
+            var st = { ghost: null, id: '' };
+            window.attachHoldGesture(el, {
+                draggableEl: el,
+                admit: function () {
+                    st.id = el.dataset.dmId || '';
+                    return !!st.id;
+                },
+                onHold: function (x, y) {
+                    showDmContextMenu(window.touchMenuEvent(x, y), st.id, el.dataset.username || 'user');
+                },
+                onDragStart: function (x, y) {
                     _dmTouchDragActive = true;
                     el.classList.add('dragging');
                     beginDmDrag(el);
-                    st.ghost = makeTouchGhost(el, st.lastX, st.lastY);
-                    if (navigator.vibrate) navigator.vibrate(30);                }, LONG_PRESS_MS);
-            }, { passive: false });
-            // Suppress browser context menu during long-press on DM items
-            el.addEventListener('contextmenu', function (e) {
-                if (st.timer || st.active) { e.preventDefault(); }
-            });
-            el.addEventListener('touchmove', function (e) {
-                var t = e.touches[0];
-                if (t) { st.lastX = t.clientX; st.lastY = t.clientY; }
-
-                if (st.timer) {
-                    if (t && (Math.abs(t.clientX - st.startX) > 10 || Math.abs(t.clientY - st.startY) > 10)) {
-                        clearTimeout(st.timer); st.timer = null;
-                        _dmDragTimerPending = false;
+                    st.ghost = makeTouchGhost(el, x, y);
+                    if (window.boxBuzz) window.boxBuzz(30);
+                },
+                onDragMove: function (x, y) {
+                    moveTouchGhost(st.ghost, x, y);
+                    // Auto-scroll the DM list when dragging near its edges
+                    var dmList = document.getElementById('dm-list');
+                    if (dmList) {
+                        var rect = dmList.getBoundingClientRect();
+                        var EDGE = 44;
+                        var MAX = 18;
+                        if (y < rect.top + EDGE && y >= rect.top - 24) {
+                            var up = (rect.top + EDGE - y) / EDGE;
+                            dmList.scrollTop -= Math.ceil(Math.max(0, Math.min(1, up)) * MAX);
+                        } else if (y > rect.bottom - EDGE && y <= rect.bottom + 24) {
+                            var down = (y - (rect.bottom - EDGE)) / EDGE;
+                            dmList.scrollTop += Math.ceil(Math.max(0, Math.min(1, down)) * MAX);
+                        }
                     }
-                }
-                if (!st.active) return;
-                e.preventDefault();
-                moveTouchGhost(st.ghost, st.lastX, st.lastY);
-                // Auto-scroll the DM list when dragging near its edges
-                var dmList = document.getElementById('dm-list');
-                if (dmList) {
-                    var rect = dmList.getBoundingClientRect();
-                    var EDGE = 44;
-                    var MAX = 18;
-                    if (st.lastY < rect.top + EDGE && st.lastY >= rect.top - 24) {
-                        var up = (rect.top + EDGE - st.lastY) / EDGE;
-                        dmList.scrollTop -= Math.ceil(Math.max(0, Math.min(1, up)) * MAX);
-                    } else if (st.lastY > rect.bottom - EDGE && st.lastY <= rect.bottom + 24) {
-                        var down = (st.lastY - (rect.bottom - EDGE)) / EDGE;
-                        dmList.scrollTop += Math.ceil(Math.max(0, Math.min(1, down)) * MAX);
-                    }
-                }
-                var slot = dmSlotAtY(st.lastY);
-                clearDmDragIndicators(slot.gap);
-                if (slot.gap) slot.gap.classList.add('drop-active');
-            }, { passive: false });
-            el.addEventListener('touchend', function (e) {
-                el.draggable = true;
-                _dmDragTimerPending = false;
-                if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-                if (!st.active) { _dmTouchDragActive = false; return; }
-                st.active = false;
-                _dmTouchDragActive = false;
-                if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-                var t = e.changedTouches[0];
-                var afterDmId = t ? dmSlotAtY(t.clientY).afterDmId : '';
-                endDmDrag();
-                applyDmGapDrop(st.id, afterDmId);
-            });
-            el.addEventListener('touchcancel', function () {
-                el.draggable = true;
-                if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-                if (!st.active) { _dmTouchDragActive = false; return; }
-                st.active = false;
-                _dmTouchDragActive = false;
-                if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-                endDmDrag();
+                    var slot = dmSlotAtY(y);
+                    clearDmDragIndicators(slot.gap);
+                    if (slot.gap) slot.gap.classList.add('drop-active');
+                },
+                onDragEnd: function (x, y) {
+                    _dmTouchDragActive = false;
+                    if (st.ghost) { st.ghost.remove(); st.ghost = null; }
+                    var afterDmId = dmSlotAtY(y).afterDmId;
+                    endDmDrag();
+                    applyDmGapDrop(st.id, afterDmId);
+                },
+                onCancel: function () {
+                    _dmTouchDragActive = false;
+                    if (st.ghost) { st.ghost.remove(); st.ghost = null; }
+                    endDmDrag();
+                },
             });
         })();
     });
@@ -19513,7 +22347,7 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
         ackOpenConversationRead(dmChannelId, true);
     } catch (err) {
         console.error('Failed to load DM messages:', err);
-        list.innerHTML = '<div class="welcome" style="color:#f44336">Failed to load messages</div>';
+        list.innerHTML = '<div class="welcome u-3cbcede7" >Failed to load messages</div>';
     }
 }
 
@@ -19541,7 +22375,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     // session from before the key existed), fetch it now so the HMAC fallback
     // below can never silently fail. ensureHmacKey() returns instantly when the
     // key is already present, so this is a no-op in the common path.
-    var hmacKey = localStorage.getItem('e2e_hmac_key');
+    var hmacKey = cachedHmacKey();
     if (!hmacKey && myUserId) {
         hmacKey = await ensureHmacKey();
     }
@@ -19761,9 +22595,9 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     // Backfill the E2E search index for DM history we've just decrypted.
     // Polls index their question text so polls are searchable too.
     if (pollData) {
-        queueSearchIndex(null, currentDmChannelId, msg.id, JSON.stringify({ type: 'text', text: pollData.question || '' }));
+        queueSearchIndex(null, currentDmChannelId, msg.id, JSON.stringify({ type: 'text', text: pollData.question || '' }), msg);
     } else {
-        queueSearchIndex(null, currentDmChannelId, msg.id, textContent);
+        queueSearchIndex(null, currentDmChannelId, msg.id, textContent, msg);
     }
 
     // Disappearing message: server-enforced wall-clock expiry (see appendMessage).
@@ -19829,7 +22663,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         }
         // Render rich media preview for forwards that contain GIF/sticker/file
         if (forwardData.gif) {
-            contentHtml += '<div class="gif-message" style="margin-top:4px">' +
+            contentHtml += '<div class="gif-message u-96ad6099" >' +
                 '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
                 '</div>';
         } else if (forwardData.sticker) {
@@ -19843,7 +22677,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         if (gifData.text) contentHtml += '<div class="text">' + renderEmojiText(gifData.text) + '<span class="time-hover">' + time + '</span></div>';
         contentHtml += '<div class="gif-message">' +
             '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
-            '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif">⬇</button>' +
+            '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
             '</div>';
     } else if (stickerData) {
         if (stickerData.text) contentHtml += '<div class="text">' + renderEmojiText(stickerData.text) + '<span class="time-hover">' + time + '</span></div>';
@@ -19856,7 +22690,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         contentHtml += '<div class="text">' + highlightMentionsInHtml(renderEmojiText(textContent, extraEmojis)) + '<span class="time-hover">' + time + '</span></div>';
     } else if (msg.encrypted_content && !otherPublicKey) {
         const label = isOwn ? '[message sent]' : '[encrypted]';
-        contentHtml += '<div class="text" style="color:#888;font-style:italic">' + label + '</div>';
+        contentHtml += '<div class="text u-e3f045f8" >' + label + '</div>';
     }
 
     var isPinned = !!msg.pinned;
@@ -19867,6 +22701,10 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         '<button class="msg-action-btn" data-action="react" title="React">&#x1F642;</button>' +
         (isOwn ? '<button class="msg-action-btn" data-action="edit" title="Edit">&#x270E;</button>' : '') +
         (isOwn ? '<button class="msg-action-btn" data-action="delete" title="Delete">&#x2715;</button>' : '') +
+        // The way into the message menu that needs neither a hover nor a right
+        // button — the only control a phone can reach (see the touch rule in
+        // style.css), and a shortcut on a desktop trackpad.
+        '<button class="msg-action-btn" data-action="more" title="More" aria-label="More actions">&#x22EF;</button>' +
         '</div>';
 
     // E2E reactions: decrypt with the DM key; render the pill row.
@@ -20054,6 +22892,8 @@ div.querySelectorAll('.file-preview').forEach((container) => {
         insertMessageChronologically(list, div, msg);
         list.scrollTop = list.scrollHeight;
     }
+    // Bounded history: never let one channel grow an unbounded row count.
+    _scheduleMessagePrune();
 }
 
 async function sendDmMessage() {
@@ -20391,7 +23231,7 @@ function updateMemberListItem(userId) {
             var picUrl = getProfilePicUrl(cache.profile_picture_file_id, userId);
             if (picUrl) {
                 avatarEl.innerHTML = '<img src="' + picUrl + '" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">';
-                avatarEl.style.background = 'transparent';
+                avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
             } else if (!avatarEl.hasAttribute('data-profile-pic-load')) {
                 avatarEl.setAttribute('data-profile-pic-load', userId + ':' + cache.profile_picture_file_id);
             }
@@ -20409,7 +23249,7 @@ function updatePresenceDots() {
         if (!dot) {
             dot = document.createElement('div');
             dot.className = 'presence-dot';
-            avatar.style.position = 'relative';
+            avatar.style.position = '', avatar.classList.remove('u-072a0df7', 'u-d461c96d'), avatar.classList.add('u-d461c96d');
             avatar.appendChild(dot);
         }
         dot.className = 'presence-dot ' + (onlineUsers.has(uid) ? 'online' : 'offline');
@@ -20423,7 +23263,7 @@ function updatePresenceDots() {
         if (!dot) {
             dot = document.createElement('div');
             dot.className = 'presence-dot';
-            avatar.style.position = 'relative';
+            avatar.style.position = '', avatar.classList.remove('u-072a0df7', 'u-d461c96d'), avatar.classList.add('u-d461c96d');
             avatar.appendChild(dot);
         }
         dot.className = 'presence-dot ' + (onlineUsers.has(uid) ? 'online' : 'offline');
@@ -20435,7 +23275,7 @@ function updatePresenceDots() {
         if (!dot) {
             dot = document.createElement('div');
             dot.className = 'presence-dot';
-            profileAvatar.style.position = 'relative';
+            profileAvatar.style.position = '', profileAvatar.classList.remove('u-072a0df7', 'u-d461c96d'), profileAvatar.classList.add('u-d461c96d');
             profileAvatar.appendChild(dot);
         }
         dot.className = 'presence-dot ' + (onlineUsers.has(user.id) ? 'online' : 'offline');
@@ -20506,7 +23346,7 @@ async function leaveServer() {
             currentServerId = null;
             currentChannelId = null;
             document.getElementById('server-name').textContent = '';
-            document.getElementById('channel-list').innerHTML = '<div class="channel-item" style="color:#666;cursor:default">Select a server</div>';
+            document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Select a server</div>';
             document.getElementById('channel-name').textContent = 'Select a channel';
             document.getElementById('message-list').innerHTML = '<div class="welcome">' +
                 (data.server_deleted ? 'Server has been deleted' : 'Select a server and channel to start chatting') + '</div>';
@@ -20605,16 +23445,16 @@ async function loadServerSettings() {
 
 async function loadBannedUsers() {
     const list = document.getElementById('banned-users-list');
-    list.innerHTML = '<div style="color:#666;padding:10px">Loading...</div>';
+    list.innerHTML = '<div class="u-2f88915b" >Loading...</div>';
     try {
         const res = await authFetch(`/api/servers/${currentServerId}/bans`);
         if (!res.ok) {
-            list.innerHTML = '<div style="color:#666;padding:10px">Failed to load</div>';
+            list.innerHTML = '<div class="u-2f88915b" >Failed to load</div>';
             return;
         }
         const bans = await res.json();
         if (!Array.isArray(bans) || bans.length === 0) {
-            list.innerHTML = '<div style="color:#666;padding:10px">No banned users</div>';
+            list.innerHTML = '<div class="u-2f88915b" >No banned users</div>';
             return;
         }
         list.innerHTML = '';
@@ -20627,7 +23467,7 @@ async function loadBannedUsers() {
             list.appendChild(div);
         });
     } catch (err) {
-        list.innerHTML = '<div style="color:#f44336;padding:10px">Error loading bans</div>';
+        list.innerHTML = '<div class="u-3186868e" >Error loading bans</div>';
     }
 }
 
@@ -20842,7 +23682,7 @@ async function showInviteModal() {
                 inviteQrCanvas.innerHTML = qr.createSvgTag({ cellSize: 3, margin: 4, alt: 'Invite code QR code', title: 'Scan to join server' });
             } catch (e) {
                 console.error('QR generation failed:', e);
-                inviteQrCanvas.innerHTML = '<p style="color:#f44336">Failed to generate QR code</p>';
+                inviteQrCanvas.innerHTML = '<p class="u-3cbcede7" >Failed to generate QR code</p>';
             }
         };
     }
@@ -20871,10 +23711,11 @@ async function showInviteModal() {
                 ctx.fillStyle = '#ffffff';
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
                 ctx.drawImage(img, 0, 0);
-                const link = document.createElement('a');
-                link.download = 'e2e-chat-invite-code-qr.png';
-                link.href = canvas.toDataURL('image/png');
-                link.click();
+                // A data:-URL anchor is dropped inside the shells, so hand the
+                // PNG to the native save bridge (plain browsers download it).
+                canvas.toBlob(function (pngBlob) {
+                    if (pngBlob) triggerBlobDownload(pngBlob, 'e2e-chat-invite-code-qr.png');
+                }, 'image/png');
             };
             img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svgData)));
         };
@@ -20971,7 +23812,7 @@ async function loadMyFriendCode() {
         myFriendCode = localStorage.getItem('e2e_friend_code') || '';
         // If missing locally, try auto-recovery with stored password
         if (!myFriendCode) {
-            if (statusEl) { statusEl.textContent = '⏳ Fetching from server...'; statusEl.style.color = '#888'; }
+            if (statusEl) { statusEl.textContent = '⏳ Fetching from server...'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-8b490eb6'); }
             // Attempt to recover from server using stored encrypted password
             try {
                 var pw = loadDecryptedPassword();
@@ -20979,17 +23820,17 @@ async function loadMyFriendCode() {
                     await handleFriendCodeRecover(pw);
                     // If recovery succeeded, myFriendCode is now set
                     if (myFriendCode) {
-                        if (statusEl) { statusEl.textContent = ''; statusEl.style.color = '#888'; }
+                        if (statusEl) { statusEl.textContent = ''; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-8b490eb6'); }
                     }
                 }
             } catch (_) {}
             // If still missing after recovery attempt, show the password modal
             if (!myFriendCode && statusEl) {
                 statusEl.textContent = '🔑 Friend code not available — use password to recover';
-                statusEl.style.color = '#ff9800';
+                statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-0857ace5');
             }
         } else {
-            if (statusEl) { statusEl.textContent = ''; statusEl.style.color = '#888'; }
+            if (statusEl) { statusEl.textContent = ''; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-8b490eb6'); }
         }
         const el = document.getElementById('my-friend-code');
         if (el) {
@@ -21033,7 +23874,7 @@ async function loadMyFriendCode() {
                         friendQrCanvas.innerHTML = qr.createSvgTag({ cellSize: 3, margin: 4, alt: 'Friend code QR code', title: 'Scan to add as friend' });
                     } catch (e) {
                         console.error('QR generation failed:', e);
-                        friendQrCanvas.innerHTML = '<p style="color:#f44336">Failed to generate QR code</p>';
+                        friendQrCanvas.innerHTML = '<p class="u-3cbcede7" >Failed to generate QR code</p>';
                     }
                 };
             }
@@ -21060,10 +23901,9 @@ async function loadMyFriendCode() {
                         ctx.fillStyle = '#ffffff';
                         ctx.fillRect(0, 0, canvas.width, canvas.height);
                         ctx.drawImage(img, 0, 0);
-                        const link = document.createElement('a');
-                        link.download = 'e2e-chat-friend-code-qr.png';
-                        link.href = canvas.toDataURL('image/png');
-                        link.click();
+                        canvas.toBlob(function (pngBlob) {
+                            if (pngBlob) triggerBlobDownload(pngBlob, 'e2e-chat-friend-code-qr.png');
+                        }, 'image/png');
                     };
                     img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svgData)));
                 };
@@ -21178,24 +24018,24 @@ async function handleFriendCodeRecover(storedPw) {
     
     // Show loading state
     var recoverStatusEl = document.getElementById('friend-code-status');
-    if (recoverStatusEl) { recoverStatusEl.textContent = '⏳ Fetching friend code from server...'; recoverStatusEl.style.color = '#888'; }
+    if (recoverStatusEl) { recoverStatusEl.textContent = '⏳ Fetching friend code from server...'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-8b490eb6'); }
     try {
         const res = await authFetch('/api/friend-code');
         if (!res.ok) {
             const err = await res.json();
-            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ ' + (err.error || 'Failed to fetch'); recoverStatusEl.style.color = '#f44336'; setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
+            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ ' + (err.error || 'Failed to fetch'); recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = err.error || 'Failed to fetch friend code from server.'; errorEl.style.display = 'block'; }
             return;
         }
         const data = await res.json();
         if (recoverStatusEl) { recoverStatusEl.textContent = '⏳ Decrypting...'; }
         if (!data.encrypted_friend_code || !data.salt || !data.nonce) {
-            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ No encrypted code on server'; recoverStatusEl.style.color = '#ff9800'; setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
+            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ No encrypted code on server'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-0857ace5'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'No encrypted friend code stored on the server. Use "Generate New" to create one.'; errorEl.style.display = 'block'; }
             return;
         }
         if (typeof E2ECrypto === 'undefined' || !E2ECrypto.decryptWithPassword) {
-            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Crypto module missing'; recoverStatusEl.style.color = '#f44336'; setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
+            if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Crypto module missing'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Crypto module not loaded. Please refresh the page.'; errorEl.style.display = 'block'; }
             return;
         }
@@ -21206,7 +24046,7 @@ async function handleFriendCodeRecover(storedPw) {
             return;
         }
         // Update status indicator
-        if (recoverStatusEl) { recoverStatusEl.textContent = '✅ Recovered from server'; recoverStatusEl.style.color = '#4caf50'; setTimeout(function() { recoverStatusEl.textContent = ''; }, 3000); }
+        if (recoverStatusEl) { recoverStatusEl.textContent = '✅ Recovered from server'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-a1b79af8'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 3000); }
         
         // Success — store and update UI
         myFriendCode = decrypted;
@@ -21227,7 +24067,7 @@ async function handleFriendCodeRecover(storedPw) {
             setTimeout(function () { fcModal.style.display = 'none'; }, 2000);
         }
     } catch (e) {
-        if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Failed to fetch friend code'; recoverStatusEl.style.color = '#f44336'; setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
+        if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Failed to fetch friend code'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
         if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; errorEl.style.display = 'block'; }
         if (!errorEl) { alert('Network error. Is the server running?'); }
     }
@@ -21248,24 +24088,24 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         }
         
         var statusEl = document.getElementById('friend-code-status');
-        if (statusEl) { statusEl.textContent = '⏳ Fetching key backup from server...'; statusEl.style.color = '#888'; }
+        if (statusEl) { statusEl.textContent = '⏳ Fetching key backup from server...'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-8b490eb6'); }
         
         const res = await authFetch('/api/key-blob');
         if (!res.ok) {
-            if (statusEl) { statusEl.textContent = '❌ Failed to fetch key backup'; statusEl.style.color = '#f44336'; setTimeout(function() { statusEl.textContent = ''; }, 4000); }
+            if (statusEl) { statusEl.textContent = '❌ Failed to fetch key backup'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Failed to fetch key backup from server.'; errorEl.style.display = 'block'; }
             return false;
         }
         
         const blobData = await res.json();
         if (!blobData.encrypted_blob || !blobData.salt || !blobData.nonce) {
-            if (statusEl) { statusEl.textContent = '❌ No key backup on server'; statusEl.style.color = '#ff9800'; setTimeout(function() { statusEl.textContent = ''; }, 4000); }
+            if (statusEl) { statusEl.textContent = '❌ No key backup on server'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-0857ace5'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'No key backup found on the server. You may need to log in again.'; errorEl.style.display = 'block'; }
             return false;
         }
         
         if (typeof E2ECrypto === 'undefined' || !E2ECrypto.decryptKeyBundle) {
-            if (statusEl) { statusEl.textContent = '❌ Crypto module missing'; statusEl.style.color = '#f44336'; setTimeout(function() { statusEl.textContent = ''; }, 4000); }
+            if (statusEl) { statusEl.textContent = '❌ Crypto module missing'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
             return false;
         }
         
@@ -21273,7 +24113,7 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         
         const bundle = E2ECrypto.decryptKeyBundle(blobData.encrypted_blob, password, blobData.salt, blobData.nonce);
         if (!bundle) {
-            if (statusEl) { statusEl.textContent = '❌ Wrong password'; statusEl.style.color = '#f44336'; setTimeout(function() { statusEl.textContent = ''; }, 4000); }
+            if (statusEl) { statusEl.textContent = '❌ Wrong password'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Wrong password. Cannot decrypt key backup.'; errorEl.style.display = 'block'; }
             return false;
         }
@@ -21290,6 +24130,14 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         // password-derived key (not the pre-rekey fallback key). Otherwise
         // saveKeyBlobToServer() reads it via secure-storage and silently fails.
         storeEncryptedPassword(password);
+
+        // 5.6: seal the re-keyed storage key into the vault and delete the
+        // password blob again — the plan's rule is that the two never sit side
+        // by side, and this recovery is the one flow that legitimately has to
+        // recreate it (the user typed the password a moment ago).
+        if (window._kvMigrate) {
+            Promise.resolve(window._kvMigrate(password)).catch(function () {});
+        }
         
         // Also set myFriendCode if the bundle had one
         if (bundle['e2e_friend_code']) {
@@ -21300,7 +24148,7 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         // keys (e.g. server keys for servers joined after the last blob save).
         saveKeyBlobToServer();
         
-        if (statusEl) { statusEl.textContent = '✅ Keys recovered!'; statusEl.style.color = '#4caf50'; setTimeout(function() { statusEl.textContent = ''; }, 3000); }
+        if (statusEl) { statusEl.textContent = '✅ Keys recovered!'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-a1b79af8'); setTimeout(function() { statusEl.textContent = ''; }, 3000); }
         
         return true;
     } catch (e) {
@@ -21358,21 +24206,21 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
     if (errorEl) errorEl.style.display = 'none';
     if (successEl) successEl.style.display = 'none';
     // Show loading state
-    if (regenStatusEl) { regenStatusEl.textContent = '⏳ Generating new friend code...'; regenStatusEl.style.color = '#888'; }
+    if (regenStatusEl) { regenStatusEl.textContent = '⏳ Generating new friend code...'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-8b490eb6'); }
     try {
         // Generate a new friend code client-side
         var newCode = generateCode(16);
         if (regenStatusEl) { regenStatusEl.textContent = '⏳ Encrypting...'; }
         // Encrypt it with the password (same as key escrow encryption)
         if (typeof E2ECrypto === 'undefined' || !E2ECrypto.encryptWithPassword) {
-            if (regenStatusEl) { regenStatusEl.textContent = '❌ Crypto module missing'; regenStatusEl.style.color = '#f44336'; setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
+            if (regenStatusEl) { regenStatusEl.textContent = '❌ Crypto module missing'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Crypto module not loaded. Please refresh the page.'; errorEl.style.display = 'block'; }
             if (!errorEl) { alert('Crypto module not loaded. Please refresh the page.'); }
             return;
         }
         var encrypted = E2ECrypto.encryptWithPassword(newCode, rawPw);
         if (!encrypted || !encrypted.encrypted_private_key || !encrypted.salt || !encrypted.nonce) {
-            if (regenStatusEl) { regenStatusEl.textContent = '❌ Encryption failed'; regenStatusEl.style.color = '#f44336'; setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
+            if (regenStatusEl) { regenStatusEl.textContent = '❌ Encryption failed'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Encryption failed. Please try again.'; errorEl.style.display = 'block'; }
             if (!errorEl) { alert('Encryption failed. Please try again.'); }
             return;
@@ -21394,12 +24242,12 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
         });
         const data = await res.json();
         if (!res.ok) {
-            if (regenStatusEl) { regenStatusEl.textContent = '❌ ' + (data.error || 'Server rejected'); regenStatusEl.style.color = '#f44336'; setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
+            if (regenStatusEl) { regenStatusEl.textContent = '❌ ' + (data.error || 'Server rejected'); regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = data.error || 'Failed to regenerate friend code. Wrong password?'; errorEl.style.display = 'block'; }
             if (!errorEl) { alert(data.error || 'Failed to regenerate friend code.'); }
             return;
         }
-        if (regenStatusEl) { regenStatusEl.textContent = '✅ New code generated!'; regenStatusEl.style.color = '#4caf50'; setTimeout(function() { regenStatusEl.textContent = ''; }, 3000); }
+        if (regenStatusEl) { regenStatusEl.textContent = '✅ New code generated!'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-a1b79af8'); setTimeout(function() { regenStatusEl.textContent = ''; }, 3000); }
         // Success — store and update UI
         myFriendCode = newCode;
         localStorage.setItem('e2e_friend_code', myFriendCode);
@@ -21441,7 +24289,7 @@ async function friendRequestsDisabledToggleChanged() {
     if (!toggle) return;
     try {
         // Compute HMAC(hmac_key, user_id + ":fr_disabled:" + "1"/"0")
-        var hmacKey = localStorage.getItem('e2e_hmac_key');
+        var hmacKey = await ensureHmacKey();
         if (!hmacKey) {
             alert('HMAC key not available');
             toggle.checked = !toggle.checked;
@@ -21487,6 +24335,9 @@ async function loadFriendRequestBadge() {
 }
 
 function updateDmStripBadge() {
+    // 4.6: DM unread feeds the tray too (this runs even when the strip badge
+    // itself is not in the DOM, which is why it comes before the guard).
+    updateBoxTrayState();
     const badge = document.getElementById('dm-strip-badge');
     if (!badge) return;
     const hasNotifications = Object.keys(unreadDms).length > 0 || pendingFriendRequests > 0;
@@ -21533,7 +24384,7 @@ async function loadFriendRequests() {
         cachedFriendRequests = [];
     }
     if (!Array.isArray(cachedFriendRequests) || cachedFriendRequests.length === 0) {
-        list.innerHTML = '<div style="color:#666;padding:16px;text-align:center">No incoming friend requests</div>';
+        list.innerHTML = '<div class="u-a93c3eb9" >No incoming friend requests</div>';
         return;
     }
     let html = '';
@@ -22025,7 +24876,7 @@ function updateExistingMessageStyles(userId) {
                 avatarEl.setAttribute('data-profile-pic', cacheKey);
                 avatarEl.removeAttribute('data-profile-pic-load');
                 avatarEl.innerHTML = '<img class="avatar-img" src="' + existingPic + '" alt="" data-profile-pic="' + cacheKey + '">';
-                avatarEl.style.background = 'transparent'; // hide accent color behind rounded image edges
+                avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe'); // hide accent color behind rounded image edges
             } else {
                 // Set up async loading
                 avatarEl.setAttribute('data-profile-pic-load', cacheKey);
@@ -22192,6 +25043,9 @@ async function loadClientConfig() {
             const cfg = await res.json();
             if (cfg.max_file_size_bytes > 0) _maxFileSizeBytes = cfg.max_file_size_bytes;
             if (cfg.max_file_size_mb > 0) _maxFileSizeMb = cfg.max_file_size_mb;
+            // Icon packs are capped server-side (Runtime Limits); publish the
+            // server's number so icon-packs.js checks the same value.
+            if (cfg.icon_slot_max_bytes > 0) window._iconSlotMaxBytes = cfg.icon_slot_max_bytes;
         }
     } catch (_) {}
 }
@@ -22222,6 +25076,59 @@ function isTextFile(filename, mime) {
     const ext = filename.split('.').pop().toLowerCase();
     const textExts = ['txt','js','ts','jsx','tsx','py','cpp','c','h','hpp','java','rs','go','sh','sql','html','htm','css','json','xml','rb','php','swift','kt','cs','lua','pl','r','m','mm','yaml','yml','toml','ini','cfg','conf','inf','reg','bat','cmd','vbs','ps1','md','mdx','log','env','svg','dockerfile','makefile'];
     return textExts.includes(ext);
+}
+
+// ─── Editable-as-text file types ────────────────────────────────────────────
+// One list, so the upload Edit button, the upload quick-action row and the
+// per-type mime mapping can never disagree about what opens in the text editor.
+// Deliberately separate from `isTextFile` above: that one also drives message
+// rendering, where CSV/TSV must stay a table preview (doc-preview.js), and a
+// wider list there would silently replace the table with raw text.
+const EDITABLE_TEXT_EXTS = [
+    // Plain text / notes
+    'txt', 'text', 'log', 'md', 'markdown', 'mdx', 'rst', 'adoc', 'nfo', 'readme', 'license',
+    // Data / config
+    'json', 'json5', 'jsonc', 'ndjson', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf',
+    'config', 'env', 'properties', 'csv', 'tsv', 'xml', 'plist', 'lock', 'editorconfig', 'gitignore',
+    'gitattributes', 'npmrc', 'nvmrc', 'babelrc', 'eslintrc', 'prettierrc',
+    // Web
+    'html', 'htm', 'xhtml', 'css', 'scss', 'sass', 'less', 'svg', 'jsx', 'tsx', 'vue', 'svelte', 'astro',
+    // Code
+    'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'py', 'pyw', 'rb', 'php', 'java', 'kt', 'kts', 'scala',
+    'groovy', 'gradle', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'cs', 'go', 'rs', 'swift', 'm', 'mm',
+    'dart', 'lua', 'pl', 'pm', 'r', 'jl', 'ex', 'exs', 'erl', 'hrl', 'hs', 'clj', 'cljs', 'fs', 'fsx', 'vb',
+    'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'psd1', 'vbs', 'sql', 'graphql', 'gql',
+    'proto', 'thrift', 'asm', 's', 'diff', 'patch', 'tex', 'bib', 'srt', 'vtt', 'ass',
+    // Extensionless build files (matched by their whole name's last segment)
+    'dockerfile', 'makefile', 'rakefile', 'gemfile', 'procfile',
+];
+const _EDITABLE_TEXT_SET = new Set(EDITABLE_TEXT_EXTS);
+
+/**
+ * Can this upload be opened in the text editor?
+ *
+ * True for anything the browser calls text (`text/*`) and for the extension
+ * list above — including the data formats (csv/tsv/json/yaml/…) and the
+ * extensionless build files (Dockerfile, Makefile). Images/video/audio/PDF
+ * are handled by their own editors and never reach here.
+ */
+function isEditableTextFile(filename, mime) {
+    if (mime && mime.indexOf('text/') === 0) return true;
+    if (mime === 'application/json' || mime === 'application/javascript' ||
+        mime === 'application/xml' || mime === 'application/x-sh' ||
+        mime === 'application/x-yaml' || mime === 'application/toml' ||
+        mime === 'application/sql' || mime === 'image/svg+xml') return true;
+    if (!filename) return false;
+    if (filename.toLowerCase() === 'makefile' || filename.toLowerCase() === 'dockerfile') return true;
+    var ext = filename.split('.').pop().toLowerCase();
+    return _EDITABLE_TEXT_SET.has(ext);
+}
+
+// Workbooks the grid editor opens (xls/xlsx/ods). DocPreview already owns
+// "is this a document, and which kind" for the viewer, so editing follows it
+// exactly — one definition of "spreadsheet" shared by preview and edit.
+function isSheetFile(filename, mime) {
+    return !!(window.DocPreview && DocPreview.getDocType(filename, mime) === 'xlsx');
 }
 
 function isMarkdownFile(filename, mime) {
@@ -22363,27 +25270,28 @@ function highlightBatch(text, c) {
     const lines = text.split('\n');
     const out = [];
     const KW = /\b(echo|set|setlocal|endlocal|if|else|else if|for|in|do|goto|call|shift|exit|\/b|pause|cls|cd|chdir|mkdir|md|rmdir|rd|copy|move|del|erase|ren|rename|type|find|findstr|more|sort|title|color|mode|prompt|pushd|popd|start|choice|errorlevel|defined|not|exist|equ|neq|lss|leq|gtr|geq|ver|date|time|dir|attrib|fc|comp|xcopy|robocopy|tree)\b/gi;
+    const store = [];
     for (const raw of lines) {
         let line = raw;
         // rem / :: comments (to end of line)
-        line = line.replace(/^(\s*)(::.*|rem\b.*)$/i, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
+        line = hlPass(line, store, /^(\s*)(::.*|rem\b.*)$/i, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
         // labels :name
-        line = line.replace(/^(:[A-Za-z_][\w]*)/, '<span style="color:' + (c.label || c.tag) + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, /^(:[A-Za-z_][\w]*)/, '<span style="color:' + (c.label || c.tag) + ';font-weight:bold">$1</span>');
         // %var% and !var! variables
-        line = line.replace(/(%[A-Za-z_][\w]*%|![A-Za-z_][\w]*!)/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
+        line = hlPass(line, store, /(%[A-Za-z_][\w]*%|![A-Za-z_][\w]*!)/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // keywords
-        line = line.replace(KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
         // flags /switches
-        line = line.replace(/(\/[A-Za-z][\w:]*)/g, '<span style="color:' + (c.flag || c.attr) + '">$1</span>');
+        line = hlPass(line, store, /(\/[A-Za-z][\w:]*)/g, '<span style="color:' + (c.flag || c.attr) + '">$1</span>');
         // operators: && || | > >> < ( )
-        line = line.replace(/(&amp;&amp;|\|\||&gt;&gt;|&lt;&lt;|&gt;|&lt;|\||[\(\)])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
+        line = hlPass(line, store, /(&amp;&amp;|\|\||&gt;&gt;|&lt;&lt;|&gt;|&lt;|\||[\(\)])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightVbScript(text, c) {
@@ -22391,119 +25299,125 @@ function highlightVbScript(text, c) {
     const out = [];
     const KW = /\b(Option|Explicit|Dim|Set|Const|If|Then|Else|ElseIf|End|For|Each|Next|While|Wend|Do|Loop|Until|Select|Case|Function|Sub|Call|Exit|On|Error|Resume|True|False|Nothing|Null|Empty|And|Or|Not|Mod|Is|With|Class|Property|Get|Let|ByRef|ByVal|Public|Private|Static|ReDim|Preserve)\b/gi;
     const BUILTIN = /\b(WScript|MsgBox|InputBox|CreateObject|GetObject|Err|Date|Time|Now|Len|Left|Right|Mid|UCase|LCase|Trim|Replace|InStr|InStrRev|Split|Join|Array|IsArray|IsDate|IsEmpty|IsNull|IsNumeric|IsObject|TypeName|CStr|CInt|CLng|CDbl|CBool|CDate|Rnd|Randomize|Abs|Int|Fix|Sgn|Sqr|Round|FormatNumber|FormatDateTime|Hex|Oct|Asc|Chr|FileSystemObject|Scripting|Dictionary)\b/gi;
+    const store = [];
     for (const raw of lines) {
         let line = raw;
         // ' comments (to end of line)
-        line = line.replace(/(&#39;.*|'.*)$/, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+        line = hlPass(line, store, /(&#39;.*|'.*)$/, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // builtins (function-like objects/methods)
-        line = line.replace(BUILTIN, '<span style="color:' + (c.builtin || c.function) + '">$1</span>');
+        line = hlPass(line, store, BUILTIN, '<span style="color:' + (c.builtin || c.function) + '">$1</span>');
         // keywords
-        line = line.replace(KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
         // operators
-        line = line.replace(/(&lt;=|&gt;=|&lt;&gt;|&lt;|&gt;|[+\-*/\\^&=])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
+        line = hlPass(line, store, /(&lt;=|&gt;=|&lt;&gt;|&lt;|&gt;|[+\-*/\\^&=])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightPowershell(text, c) {
     // Process in one pass so strings/here-strings/comments aren't re-tokenized.
+    const store = [];
     let result = text;
     // Block comments <# ... #>
-    result = result.replace(/(&lt;#[\s\S]*?#&gt;)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+    result = hlPass(result, store, /(&lt;#[\s\S]*?#&gt;)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
     const lines = result.split('\n');
     const out = [];
     const KW = /\b(function|param|if|else|elseif|for|foreach|while|do|until|switch|case|default|break|continue|return|try|catch|finally|throw|new|class|enum|in|begin|process|end|filter|workflow|trap|exit|using|module|import|export|from|static|this|base|true|false|null)\b/gi;
     for (const raw of lines) {
         let line = raw;
         // line comments # (only when not inside a string — handled by string pass below)
-        line = line.replace(/(#[^"']*)$/, function (m) {
-            if (/<span/.test(m)) return m;
+        line = hlPass(line, store, /(#[^"']*)$/, function (m) {
             return '<span style="color:' + c.comment + ';font-style:italic">' + m + '</span>';
         });
         // here-strings @"..."@ / @'...'@
-        line = line.replace(/(@&quot;[\s\S]*?&quot;@|@"[\s\S]*?"@|@&#39;[\s\S]*?&#39;@|@'[\s\S]*?'@)/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(@&quot;[\s\S]*?&quot;@|@"[\s\S]*?"@|@&#39;[\s\S]*?&#39;@|@'[\s\S]*?'@)/g, '<span style="color:' + c.string + '">$1</span>');
         // strings with backtick escapes
-        line = line.replace(/(`(?:[^`\\]|\\.)*`|&quot;(?:[^&]|&quot;)*?&quot;|"(?:[^"\\]|\\.)*"|'[^']*')/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(`(?:[^`\\]|\\.)*`|&quot;(?:[^&]|&quot;)*?&quot;|"(?:[^"\\]|\\.)*"|'[^']*')/g, '<span style="color:' + c.string + '">$1</span>');
         // $variables and ${...}
-        line = line.replace(/(\$\{[^}]*\}|\$[A-Za-z_][\w]*(?:::[A-Za-z_][\w]*)?)/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
+        line = hlPass(line, store, /(\$\{[^}]*\}|\$[A-Za-z_][\w]*(?:::[A-Za-z_][\w]*)?)/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
         // [types] and ::static members
-        line = line.replace(/(\[[A-Za-z_][\w.]*\])/g, '<span style="color:' + (c.type || c.tag) + '">$1</span>');
+        line = hlPass(line, store, /(\[[A-Za-z_][\w.]*\])/g, '<span style="color:' + (c.type || c.tag) + '">$1</span>');
         // cmdlets Verb-Noun
-        line = line.replace(/\b([A-Z][a-zA-Z]+-[A-Z][a-zA-Z]+)\b/g, '<span style="color:' + (c.function || c.constant) + '">$1</span>');
+        line = hlPass(line, store, /\b([A-Z][a-zA-Z]+-[A-Z][a-zA-Z]+)\b/g, '<span style="color:' + (c.function || c.constant) + '">$1</span>');
         // -flags / -parameters
-        line = line.replace(/(-[A-Za-z][\w]*)/g, '<span style="color:' + (c.flag || c.attr) + '">$1</span>');
+        line = hlPass(line, store, /(-[A-Za-z][\w]*)/g, '<span style="color:' + (c.flag || c.attr) + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*(?:[eE][+-]?\d+)?)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*(?:[eE][+-]?\d+)?)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // keywords
-        line = line.replace(KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, KW, '<span style="color:' + c.keyword + ';font-weight:bold">$1</span>');
         // operators & comparison operators
-        line = line.replace(/\b(-eq|-ne|-gt|-lt|-ge|-le|-like|-notlike|-match|-notmatch|-contains|-notcontains|-and|-or|-not|-band|-bor|-bxor|-shl|-shr)\b/gi, '<span style="color:' + (c.operator || c.keyword) + '">$1</span>');
-        line = line.replace(/(&lt;=|&gt;=|&lt;|&gt;|[+\-*/%=!])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
+        line = hlPass(line, store, /\b(-eq|-ne|-gt|-lt|-ge|-le|-like|-notlike|-match|-notmatch|-contains|-notcontains|-and|-or|-not|-band|-bor|-bxor|-shl|-shr)\b/gi, '<span style="color:' + (c.operator || c.keyword) + '">$1</span>');
+        line = hlPass(line, store, /(&lt;=|&gt;=|&lt;|&gt;|[+\-*/%=!])/g, '<span style="color:' + (c.operator || c.punctuation) + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightIni(text, c) {
     const lines = text.split('\n');
     const out = [];
+    const store = [];
     for (const raw of lines) {
         let line = raw;
         // ; and # comments
-        line = line.replace(/^(\s*)([;#].*)$/, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
+        line = hlPass(line, store, /^(\s*)([;#].*)$/, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
         // [sections]
-        line = line.replace(/^(\s*\[[^\]]*\])/, '<span style="color:' + (c.section || c.tag) + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, /^(\s*\[[^\]]*\])/, '<span style="color:' + (c.section || c.tag) + ';font-weight:bold">$1</span>');
         // key = value / key: value
-        line = line.replace(/^([A-Za-z0-9_@%+\-.\/\\]+)(\s*[:=]\s*)/, '<span style="color:' + c.key + '">$1</span>$2');
+        line = hlPass(line, store, /^([A-Za-z0-9_@%+\-.\/\\]+)(\s*[:=]\s*)/, '<span style="color:' + c.key + '">$1</span>$2');
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?"|'.*?')/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?"|'.*?')/g, '<span style="color:' + c.string + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // booleans
-        line = line.replace(/\b(true|false|yes|no|on|off|enabled|disabled)\b/gi, '<span style="color:' + (c.boolean || c.constant) + '">$1</span>');
+        line = hlPass(line, store, /\b(true|false|yes|no|on|off|enabled|disabled)\b/gi, '<span style="color:' + (c.boolean || c.constant) + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightRegistry(text, c) {
     const lines = text.split('\n');
     const out = [];
+    const store = [];
     for (const raw of lines) {
         let line = raw;
         // ; comments
-        line = line.replace(/^(\s*)(;.*)$/, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
+        line = hlPass(line, store, /^(\s*)(;.*)$/, '$1<span style="color:' + c.comment + ';font-style:italic">$2</span>');
         // [HKEY_...] sections
-        line = line.replace(/^(\s*\[[^\]]*\])/, '<span style="color:' + (c.section || c.tag) + ';font-weight:bold">$1</span>');
+        line = hlPass(line, store, /^(\s*\[[^\]]*\])/, '<span style="color:' + (c.section || c.tag) + ';font-weight:bold">$1</span>');
         // "value name" = data
-        line = line.replace(/^("[^"]*")(\s*=)/, '<span style="color:' + c.key + '">$1</span>$2');
+        line = hlPass(line, store, /^("[^"]*")(\s*=)/, '<span style="color:' + c.key + '">$1</span>$2');
         // data types dword:/hex:/qword:/binary:/sz:
-        line = line.replace(/\b(dword|hex|qword|binary|sz|expand)\s*:/gi, '<span style="color:' + (c.type || c.constant) + ';font-weight:bold">$1</span>:');
-        // hex numbers
-        line = line.replace(/\b(?:0x)?[0-9a-fA-F]{2}(?:,[0-9a-fA-F]{2})*\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(dword|hex|qword|binary|sz|expand)\s*:/gi, '<span style="color:' + (c.type || c.constant) + ';font-weight:bold">$1</span>:');
+        // hex numbers — the capture group is new: without one the `$1` below had
+        // nothing to expand to, so every hex byte in a .reg file was replaced by
+        // the literal text "$1".
+        line = hlPass(line, store, /\b((?:0x)?[0-9a-fA-F]{2}(?:,[0-9a-fA-F]{2})*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
         // plain numbers
-        line = line.replace(/\b(\d+)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+)\b/g, '<span style="color:' + c.number + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightLog(text, c) {
     const lines = text.split('\n');
     const out = [];
+    const store = [];
     for (const raw of lines) {
         let line = raw;
         // ISO timestamps 2026-07-31T10:34:27Z / with space / date only
-        line = line.replace(/\b(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b/g, '<span style="color:' + (c.timestamp || c.constant) + '">$1</span>');
+        line = hlPass(line, store, /\b(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b/g, '<span style="color:' + (c.timestamp || c.constant) + '">$1</span>');
         // log levels
-        line = line.replace(/\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRITICAL|SEVERE|PANIC)\b/g, function (m, lvl) {
+        line = hlPass(line, store, /\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRITICAL|SEVERE|PANIC)\b/g, function (m, lvl) {
             var col = (c.level || c.keyword);
             if (/WARN|WARNING/.test(lvl)) col = '#e5c07b';
             if (/ERROR|ERR|FATAL|CRITICAL|SEVERE|PANIC/.test(lvl)) col = '#e06c75';
@@ -22511,37 +25425,38 @@ function highlightLog(text, c) {
             return '<span style="color:' + col + ';font-weight:bold">' + lvl + '</span>';
         });
         // IP addresses
-        line = line.replace(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, '<span style="color:' + (c.ip || c.number) + '">$1</span>');
+        line = hlPass(line, store, /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g, '<span style="color:' + (c.ip || c.number) + '">$1</span>');
         // bracketed [tags]
-        line = line.replace(/(\[[^\]]*\])/g, '<span style="color:' + (c.punctuation || c.comment) + '">$1</span>');
+        line = hlPass(line, store, /(\[[^\]]*\])/g, '<span style="color:' + (c.punctuation || c.comment) + '">$1</span>');
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         out.push(line);
     }
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 function highlightCsv(text, c) {
     const lines = text.split('\n');
     const delim = text.indexOf('\t') !== -1 ? '\t' : ',';
+    const store = [];
     const out = lines.map(function (raw, idx) {
         let line = raw;
         // strings
-        line = line.replace(/(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;.*?&quot;|".*?")/g, '<span style="color:' + c.string + '">$1</span>');
         // numbers
-        line = line.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
         // delimiters
         const d = delim === '\t' ? '\t' : ',';
-        line = line.split(d).join('<span style="color:' + (c.delimiter || c.punctuation) + '">' + d + '</span>');
+        line = hlSealTags(line, store).split(d).join(hlProtect(store, '<span style="color:' + (c.delimiter || c.punctuation) + '">' + d + '</span>'));
         // header row emphasis
         if (idx === 0 && line.length > 0) {
-            line = '<span style="color:' + (c.header || c.key) + ';font-weight:bold">' + line + '</span>';
+            line = hlProtect(store, '<span style="color:' + (c.header || c.key) + ';font-weight:bold">') + line + hlProtect(store, '</span>');
         }
         return line;
     });
-    return out.join('\n');
+    return hlExpand(out.join('\n'), store);
 }
 
 // ── In-depth programming-language highlighters (js/ts/py/c/cpp/java/cs) ─────
@@ -23176,51 +26091,127 @@ function highlightSyntax(text, filename, mime) {
     return highlightGeneric(escaped, lang, c);
 }
 
+// ── Markup protection for the highlighters ───────────────────────────────────
+// Every highlighter below colours code with a sequence of plain string
+// replacements, and after the first one the text contains markup of the
+// highlighter's own making — `<span class="u-92235734" >`. A later, looser
+// pattern then matches *inside* that markup and shreds it: the number pass
+// wraps the digits of the colour it just wrote, a `#`-comment pass eats the
+// rest of the line from `#e06c75` on, and an HTML attribute pass turns
+// `style=` into a nested tag. What the reader gets is a wall of
+// `style="color:#98c379"` instead of their code — which is exactly what a
+// .css, .html, .yaml, .ini, .sh or .log file looked like in the full-screen
+// viewer while .js and .py looked fine.
+//
+// So each pass goes through `hlPass`, which seals the tags it wrote into
+// private-use markers before the next pass runs, and `hlExpand` restores them
+// at the end. The marker is a run of `\uE000` whose run length indexes a
+// per-highlight store, closed by `\uE001`: it is not a word character, not a
+// digit, not whitespace and not in any punctuation set these patterns use, so
+// no pass can match one — and the terminating `\uE001` means two adjacent
+// markers can never merge into a single, wrong index. The text *inside* the
+// spans is left visible, so a later pass may still nest a colour inside one
+// (harmless: the inner span wins and the characters are untouched).
+var HL_MARK = '\uE000';
+var HL_SEP = '\uE001';
+var HL_MARK_RE = /\uE000+\uE001/g;
+
+function hlProtect(store, html) {
+    store.push(html);
+    return new Array(store.length + 1).join(HL_MARK) + HL_SEP;
+}
+
+/** Turn the store's markers back into markup. The last step of every highlighter. */
+function hlExpand(text, store) {
+    if (!store.length || text.indexOf(HL_MARK) === -1) return text;
+    return text.replace(HL_MARK_RE, function (m) { return store[m.length - 2] || ''; });
+}
+
+/** Hide every tag currently in `text` behind a marker (contents stay put). */
+function hlSealTags(text, store) {
+    if (text.indexOf('<span') === -1) return text;
+    return text.replace(/<span[^>]*>|<\/span>/g, function (m) { return hlProtect(store, m); });
+}
+
+/**
+ * `$1`..`$9` in a template, the way `String.prototype.replace` expands them
+ * when the *template* is the second argument. Needed because a pass's markup is
+ * expanded here (so it can be sealed) rather than by the engine.
+ */
+function hlTemplate(tmpl, args) {
+    if (tmpl.indexOf('$') === -1) return tmpl;
+    return tmpl.replace(/\$(\d)/g, function (m, d) {
+        var v = args[+d];
+        return v == null ? m : v;
+    });
+}
+
+/**
+ * One highlighting pass, with everything it writes sealed from later passes.
+ *
+ * `tpl` is either the same replacement template the pass always used
+ * (`'<span style="color:' + c.key + '">$1</span>'`) or, for the few passes that
+ * pick a colour per match, the same function — which may also return a template
+ * with `$n` in it.
+ */
+function hlPass(text, store, re, tpl) {
+    var out = text.replace(re, function () {
+        var args = Array.prototype.slice.call(arguments, 0, -2);
+        var html = typeof tpl === 'function' ? tpl.apply(null, args) : hlTemplate(tpl, args);
+        return typeof html === 'string' ? html : String(html);
+    });
+    return hlSealTags(out, store);
+}
+
 function highlightHtml(text, c) {
+    const store = [];
     let result = text;
-    result = result.replace(/(&lt;!--[\s\S]*?--&gt;)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
-    result = result.replace(/(&lt;!\[CDATA\[[\s\S]*?\]\]&gt;)/g, '<span style="color:' + (c.cdata || c.comment) + '">$1</span>');
-    result = result.replace(/(&lt;\/?)([\w:-]+)/g, '$1<span style="color:' + c.tag + '">$2</span>');
-    result = result.replace(/\s([\w:-]+)(=)/g, ' <span style="color:' + (c.attribute || c.attr) + '">$1</span>$2');
-    result = result.replace(/(=)(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|"[^"]*?"|'[^']*?')/g, '$1<span style="color:' + c.string + '">$2</span>');
-    result = result.replace(/(&amp;#\d+;|&amp;#x[\da-f]+;|&amp;\w+;)/g, '<span style="color:' + (c.entity || c.constant) + '">$1</span>');
-    return result;
+    result = hlPass(result, store, /(&lt;!--[\s\S]*?--&gt;)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+    result = hlPass(result, store, /(&lt;!\[CDATA\[[\s\S]*?\]\]&gt;)/g, '<span style="color:' + (c.cdata || c.comment) + '">$1</span>');
+    result = hlPass(result, store, /(&lt;\/?)([\w:-]+)/g, '$1<span style="color:' + c.tag + '">$2</span>');
+    result = hlPass(result, store, /\s([\w:-]+)(=)/g, ' <span style="color:' + (c.attribute || c.attr) + '">$1</span>$2');
+    result = hlPass(result, store, /(=)(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|"[^"]*?"|'[^']*?')/g, '$1<span style="color:' + c.string + '">$2</span>');
+    result = hlPass(result, store, /(&amp;#\d+;|&amp;#x[\da-f]+;|&amp;\w+;)/g, '<span style="color:' + (c.entity || c.constant) + '">$1</span>');
+    return hlExpand(result, store);
 }
 
 function highlightJson(text, c) {
+    const store = [];
     let result = text;
-    result = result.replace(/(&quot;[^&]*?&quot;|"[^"]*?")\s*:/g, '<span style="color:' + c.key + '">$1</span>:');
-    result = result.replace(/:\s*(&quot;[^&]*?&quot;|"[^"]*?")/g, ': <span style="color:' + c.string + '">$1</span>');
-    result = result.replace(/:\s*(\d+\.?\d*)/g, ': <span style="color:' + c.number + '">$1</span>');
-    result = result.replace(/:\s*(true|false)/g, ': <span style="color:' + c.boolean + '">$1</span>');
-    result = result.replace(/:\s*(null)/g, ': <span style="color:' + c.null + '">$1</span>');
-    return result;
+    result = hlPass(result, store, /(&quot;[^&]*?&quot;|"[^"]*?")\s*:/g, '<span style="color:' + c.key + '">$1</span>:');
+    result = hlPass(result, store, /:\s*(&quot;[^&]*?&quot;|"[^"]*?")/g, ': <span style="color:' + c.string + '">$1</span>');
+    result = hlPass(result, store, /:\s*(\d+\.?\d*)/g, ': <span style="color:' + c.number + '">$1</span>');
+    result = hlPass(result, store, /:\s*(true|false)/g, ': <span style="color:' + c.boolean + '">$1</span>');
+    result = hlPass(result, store, /:\s*(null)/g, ': <span style="color:' + c.null + '">$1</span>');
+    return hlExpand(result, store);
 }
 
 function highlightCss(text, c) {
+    const store = [];
     let result = text;
-    result = result.replace(/(\/\*[\s\S]*?\*\/)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
-    result = result.replace(/(!important)/g, '<span style="color:' + (c.important || '#e06c75') + ';font-weight:bold">$1</span>');
-    result = result.replace(/([\.\#][\w-]+)(\s*\{)/g, '<span style="color:' + (c.selector || c.tag) + '">$1</span>$2');
-    result = result.replace(/([\w-]+)\s*:/g, '<span style="color:' + c.property + '">$1</span>:');
-    result = result.replace(/:\s*([^;{}\n]+)/g, ': <span style="color:' + c.string + '">$1</span>');
-    result = result.replace(/(\d+\.?\d*(?:px|em|rem|%|vh|vw|vmin|vmax|ch|ex|cm|mm|in|pt|pc|s|ms|deg|rad|grad|turn|fr)?)/g, '<span style="color:' + (c.unit || c.number) + '">$1</span>');
-    result = result.replace(/([+#>*~,.]+)/g, '<span style="color:' + (c.operator || '#56b6c2') + '">$1</span>');
-    return result;
+    result = hlPass(result, store, /(\/\*[\s\S]*?\*\/)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+    result = hlPass(result, store, /(!important)/g, '<span style="color:' + (c.important || '#e06c75') + ';font-weight:bold">$1</span>');
+    result = hlPass(result, store, /([\.\#][\w-]+)(\s*\{)/g, '<span style="color:' + (c.selector || c.tag) + '">$1</span>$2');
+    result = hlPass(result, store, /([\w-]+)\s*:/g, '<span style="color:' + c.property + '">$1</span>:');
+    result = hlPass(result, store, /:\s*([^;{}\n]+)/g, ': <span style="color:' + c.string + '">$1</span>');
+    result = hlPass(result, store, /(\d+\.?\d*(?:px|em|rem|%|vh|vw|vmin|vmax|ch|ex|cm|mm|in|pt|pc|s|ms|deg|rad|grad|turn|fr)?)/g, '<span style="color:' + (c.unit || c.number) + '">$1</span>');
+    result = hlPass(result, store, /([+#>*~,.]+)/g, '<span style="color:' + (c.operator || '#56b6c2') + '">$1</span>');
+    return hlExpand(result, store);
 }
 
 function highlightKeyValue(text, c) {
+    const store = [];
     let result = text;
-    result = result.replace(/(#.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
-    result = result.replace(/(&amp;[\w-]+)/g, '<span style="color:' + (c.anchor || '#56b6c2') + '">$1</span>');
-    result = result.replace(/(\*[\w-]+)/g, '<span style="color:' + (c.alias || '#56b6c2') + '">$1</span>');
-    result = result.replace(/^([\w.-]+)(\s*[:=])/gm, '<span style="color:' + c.key + '">$1</span>$2');
-    result = result.replace(/(&lt;[\w.-]+&gt;|!![\w.-]+)/g, '<span style="color:' + (c.tag || c.type) + '">$1</span>');
-    result = result.replace(/(&quot;[^&]*?&quot;|"[^"]*?"|'[^']*?')/g, '<span style="color:' + c.string + '">$1</span>');
-    result = result.replace(/\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
-    result = result.replace(/\b(true|false|null|none|~|inf|-inf|nan)\b/gi, '<span style="color:' + c.boolean + '">$1</span>');
-    result = result.replace(/(~~[\w-]+)/g, '<span style="color:' + (c.merge || c.boolean) + '">$1</span>');
-    return result;
+    result = hlPass(result, store, /(#.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+    result = hlPass(result, store, /(&amp;[\w-]+)/g, '<span style="color:' + (c.anchor || '#56b6c2') + '">$1</span>');
+    result = hlPass(result, store, /(\*[\w-]+)/g, '<span style="color:' + (c.alias || '#56b6c2') + '">$1</span>');
+    result = hlPass(result, store, /^([\w.-]+)(\s*[:=])/gm, '<span style="color:' + c.key + '">$1</span>$2');
+    result = hlPass(result, store, /(&lt;[\w.-]+&gt;|!![\w.-]+)/g, '<span style="color:' + (c.tag || c.type) + '">$1</span>');
+    result = hlPass(result, store, /(&quot;[^&]*?&quot;|"[^"]*?"|'[^']*?')/g, '<span style="color:' + c.string + '">$1</span>');
+    result = hlPass(result, store, /\b(\d+\.?\d*)\b/g, '<span style="color:' + c.number + '">$1</span>');
+    result = hlPass(result, store, /\b(true|false|null|none|~|inf|-inf|nan)\b/gi, '<span style="color:' + c.boolean + '">$1</span>');
+    result = hlPass(result, store, /(~~[\w-]+)/g, '<span style="color:' + (c.merge || c.boolean) + '">$1</span>');
+    return hlExpand(result, store);
 }
 
 function highlightGeneric(text, lang, c) {
@@ -23252,71 +26243,109 @@ function highlightGeneric(text, lang, c) {
 
     const kw = kwMap[lang] || kwMap.javascript;
 
+    const store = [];
     for (let i = 0; i < lines.length; i++) {
         let line = lines[i];
 
         if (lang === 'c' || lang === 'cpp' || lang === 'java') {
-            line = line.replace(/(#\s*\w+)/g, '<span style="color:' + c.preprocessor + '">$1</span>');
+            line = hlPass(line, store, /(#\s*\w+)/g, '<span style="color:' + c.preprocessor + '">$1</span>');
         }
 
-        line = line.replace(/(\/\/.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
-        line = line.replace(/(\/\*[\s\S]*?\*\/)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+        line = hlPass(line, store, /(\/\/.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+        line = hlPass(line, store, /(\/\*[\s\S]*?\*\/)/g, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
 
         if (lang === 'python' || lang === 'shell' || lang === 'ruby' || lang === 'perl' || lang === 'r') {
-            line = line.replace(/(#.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /(#.*$)/gm, '<span style="color:' + c.comment + ';font-style:italic">$1</span>');
         }
 
         if (lang === 'python') {
-            line = line.replace(/(@[\w.]+)/g, '<span style="color:' + c.decorator + ';font-style:italic">$1</span>');
-            line = line.replace(/\b(self|cls)\b/g, '<span style="color:' + (c.self || c.parameter) + ';font-style:italic">$1</span>');
-            line = line.replace(/(__(?:init|name|main|str__|repr__|enter__|exit__|call__|getitem__|setitem__|delitem__|len__|iter__|next__|eq__|ne__|lt__|le__|gt__|ge__|hash__|bool__|add__|sub__|mul__|truediv__|floordiv__|mod__|pow__|and__|or__|xor__|invert__|lshift__|rshift__|abs__|ceil__|floor__|round__|min__|max__|sum__|reversed__|sorted__|enumerate__|zip__|map__|filter__|type__|bases__|mro__|subclasses__|doc__|module__|dict__|class__|annotations__|qualname__|init_subclass__|set_name__|class_getitem__|copy__|deepcopy__|reduce__|getstate__|setstate__|sizeof__| subclasshook__)__)/g, '<span style="color:' + (c.magic || c.function) + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /(@[\w.]+)/g, '<span style="color:' + c.decorator + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /\b(self|cls)\b/g, '<span style="color:' + (c.self || c.parameter) + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /(__(?:init|name|main|str__|repr__|enter__|exit__|call__|getitem__|setitem__|delitem__|len__|iter__|next__|eq__|ne__|lt__|le__|gt__|ge__|hash__|bool__|add__|sub__|mul__|truediv__|floordiv__|mod__|pow__|and__|or__|xor__|invert__|lshift__|rshift__|abs__|ceil__|floor__|round__|min__|max__|sum__|reversed__|sorted__|enumerate__|zip__|map__|filter__|type__|bases__|mro__|subclasses__|doc__|module__|dict__|class__|annotations__|qualname__|init_subclass__|set_name__|class_getitem__|copy__|deepcopy__|reduce__|getstate__|setstate__|sizeof__| subclasshook__)__)/g, '<span style="color:' + (c.magic || c.function) + ';font-style:italic">$1</span>');
         }
 
         if (lang === 'rust') {
-            line = line.replace(/(r#?\w*"[^"]*"#?|r"[^"]*")/g, '<span style="color:' + c.string + '">$1</span>');
-            line = line.replace(/('#?\w+)/g, '<span style="color:' + (c.lifetime || c.type) + ';font-style:italic">$1</span>');
-            line = line.replace(/(#\[.*?\])/g, '<span style="color:' + (c.attribute || c.decorator) + ';font-style:italic">$1</span>');
-            line = line.replace(/\b([a-z_]\w*)!/g, '<span style="color:' + (c.macro || c.function) + '">$1</span>!');
+            line = hlPass(line, store, /(r#?\w*"[^"]*"#?|r"[^"]*")/g, '<span style="color:' + c.string + '">$1</span>');
+            line = hlPass(line, store, /('#?\w+)/g, '<span style="color:' + (c.lifetime || c.type) + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /(#\[.*?\])/g, '<span style="color:' + (c.attribute || c.decorator) + ';font-style:italic">$1</span>');
+            line = hlPass(line, store, /\b([a-z_]\w*)!/g, '<span style="color:' + (c.macro || c.function) + '">$1</span>!');
         }
 
         if (lang === 'go') {
-            line = line.replace(/(&quot;[^&]*?&quot;|"[^"]*?")/g, function(m) {
+            // The `$1` here is expanded by hlPass: a plain function replacement
+            // does not expand it, which is how every Go string in a file used to
+            // be replaced by the literal text "$1".
+            line = hlPass(line, store, /(&quot;[^&]*?&quot;|"[^"]*?")/g, function(m) {
                 if (m.includes('%')) return '<span style="color:' + (c.format || c.string) + '">$1</span>';
                 return '<span style="color:' + c.string + '">$1</span>';
             });
         }
 
         if (lang === 'shell') {
-            line = line.replace(/(\$[\w{][\w}]*|\$\{[^}]+\})/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
+            line = hlPass(line, store, /(\$[\w{][\w}]*|\$\{[^}]+\})/g, '<span style="color:' + (c.variable || c.parameter) + '">$1</span>');
         }
 
         if (lang === 'ruby') {
-            line = line.replace(/(:[\w!?]+)/g, '<span style="color:' + (c.symbol || c.constant) + '">$1</span>');
-            line = line.replace(/(@@?[\w]+)/g, '<span style="color:' + (c.instance || c.parameter) + '">$1</span>');
+            line = hlPass(line, store, /(:[\w!?]+)/g, '<span style="color:' + (c.symbol || c.constant) + '">$1</span>');
+            line = hlPass(line, store, /(@@?[\w]+)/g, '<span style="color:' + (c.instance || c.parameter) + '">$1</span>');
         }
 
         if (lang === 'perl') {
-            line = line.replace(/([\$@%][\w]+)/g, '<span style="color:' + (c.sigil || c.variable) + '">$1</span>');
+            line = hlPass(line, store, /([\$@%][\w]+)/g, '<span style="color:' + (c.sigil || c.variable) + '">$1</span>');
         }
 
-        line = line.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g, '<span style="color:' + c.string + '">$1</span>');
+        line = hlPass(line, store, /(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g, '<span style="color:' + c.string + '">$1</span>');
 
-        line = line.replace(/\b([A-Z][A-Z_0-9]{2,})\b/g, '<span style="color:' + (c.constant || c.number) + '">$1</span>');
+        line = hlPass(line, store, /\b([A-Z][A-Z_0-9]{2,})\b/g, '<span style="color:' + (c.constant || c.number) + '">$1</span>');
 
-        line = line.replace(kw, '<span style="color:' + c.keyword + '">$1</span>');
+        line = hlPass(line, store, kw, '<span style="color:' + c.keyword + '">$1</span>');
 
-        line = line.replace(/\b(\d+\.?\d*(?:e[+-]?\d+)?(?:f|l|u|ll|ull)?)\b/gi, '<span style="color:' + c.number + '">$1</span>');
+        line = hlPass(line, store, /\b(\d+\.?\d*(?:e[+-]?\d+)?(?:f|l|u|ll|ull)?)\b/gi, '<span style="color:' + c.number + '">$1</span>');
 
-        line = line.replace(/\b([a-zA-Z_]\w*)\s*\(/g, '<span style="color:' + c.function + '">$1</span>(');
+        line = hlPass(line, store, /\b([a-zA-Z_]\w*)\s*\(/g, '<span style="color:' + c.function + '">$1</span>(');
 
-        line = line.replace(/\.([a-zA-Z_]\w*)\b(?!\s*\()/g, '.<span style="color:' + (c.property || c.attr) + '">$1</span>');
+        line = hlPass(line, store, /\.([a-zA-Z_]\w*)\b(?!\s*\()/g, '.<span style="color:' + (c.property || c.attr) + '">$1</span>');
 
-        line = line.replace(/([+\-*/%=!<>&|^~?:]+)/g, '<span style="color:' + (c.operator || '#56b6c2') + '">$1</span>');
+        line = hlPass(line, store, /([+\-*/%=!<>&|^~?:]+)/g, '<span style="color:' + (c.operator || '#56b6c2') + '">$1</span>');
 
         result.push(line);
     }
 
-    return result.join('\n');
+    return hlExpand(result.join('\n'), store);
+}
+
+// ===== Untrusted markdown URL handling =====
+// renderMarkdown() runs on message text and on shared-file previews, so every
+// URL inside it is attacker-controlled. Only these schemes may reach an href
+// or src; everything else (javascript:, data:text/html, vbscript:, file:)
+// renders as inert text. Relative app links are allowed because they stay on
+// the app's own origin.
+const MD_LINK_SCHEMES = ['http://', 'https://', 'mailto:'];
+const MD_IMAGE_SCHEMES = ['http://', 'https://', 'blob:', 'data:image/'];
+
+function sanitizeMarkdownUrl(raw, kind) {
+    const url = String(raw == null ? '' : raw).trim();
+    if (!url) return null;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
+        const lower = url.toLowerCase();
+        const allowed = kind === 'image' ? MD_IMAGE_SCHEMES : MD_LINK_SCHEMES;
+        return allowed.some(function (s) { return lower.startsWith(s); }) ? url : null;
+    }
+    // Protocol-relative "//evil.example" is an absolute URL without a scheme.
+    if (url.startsWith('//')) return null;
+    // Anchors and same-origin paths only; a bare "example.com" stays inert
+    // because a browser would resolve it as a relative path anyway.
+    return /^([#/?]|\.{1,2}\/)/.test(url) ? url : null;
+}
+
+// The markdown source was already escaped for & < > before inlineFormat runs,
+// so only quotes (and line breaks) can still break out of an attribute here.
+// Re-escaping & would double-encode the escapes the first pass installed.
+function escapeMarkdownAttr(value) {
+    return String(value == null ? '' : value)
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/[\r\n\t]/g, ' ');
 }
 
 function renderMarkdown(text) {
@@ -23343,7 +26372,7 @@ function renderMarkdown(text) {
 
     function closeBlockquote() {
         if (inBlockquote && blockquoteContent) {
-            html += '<div style="border-left:3px solid #569cd6;padding:8px 12px;color:#aaa;margin:8px 0;background:rgba(86,156,214,0.06);border-radius:0 4px 4px 0">' + blockquoteContent + '</div>';
+            html += '<blockquote class="md-quote">' + blockquoteContent + '</blockquote>';
             blockquoteContent = '';
         }
         inBlockquote = false;
@@ -23352,12 +26381,12 @@ function renderMarkdown(text) {
     function closeList() {
         if (inList && listItems.length > 0) {
             listItems.forEach((item, idx) => {
-                const check = item.checked !== null ? '<input type="checkbox" disabled' + (item.checked ? ' checked' : '') + ' style="margin-right:6px;vertical-align:middle">' : '';
-                const num = listOrdered ? '<span style="color:#888;margin-right:6px;min-width:20px;display:inline-block">' + (idx + 1) + '.</span>' : '';
-                const bullet = !listOrdered && item.checked === null ? '<span style="color:#569cd6;margin-right:6px">•</span>' : '';
+                const check = item.checked !== null ? '<input type="checkbox" class="md-task" disabled' + (item.checked ? ' checked' : '') + '>' : '';
+                const num = listOrdered ? '<span class="md-li-num">' + (idx + 1) + '.</span>' : '';
+                const bullet = !listOrdered && item.checked === null ? '<span class="md-li-bullet">•</span>' : '';
                 const prefix = check || num || bullet;
-                const indent = item.indent ? 'padding-left:' + (item.indent * 20) + 'px' : 'padding-left:4px';
-                html += '<div style="' + indent + ';margin:3px 0;line-height:1.6">' + prefix + inlineFormat(item.text) + '</div>';
+                const indent = ' style="--md-indent:' + Math.min(item.indent || 0, 12) + '"';
+                html += '<div class="md-li"' + indent + '>' + prefix + inlineFormat(item.text) + '</div>';
             });
             listItems = [];
         }
@@ -23377,16 +26406,15 @@ function renderMarkdown(text) {
                     else alignments.push('left');
                 });
             }
-            html += '<div style="overflow-x:auto;margin:8px 0"><table style="border-collapse:collapse;width:100%;font-size:13px">';
+            html += '<div class="md-table-wrap"><table class="md-table">';
             tableRows.forEach((row, rIdx) => {
                 if (rIdx === 1) return;
                 html += '<tr>';
                 row.cells.forEach((cell, cIdx) => {
                     const tag = rIdx === 0 ? 'th' : 'td';
-                    const align = alignments[cIdx] || 'left';
-                    const border = rIdx === 0 ? 'border-bottom:2px solid #3d3d3d;font-weight:600' : 'border-bottom:1px solid #2d2d2d';
-                    const bg = rIdx === 0 ? 'background:#252526' : (rIdx % 2 === 0 ? 'background:#1e1e1e' : 'background:#252526');
-                    html += '<' + tag + ' style="padding:6px 12px;text-align:' + align + ';' + border + ';' + bg + ';color:#d4d4d4">' + inlineFormat(cell.trim()) + '</' + tag + '>';
+                    const align = alignments[cIdx] || '';
+                    const alignCls = align && align !== 'left' ? ' md-align-' + align : '';
+                    html += '<' + tag + ' class="md-cell' + alignCls + '">' + inlineFormat(cell.trim()) + '</' + tag + '>';
                 });
                 html += '</tr>';
             });
@@ -23397,17 +26425,27 @@ function renderMarkdown(text) {
     }
 
     function inlineFormat(t) {
-        t = t.replace(/\*\*(.+?)\*\*/g, '<strong style="color:#e0e0e0">$1</strong>');
-        t = t.replace(/\*(.+?)\*/g, '<em style="color:#d0d0d0">$1</em>');
-        t = t.replace(/~~(.+?)~~/g, '<del style="color:#888">$1</del>');
-        t = t.replace(/==(.+?)==/g, '<mark style="background:#5a4a18;color:#e0e0e0;padding:1px 4px;border-radius:2px">$1</mark>');
+        t = t.replace(/\*\*(.+?)\*\*/g, '<strong class="md-strong">$1</strong>');
+        t = t.replace(/\*(.+?)\*/g, '<em class="md-em">$1</em>');
+        t = t.replace(/~~(.+?)~~/g, '<del class="md-del">$1</del>');
+        t = t.replace(/==(.+?)==/g, '<mark class="md-mark">$1</mark>');
         t = t.replace(/\|\|(.+?)\|\|/g, '<span class="spoiler" data-action="toggle-spoiler">$1</span>');
-        t = t.replace(/`(.+?)`/g, '<code style="background:#2d2d2d;padding:2px 6px;border-radius:3px;font-family:monospace;color:#e06c75;font-size:12px">$1</code>');
-        t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" style="color:#569cd6;text-decoration:none;border-bottom:1px solid #569cd666" target="_blank" rel="noopener">$1</a>');
-        t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" style="max-width:100%;border-radius:4px;margin:4px 0">');
-        t = t.replace(/H~2~O/g, 'H<sub style="font-size:0.8em">2</sub>O');
-        t = t.replace(/~(.+?)~/g, '<sub style="font-size:0.8em">$1</sub>');
-        t = t.replace(/\^(.+?)\^/g, '<sup style="font-size:0.8em">$1</sup>');
+        t = t.replace(/`(.+?)`/g, '<code class="md-inline-code">$1</code>');
+        // Images first: the link pattern below would otherwise swallow the
+        // "[alt](src)" half of "![alt](src)" and render an anchor.
+        t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (_m, alt, src) {
+            const safeSrc = sanitizeMarkdownUrl(src, 'image');
+            if (!safeSrc) return escapeMarkdownAttr(alt);
+            return '<img src="' + escapeMarkdownAttr(safeSrc) + '" alt="' + escapeMarkdownAttr(alt) + '" class="md-image">';
+        });
+        t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_m, label, href) {
+            const safeHref = sanitizeMarkdownUrl(href, 'link');
+            if (!safeHref) return label;
+            return '<a href="' + escapeMarkdownAttr(safeHref) + '" class="md-link" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+        });
+        t = t.replace(/H~2~O/g, 'H<sub class="md-sub">2</sub>O');
+        t = t.replace(/~(.+?)~/g, '<sub class="md-sub">$1</sub>');
+        t = t.replace(/\^(.+?)\^/g, '<sup class="md-sup">$1</sup>');
         t = t.replace(/:([\w+-]+):/g, function(m) {
             const emojis = { 'smile': '😄', 'heart': '❤️', 'thumbsup': '👍', 'rocket': '🚀', 'fire': '🔥', 'check': '✅', 'warning': '⚠️', 'info': 'ℹ️', 'star': '⭐', 'bug': '🐛', 'sparkles': '✨', 'tada': '🎉', 'wave': '👋', 'eyes': '👀', 'clap': '👏', 'think': '🤔', 'muscle': '💪', 'pray': '🙏', 'rainbow': '🌈', 'party': '🎉', 'white_check_mark': '✅', 'x': '❌', 'heavy_check_mark': '✔️', 'memo': '📝', 'pushpin': '📌', 'bulb': '💡', 'zap': '⚡', 'book': '📚', 'wrench': '🔧', 'gear': '⚙️', 'hammer': '🔨', 'lock': '🔒', 'key': '🔑', 'package': '📦', 'robot': '🤖', 'alien': '👽', 'ghost': '👻', 'skull': '💀', 'poop': '💩', 'clown': '🤡', 'sunglasses': '😎', 'nerd': '🤓', 'thinking': '🤔', 'shushing': '🤫', 'money': '💰', 'crown': '👑', 'gem': '💎', 'trophy': '🏆', 'medal': '🥇', 'soccer': '⚽', 'basketball': '🏀', 'baseball': '⚾', 'football': '🏈', 'tennis': '🎾', 'video_game': '🎮', 'joystick': '🕹️', 'dart': '🎯', 'art': '🎨', 'camera': '📷', 'video': 'VIDEO', 'microphone': '🎤', 'headphones': '🎧', 'guitar': '🎸', 'piano': '🎹', 'trumpet': '🎺', 'violin': '🎻', 'drum': '🥁', 'coffee': '☕', 'pizza': '🍕', 'hamburger': '🍔', 'fries': '🍟', 'taco': '🌮', 'sushi': '🍣', 'cookie': '🍪', 'cake': '🎂', 'pie': '🥧', 'icecream': '🍦', 'candy': '🍬', 'lollipop': '🍭', 'apple': '🍎', 'banana': '🍌', 'grapes': '🍇', 'watermelon': '🍉', 'orange': '🍊', 'lemon': '🍋', 'strawberry': '🍓', 'peach': '🍑', 'coconut': '🥥', 'avocado': '🥑', 'carrot': '🥕', 'corn': '🌽', 'broccoli': '🥦', 'hotdog': '🌭', 'pretzel': '🥨', 'bread': '🍞', 'cheese': '🧀', 'egg': '🥚', 'bacon': '🥓', 'steak': '🥩', 'poultry': '🍗', 'seafood': '🦞', 'crab': '🦀', 'shrimp': '🦐', 'octopus': '🐙', 'fish': '🐟', 'dolphin': '🐬', 'whale': '🐳', 'shark': '🦈', 'crocodile': '🐊', 'snake': '🐍', 'lizard': '🦎', 'turtle': '🐢', 'frog': '🐸', 'monkey': '🐒', 'gorilla': '🦍', 'dog': '🐕', 'cat': '🐈', 'mouse': '🐁', 'rabbit': '🐇', 'hamster': '🐹', 'bear': '🐻', 'panda': '🐼', 'tiger': '🐯', 'lion': '🦁', 'cow': '🐄', 'pig': '🐷', 'chicken': '🐔', 'penguin': '🐧', 'bird': '🐦', 'eagle': '🦅', 'duck': '🦆', 'owl': '🦉', 'bat': '🦇', 'butterfly': '🦋', 'bee': '🐝', 'ladybug': '🐞', 'ant': '🐜', 'spider': '🕷️', 'scorpion': '🦂', 'snail': '🐌', 'worm': '🐛', 'flower': '🌸', 'rose': '🌹', 'tulip': '🌷', 'sunflower': '🌻', 'tree': '🌳', 'palm': '🌴', 'cactus': '🌵', 'mushroom': '🍄', 'leaf': '🍃', 'seedling': '🌱', 'earth': '🌍', 'moon': '🌙', 'sun': '☀️', 'star': '⭐', 'comet': '☄️', 'cloud': '☁️', 'storm': '⛈️', 'rain': '🌧️', 'snow': '❄️', 'wind': '💨', 'tornado': '🌪️', 'fire': '🔥', 'droplet': '💧', 'ocean': '🌊', 'diamond': '💎', 'crystal': '🔮', ' magnet': '🧲', 'battery': '🔋', 'bulb': '💡', 'wire': '🔌', 'computer': '💻', 'laptop': '💻', 'desktop': '🖥️', 'phone': '📱', 'tablet': '📟', 'keyboard': '⌨️', 'mouse': '🖱️', 'floppy': '💾', 'cd': '💿', 'dvd': '📀', 'camera': '📷', 'tv': '📺', 'radio': '📻', 'satellite': '📡', 'telescope': '🔭', 'microscope': '🔬', 'test_tube': '🧪', 'dna': '🧬', 'pill': '💊', 'syringe': '💉', 'thermometer': '🌡️', 'stethoscope': '🩺', 'mortar': '⚗️', 'rocket': '🚀', 'airplane': '✈️', 'helicopter': '🚁', 'boat': '⛵', 'ship': '🚢', 'car': '🚗', 'truck': '🚚', 'bus': '🚌', 'ambulance': '🚑', 'fire': '🚒', 'police': '🚔', 'taxi': '🚕', 'bicycle': '🚲', 'motorcycle': '🏍️', 'train': '🚂', 'subway': '🚇', 'ticket': '🎫', 'compass': '🧭', 'map': '🗺️', 'pin': '📍', 'flag': '🚩', 'anchor': '⚓', 'chain': '🔗', 'lock': '🔒', 'unlock': '🔓', 'key': '🔑', 'shield': '🛡️', 'sword': '⚔️', 'crossed_swords': '⚔️', 'wand': '🪄', 'crystal_ball': '🔮', 'mystery': '🔮', 'speech': '💬', 'thought': '💭', 'envelope': '✉️', 'email': '📧', 'inbox': '📥', 'outbox': '📤', 'package': '📦', 'mailbox': '📫', 'bell': '🔔', 'no_bell': '🔕', 'heart': '❤️', 'broken_heart': '💔', 'sparkling_heart': '💖', 'grow_heart': '💗', 'blue_heart': '💙', 'green_heart': '💚', 'purple_heart': '💜', 'black_heart': '🖤', 'white_heart': '🤍', 'brown_heart': '🤎', 'orange_heart': '🧡', 'yellow_heart': '💛', '100': '💯', 'infinity': '♾️', 'check_mark': '✔️', 'x_mark': '❌', 'warning': '⚠️', 'no_entry': '🚫', 'prohibited': '禁止', 'question': '❓', 'exclamation': '❗', 'bangbang': '‼️', 'interrobang': '⁉️', 'recycle': '♻️', 'atom': '⚛️', 'wheelchair': '♿', 'globe': '🌐', 'atom_symbol': '⚛️', 'fleur_de_lis': '⚜️', 'radioactive': '☢️', 'biohazard': '☣️', 'trident': '🔱', 'name_badge': '📛', 'beginner': '🔰', 'o': '⭕', 'white_check': '✅', 'cyclone': '🌀', 'sparkle': '❇️', 'maggie': '✳️', 'eight_spoked': '✳️', 'vs': '🆚', 'up': '🆙', 'cool': '🆒', 'new': '🆕', 'free': '🆓', 'koko': '🈁', 'sa': '🈂️', 'u7121': '🈚', 'u6307': '🈯', 'u7981': '🈲', 'u7533': '🈸', 'u5408': '🈴', 'u7a7a': '🈳', 'congratulations': '㊗️', 'secret': '㊙️', 'u55b6': '🈺', 'u6e80': '🈵', 'elevator': '🛗', 'wheelchair2': '♿', 'men_room': '🚹', 'women_room': '🚺', 'restroom': '🚻', 'baby_symbol': '🚼', 'wc': '🚾', 'passport': '🛂', 'baggage': '🛅', 'left_luggage': '🛅', 'customs': '🛃', 'mantelpiece': '🗝️', 'old_key': '🗝️', 'couch': '🛋️', 'bed': '🛏️', 'sleeping': '🛌', 'teddy': '🧸', 'framed': '🖼️', 'mirror': '🪞', 'shower': '🚿', 'bathtub': '🛁', 'toothbrush': '🪥', 'toilet': '🚽', 'plunger': '🪠', 'shampoo': '🧴', 'sponge': '🧽', 'lotion': '🧴', 'ring': '💍', 'lipstick': '💄', 'purse': '👛', 'handbag': '👜', 'briefcase': '💼', 'backpack': '🎒', 'shoe': '👞', 'sandal': '👡', 'boot': '👢', 'hat': '👒', 'top_hat': '🎩', 'cap': '🧢', 'crown': '👑', 'scarf': '🧣', 'gloves': '🧤', 'coat': '🧥', 'dress': '👗', 'kimono': '👘', 'bikini': '👙', 'womans_clothes': '👚', 'pocket': '👛', 'folded': '🧎', 'open_hands': '👐', 'raised_hands': '🙌', 'clap': '👏', 'handshake': '🤝', 'pray': '🙏', 'writing': '✍️', 'nail': '💅', 'selfie': '🤳', 'muscle': '💪', 'leg': '🦵', 'foot': '🦶', 'ear': '👂', 'nose': '👃', 'brain': '🧠', 'eyes': '👀', 'eye': '👁️', 'tongue': '👅', 'lips': '👄', 'kiss': '💋', 'love_letter': '💌', 'cupid': '💘', 'gift_heart': '💝', 'revolving_hearts': '💞', 'two_hearts': '💕', 'heartbeat': '💓', 'pulse': '💗', 'sparkling_heart': '💖', 'gift': '🎁', 'balloon': '🎈', 'confetti': '🎊', 'tada': '🎉', 'wind_chime': '🎐', 'izakaya': '🏮', 'red_envelope': '🧧', 'ribbon': '🎀', 'reminder': '🔖', 'tickets': '🎟️', 'military': '🎖️', 'medal_sports': '🏅', 'medal_first': '🥇', 'medal_second': '🥈', 'medal_third': '🥉', 'soccer_ball': '⚽', 'baseball': '⚾', 'golf': '⛳', 'ice_hockey': '🏒', 'ski': '🎿', 'cricket': '🏏', 'volleyball': '🏐', 'rugby': '🏉', 'tennis': '🎾', 'ping_pong': '🏓', 'badminton': '🏸', 'hockey': '🏒', 'goal': '🥅', 'ice_skate': '⛸️', 'fishing': '🎣', 'mask': '🎭', 'art': '🎨', 'clapper': '🎬', 'microphone': '🎤', 'headphones': '🎧', 'musical_score': '🎼', 'musical_keyboard': '🎹', 'drum': '🥁', 'saxophone': '🎷', 'trumpet': '🎺', 'guitar': '🎸', 'violin': '🎻', 'video_game': '🎮', 'slot_machine': '🎰', 'dice': '🎲', 'puzzle': '🧩', 'teddy_bear': '🧸', 'framed_picture': '🖼️', 'thread': '🧵', 'yarn': '🧶', 'scissors': '✂️', 'knife': '🔪', 'dagger': '🗡️', 'crossed_swords': '⚔️', 'shield': '🛡️', 'smoking': '🚬', 'coffin': '⚰️', 'funeral': '⚱️', 'memento': '🗿', 'placard': '🪧', ' identification': '🪪', 'oil': '🛢️', 'bowl': '🥣', 'cup_straw': '🥤', 'chopsticks': '🥢', 'fork_knife': '🍽️', 'spoon': '🥄', 'cooking': '🍳', 'popcorn': '🍿', 'salt': '🧂', 'can': '🥫', 'bento': '🍱', 'rice': '🍙', 'onigiri': '🍙', 'dango': '🍡', 'crab': '🦀', 'lobster': '🦞', 'shrimp': '🦐', 'squid': '🦑', 'fried': '🍟', 'donut': '🍩', 'cookie': '🍪', 'chocolate': '🍫', 'candy': '🍬', 'lollipop': '🍭', 'custard': '🍮', 'honey': '🍯', 'baby_bottle': '🍼', 'milk': '🥛', 'coffee2': '☕', 'tea': '🍵', 'sake': '🍶', 'champagne': '🍾', 'wine': '🍷', 'cocktail': '🍸', 'tropical': '🍹', 'beer': '🍺', 'beers': '🍻', 'clinking': '🥂', 'whisky': '🥃', 'ice_cube': '🧊', 'spoon_straw': '🥄', 'bottle': '🫗', 'cup': '🫖', 'mate': '🧉', 'ice': '🧊', 'chopsticks2': '🥢', 'bowl2': '🍜', 'plate_cutlery': '🍽️', 'fork': '🍴', 'spoon2': '🥄', 'knife2': '🔪', 'amphora': '🏺', 'world_map': '🗺️', 'moyai': '🗿', 'nazar': '🧿', 'ocarina': '🪈', 'diya': '🪔', 'card': '💳', 'atm': '🏧', 'receipt': '🧾', 'abacus': '🧮', 'abacus2': '🧮', 'chart': '📈', 'bar_chart': '📊', 'clipboard': '📋', 'pushpin': '📌', 'round_pushpin': '📍', 'paperclip': '📎', 'scissors2': '✂️', 'triangular_ruler': '📐', 'straight_ruler': '📏', 'bookmark': '🔖', 'label': '🏷️', 'envelope2': '✉️', 'email2': '📧', 'incoming': '📥', 'outgoing': '📤', 'package2': '📦', 'mailbox_closed': '📪', 'mailbox_open': '📬', 'newspaper': '📰', 'rolled_up': '🗞️', 'bookmark_tabs': '📑', 'page_facing_up': '📄', 'page_with_curl': '📃', 'receipt': '🧾', 'ledger': '📒', 'notebook': '📓', 'closed_book': '📕', 'green_book': '📗', 'blue_book': '📘', 'orange_book': '📙', 'books': '📚', 'notebook_with_decorative': '📔', 'bookmark2': '🔖', 'money_with_wings': '💸', 'dollar': '💵', 'yen': '💴', 'euro': '💶', 'pound': '💷', 'coin': '🪙', 'yen2': '💰', 'wallet': '👛', 'purse2': '👛', 'credit_card': '💳', 'handbag2': '👜', 'briefcase2': '💼', 'receipt2': '🧾', 'chart2': '📈', 'chart_down': '📉', 'bar_chart2': '📊', 'pie_chart': '🥧', 'boxing': '🥊', 'martial': '🥋', 'running_shoe': '👟', 'ski2': '🎿', 'sled': '🛷', 'curling_stone': '🥌', 'trophy': '🏆', 'gold': '🥇', 'silver': '🥈', 'bronze': '🥉', 'medal2': '🏅', 'medal3': '🎖️', 'rosette': '🏵️', 'ribbon2': '🎀', 'reminder_ribbon': 'reminder_ribbon', 'ticket2': '🎟️', 'tickets2': '🎟️', 'admission': '🎫', 'pass': '🎫', 'passport2': '🛂', 'baggage_claim': '🛅', 'left_luggage2': '🛅', 'customs2': '🛃', 'warning2': '⚠️', 'children_crossing': '🚸', 'construction': '🚧', 'no_entry2': '🚫', 'no_bicycles': '🚳', 'no_smoking': '🚭', 'do_not': '🚯', 'no_pedestrians': '🚷', 'no_mobile': '📵', 'underage': '🔞', 'radioactive2': '☢️', 'biohazard2': '☣️', 'arrow_up': '⬆️', 'arrow_down': '⬇️', 'arrow_left': '⬅️', 'arrow_right': '➡️', 'arrow_upper_right': '↗️', 'arrow_lower_right': '↘️', 'arrow_lower_left': '↙️', 'arrow_upper_left': '↖️', 'arrow_up_down': '↕️', 'left_right': '↔️', 'arrow_right_hook': '↪️', 'leftwards_arrow': '↩️', 'arrow_heading_up': '⤴️', 'arrow_heading_down': '⤵️', 'arrow_clockwise': '🔄', 'arrow_counterclockwise': '🔃', 'arrow_back': '🔙', 'arrow_end': '🔚', 'arrow_on': '🔛', 'arrow_top': '🔝', 'soon': '🔜', 'arrow_doubles': '➿', 'arrow_doubles2': '➿', 'arrow_doubles3': '➿', 'arrow_doubles4': '➿', 'arrow_doubles5': '➿', 'arrow_doubles6': '➿', 'arrow_doubles7': '➿', 'arrow_doubles8': '➿' };
             const key = m.slice(1, -1);
@@ -23421,13 +26459,13 @@ function renderMarkdown(text) {
 
         if (inCodeBlock) {
             if (line.trim() === '```') {
-                const langAttr = codeBlockLang ? ' data-lang="' + codeBlockLang + '"' : '';
+                const langAttr = codeBlockLang ? ' data-lang="' + escapeMarkdownAttr(codeBlockLang) + '"' : '';
                 // F9: Apply syntax highlighting when a language tag is present
                 var highlightedCode = codeBlockContent;
                 if (codeBlockLang && typeof highlightSyntax === 'function') {
                     highlightedCode = highlightSyntax(codeBlockContent, 'code.' + codeBlockLang, '');
                 }
-                html += '<div style="position:relative;margin:8px 0"><pre style="background:#1e1e1e;border:1px solid #3d3d3d;border-radius:6px;padding:12px;margin:0;overflow-x:auto;font-family:monospace;font-size:13px;color:#d4d4d4;line-height:1.5"' + langAttr + '><code>' + highlightedCode + '</code></pre></div>';
+                html += '<div class="md-code-wrap"><pre class="md-pre"' + langAttr + '><code>' + highlightedCode + '</code></pre></div>';
                 codeBlockContent = '';
                 codeBlockLang = '';
                 inCodeBlock = false;
@@ -23509,16 +26547,13 @@ function renderMarkdown(text) {
         if (line.match(/^#{1,6}\s/)) {
             const level = line.match(/^(#{1,6})\s/)[1].length;
             const content = line.replace(/^#{1,6}\s+/, '');
-            const sizes = { 1: '22px', 2: '19px', 3: '16px', 4: '15px', 5: '14px', 6: '13px' };
-            const weights = { 1: '700', 2: '600', 3: '600', 4: '500', 5: '500', 6: '500' };
-            const margins = { 1: '16px 0 8px', 2: '14px 0 6px', 3: '12px 0 6px', 4: '10px 0 4px', 5: '8px 0 4px', 6: '6px 0 4px' };
-            html += '<h' + level + ' style="color:#e0e0e0;margin:' + margins[level] + ';font-size:' + sizes[level] + ';font-weight:' + weights[level] + '">' + inlineFormat(content) + '</h' + level + '>';
+            html += '<h' + level + ' class="md-h md-h' + level + '">' + inlineFormat(content) + '</h' + level + '>';
             continue;
         }
 
         if (line.match(/^(-{3,}|\*{3,}|_{3,})$/)) {
             closeTable();
-            html += '<hr style="border:none;border-top:1px solid #3d3d3d;margin:12px 0">';
+            html += '<hr class="md-hr">';
             continue;
         }
 
@@ -23528,7 +26563,7 @@ function renderMarkdown(text) {
             continue;
         }
 
-        html += '<div style="margin:4px 0;line-height:1.6">' + inlineFormat(line) + '</div>';
+        html += '<div class="md-p">' + inlineFormat(line) + '</div>';
     }
 
     closeBlockquote();
@@ -23889,7 +26924,7 @@ function renderUploadPreview() {
         video.controls = true;
         video.muted = true;
         video.playsInline = true;
-        video.style.borderRadius = '8px';
+        video.style.borderRadius = '', video.classList.add('u-28a50dd5');
         video.onloadeddata = function() { _applyUploadTransformsToPreview(); };
         preview.appendChild(video);
     } else if (file.type && file.type.startsWith('audio/')) {
@@ -23904,6 +26939,14 @@ function renderUploadPreview() {
 }
 
 function closeUploadModal() {
+    // Closing mid-upload IS cancelling it — the X, the backdrop and the Cancel
+    // button all land here, and every one of them has to stop the transfer and
+    // throw away what it already sent.
+    if (isUploading) { cancelUpload(); return; }
+    _closeUploadModalNow();
+}
+
+function _closeUploadModalNow() {
     const modal = document.getElementById('upload-modal');
     const previewEl = document.getElementById('upload-preview');
     if (previewEl) {
@@ -23943,14 +26986,16 @@ function _showUploadQuickActions() {
     var qa = document.getElementById('upload-quick-actions');
     if (!qa || selectedFiles.length === 0) { if (qa) qa.style.display = 'none'; return; }
     var file = selectedFiles[currentFileIndex];
-    var isText = file && (file.type.startsWith('text/') || file.name.match(/\.(txt|md|json|html|css|js|ts|py|java|c|cpp|h|hpp|rs|go|rb|php|xml|yaml|yml|toml|ini|cfg|conf|log|env|csv|tsv|sql|sh|bat|ps1|cmd|vue|svelte|jsx|tsx)$/i));
-    var isMedia = file && (file.type.startsWith('image/') || file.type.startsWith('video/') || file.type.startsWith('audio/') || file.type === 'application/pdf' || isText);
+    var isText = file && isEditableTextFile(file.name, file.type);
+    var isSheet = file && isSheetFile(file.name, file.type);
+    var isMedia = file && (file.type.startsWith('image/') || file.type.startsWith('video/') || file.type.startsWith('audio/') || file.type === 'application/pdf' || isText || isSheet);
     qa.style.display = isMedia ? 'flex' : 'none';
-    // Audio/PDF/Text get Edit only: the mirror/rotate quick buttons transform
-    // image/video previews, while audio, PDF, and text edits live inside the edit modal.
+    // Audio/PDF/Text/Spreadsheet get Edit only: the mirror/rotate quick buttons
+    // transform image/video previews, while the other edits live inside the
+    // edit modal.
     var isAudio = !!(file && file.type.startsWith('audio/'));
     var isPdf = !!(file && file.type === 'application/pdf');
-    var hideQuickTransform = isAudio || isPdf || isText;
+    var hideQuickTransform = isAudio || isPdf || isText || isSheet;
     ['upload-btn-mirror', 'upload-btn-rotate-left', 'upload-btn-rotate-right'].forEach(function(id) {
         var b = document.getElementById(id);
         if (b) b.style.display = hideQuickTransform ? 'none' : '';
@@ -25580,21 +28625,24 @@ function openTextEditorModal(file) {
             modal = document.createElement('div');
             modal.id = 'text-edit-modal';
             modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center';
-            modal.innerHTML = '<div style="background:#1a1a2e;border-radius:12px;width:90%;max-width:800px;max-height:85vh;display:flex;flex-direction:column;border:1px solid #333;overflow:hidden">'
-                + '<div style="padding:16px 20px;border-bottom:1px solid #333;display:flex;justify-content:space-between;align-items:center">'
-                + '<span style="color:#e0e0e0;font-size:16px;font-weight:600">📝 Edit Text</span>'
-                + '<span id="text-edit-filename" style="color:#888;font-size:13px"></span></div>'
-                + '<div style="flex:1;overflow:hidden;padding:0">'
-                + '<textarea id="text-edit-area" style="width:100%;height:100%;min-height:400px;background:#0d1117;color:#c9d1d9;border:none;padding:16px;font-family:Consolas,Monaco,monospace;font-size:14px;resize:none;outline:none;tab-size:4"></textarea>'
+            // Width/height use viewport units and the rows wrap, so the editor
+            // is usable on a phone (a fixed 800px box with a 400px-min textarea
+            // overflowed the screen).
+            modal.innerHTML = '<div class="u-7807d2f6" style="display:flex">'
+                + '<div class="u-a2f68c06" style="display:flex">'
+                + '<span class="u-f72d3dfa" ><svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg> Edit Text</span>'
+                + '<span class="u-0fd6d726" id="text-edit-filename" ></span></div>'
+                + '<div class="u-4dc2ab2b" >'
+                + '<textarea class="u-83fbfbba" id="text-edit-area" ></textarea>'
                 + '</div>'
-                + '<div style="padding:12px 20px;border-top:1px solid #333;display:flex;justify-content:space-between;align-items:center">'
-                + '<div style="display:flex;gap:8px">'
-                + '<button id="text-edit-undo" style="padding:6px 14px;border:1px solid #555;background:#2a2a3e;color:#e0e0e0;border-radius:6px;cursor:pointer;font-size:13px">' + icon('undo') + ' Undo</button>'
-                + '<button id="text-edit-redo" style="padding:6px 14px;border:1px solid #555;background:#2a2a3e;color:#e0e0e0;border-radius:6px;cursor:pointer;font-size:13px">' + icon('redo') + ' Redo</button>'
-                + '<span id="text-edit-info" style="color:#888;font-size:12px;margin-left:8px"></span></div>'
-                + '<div style="display:flex;gap:8px">'
-                + '<button id="text-edit-cancel" style="padding:8px 18px;border:none;background:#f44336;color:#fff;border-radius:6px;cursor:pointer;font-weight:600;font-size:13px">Cancel</button>'
-                + '<button id="text-edit-confirm" style="padding:8px 18px;border:none;background:#4caf50;color:#fff;border-radius:6px;cursor:pointer;font-weight:600;font-size:13px">' + icon('check') + ' Save & Upload</button>'
+                + '<div class="u-1965b8db" style="display:flex">'
+                + '<div class="u-33fcd4c3" style="display:flex">'
+                + '<button class="u-4eba1e04" id="text-edit-undo" >' + icon('undo') + ' Undo</button>'
+                + '<button class="u-4eba1e04" id="text-edit-redo" >' + icon('redo') + ' Redo</button>'
+                + '<span class="u-3b5a9e24" id="text-edit-info" ></span></div>'
+                + '<div class="u-33fcd4c3" style="display:flex">'
+                + '<button class="u-ea740c70" id="text-edit-cancel" >Cancel</button>'
+                + '<button class="u-911b78f9" id="text-edit-confirm" >' + icon('check') + ' Save & Upload</button>'
                 + '</div></div></div>';
             document.body.appendChild(modal);
             // Event handlers
@@ -25607,8 +28655,32 @@ function openTextEditorModal(file) {
                     modal.style.display = 'none';
                     return;
                 }
-                var ext = _textEditorState.fileName.split('.').pop() || 'txt';
-                var mimeMap = { 'txt': 'text/plain', 'md': 'text/markdown', 'json': 'application/json', 'html': 'text/html', 'css': 'text/css', 'js': 'application/javascript', 'ts': 'application/typescript', 'py': 'text/x-python', 'xml': 'application/xml', 'csv': 'text/csv', 'sql': 'text/plain', 'sh': 'text/x-shellscript' };
+                var ext = _textEditorState.fileName.split('.').pop().toLowerCase() || 'txt';
+                // A type for the formats the editor now opens; anything else is
+                // plain text, which is what the bytes actually are.
+                var mimeMap = {
+                    'txt': 'text/plain', 'text': 'text/plain', 'log': 'text/plain', 'md': 'text/markdown',
+                    'markdown': 'text/markdown', 'mdx': 'text/markdown', 'rst': 'text/plain',
+                    'json': 'application/json', 'json5': 'application/json', 'jsonc': 'application/json',
+                    'ndjson': 'application/x-ndjson', 'jsonl': 'application/x-ndjson',
+                    'yaml': 'text/yaml', 'yml': 'text/yaml', 'toml': 'application/toml',
+                    'ini': 'text/plain', 'cfg': 'text/plain', 'conf': 'text/plain', 'env': 'text/plain',
+                    'properties': 'text/plain', 'lock': 'text/plain',
+                    'csv': 'text/csv', 'tsv': 'text/tab-separated-values',
+                    'html': 'text/html', 'htm': 'text/html', 'xhtml': 'text/html',
+                    'css': 'text/css', 'scss': 'text/css', 'sass': 'text/css', 'less': 'text/css',
+                    'svg': 'image/svg+xml',
+                    'js': 'application/javascript', 'mjs': 'application/javascript', 'cjs': 'application/javascript',
+                    'jsx': 'text/jsx', 'tsx': 'text/tsx', 'ts': 'application/typescript',
+                    'vue': 'text/plain', 'svelte': 'text/plain',
+                    'py': 'text/x-python', 'rb': 'text/x-ruby', 'java': 'text/x-java',
+                    'c': 'text/x-c', 'h': 'text/x-c', 'cpp': 'text/x-c++', 'hpp': 'text/x-c++',
+                    'cs': 'text/x-csharp', 'go': 'text/x-go', 'rs': 'text/x-rust', 'php': 'text/x-php',
+                    'swift': 'text/x-swift', 'kt': 'text/x-kotlin', 'dart': 'text/x-dart',
+                    'xml': 'application/xml', 'sql': 'text/plain', 'graphql': 'text/plain',
+                    'sh': 'text/x-shellscript', 'bash': 'text/x-shellscript', 'zsh': 'text/x-shellscript',
+                    'bat': 'text/plain', 'cmd': 'text/plain', 'ps1': 'text/plain', 'vbs': 'text/plain',
+                };
                 var blob = new Blob([editedText], { type: (mimeMap[ext] || 'text/plain') + ';charset=utf-8' });
                 var newFile = new File([blob], _textEditorState.fileName, { type: blob.type, lastModified: Date.now() });
                 selectedFiles[currentFileIndex] = newFile;
@@ -25639,6 +28711,221 @@ function openTextEditorModal(file) {
         area.focus();
     };
     reader.readAsText(file);
+}
+
+// ===== Spreadsheet editor (xls / xlsx / ods) =====
+// SheetJS already ships for the viewer, so the editor reuses it: read the
+// workbook once, render every sheet as a contenteditable grid, and on save
+// write ONLY the cells the user changed back into the original workbook
+// object — untouched sheets, cell formats and formulas survive the round trip.
+var _sheetEditorState = null;
+
+function openSheetEditor(file) {
+    if (!window.DocPreview || !DocPreview.loadSheetJs) return;
+    DocPreview.loadSheetJs().then(function () {
+        if (!window.XLSX) throw new Error('SheetJS failed to load');
+        return file.arrayBuffer();
+    }).then(function (buf) {
+        var ext = file.name.split('.').pop().toLowerCase();
+        _sheetEditorState = {
+            fileName: file.name,
+            workbook: XLSX.read(buf, { type: 'array' }),
+            bookType: ext === 'xls' ? 'xls' : ext === 'ods' ? 'ods' : 'xlsx',
+            mime: ext === 'xls' ? 'application/vnd.ms-excel'
+                : ext === 'ods' ? 'application/vnd.oasis.opendocument.spreadsheet'
+                : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        };
+        _sheetBuildModal();
+    }).catch(function (e) {
+        if (window.showToast) showToast('Cannot edit this spreadsheet: ' + e.message);
+    });
+}
+
+function _sheetCellDisplay(cell) {
+    if (!cell) return '';
+    if (cell.w != null) return cell.w;
+    if (cell.v == null) return '';
+    return String(cell.v);
+}
+
+function _sheetHeadStyle(kind) {
+    // Column heads stick to the top, row numbers to the left, so a wide sheet
+    // stays readable while scrolling on a phone.
+    var pos = kind === 'corner' ? 'top:0;left:0;z-index:3;'
+        : kind === 'row' ? 'left:0;z-index:2;'
+        : 'top:0;';
+    return 'position:sticky;' + pos +
+        'background:#2a2a3e;color:#9aa0ae;font-weight:600;border:1px solid #333;padding:3px 7px;user-select:none';
+}
+
+function _sheetRenderTable(ws) {
+    var range = ws && ws['!ref'] ? XLSX.utils.decode_range(ws['!ref']) : null;
+    var startR = range ? range.s.r : 0, endR = range ? range.e.r : 0;
+    var startC = range ? range.s.c : 0, endC = range ? range.e.c : 0;
+    var table = document.createElement('table');
+    table.style.cssText = 'border-collapse:collapse;font-size:13px';
+    var hr = document.createElement('tr');
+    var corner = document.createElement('th');
+    corner.style.cssText = _sheetHeadStyle('corner');
+    hr.appendChild(corner);
+    for (var c = startC; c <= endC; c++) {
+        var th = document.createElement('th');
+        th.textContent = XLSX.utils.encode_col(c);
+        th.style.cssText = _sheetHeadStyle('col');
+        hr.appendChild(th);
+    }
+    var thead = document.createElement('thead');
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    for (var r = startR; r <= endR; r++) {
+        var tr = document.createElement('tr');
+        var rh = document.createElement('th');
+        rh.textContent = String(r + 1);
+        rh.style.cssText = _sheetHeadStyle('row');
+        tr.appendChild(rh);
+        for (var c2 = startC; c2 <= endC; c2++) {
+            var addr = XLSX.utils.encode_cell({ r: r, c: c2 });
+            var text = _sheetCellDisplay(ws ? ws[addr] : null);
+            var td = document.createElement('td');
+            td.contentEditable = 'true';
+            td.spellcheck = false;
+            td.dataset.addr = addr;
+            td.dataset.orig = text;
+            td.textContent = text;
+            td.style.cssText = 'border:1px solid #333;padding:4px 8px;white-space:nowrap;min-width:64px;max-width:320px;outline:none';
+            tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    return table;
+}
+
+function _sheetBuildModal() {
+    var st = _sheetEditorState;
+    var wb = st.workbook;
+    var modal = document.getElementById('sheet-edit-modal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'sheet-edit-modal';
+        // Viewport-sized with wrapping rows: usable on a phone as well as a
+        // desktop, same contract as the text editor above.
+        modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:10000;display:none;align-items:center;justify-content:center';
+        modal.innerHTML = '<div class="u-3c519abc" style="display:flex">'
+            + '<div class="u-a2f68c06" style="display:flex">'
+            + '<span class="u-f72d3dfa" ><svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg> Edit Spreadsheet</span>'
+            + '<span class="u-0e71be35" id="sheet-edit-filename" ></span></div>'
+            + '<div class="u-74c8be1e" id="sheet-edit-tabs" style="display:flex"></div>'
+            + '<div class="u-234d094d" id="sheet-edit-body" ></div>'
+            + '<div class="u-1965b8db" style="display:flex">'
+            + '<span class="u-557c1505" id="sheet-edit-info" ></span>'
+            + '<div class="u-33fcd4c3" style="display:flex">'
+            + '<button class="u-ea740c70" id="sheet-edit-cancel" >Cancel</button>'
+            + '<button class="u-911b78f9" id="sheet-edit-confirm" >Save &amp; Upload</button>'
+            + '</div></div></div>';
+        document.body.appendChild(modal);
+        document.getElementById('sheet-edit-cancel').onclick = function () {
+            modal.style.display = 'none';
+        };
+        document.getElementById('sheet-edit-confirm').onclick = _sheetSaveEdits;
+    }
+    document.getElementById('sheet-edit-filename').textContent = st.fileName;
+    var body = document.getElementById('sheet-edit-body');
+    body.innerHTML = '';
+    // Every sheet is rendered up front (the hidden ones too) so save can walk
+    // all of them without re-parsing the file.
+    wb.SheetNames.forEach(function (name, idx) {
+        var table = _sheetRenderTable(wb.Sheets[name]);
+        table.dataset.sheet = name;
+        table.style.display = idx === 0 ? '' : 'none';
+        body.appendChild(table);
+    });
+    var tabs = document.getElementById('sheet-edit-tabs');
+    tabs.innerHTML = '';
+    wb.SheetNames.forEach(function (name, idx) {
+        var tab = document.createElement('button');
+        tab.textContent = name;
+        tab.style.cssText = 'padding:5px 12px;border-radius:6px;border:1px solid #333;background:' +
+            (idx === 0 ? '#4fc3f7' : '#2a2a3e') + ';color:#e0e0e0;cursor:pointer;font-size:12px';
+        tab.onclick = function () {
+            body.querySelectorAll('table[data-sheet]').forEach(function (t) {
+                t.style.display = t.dataset.sheet === name ? '' : 'none';
+            });
+            tabs.querySelectorAll('button').forEach(function (b) { b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-abab0ce8'); });
+            tab.style.background = '', tab.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), tab.classList.add('u-57cd45d1');
+        };
+        tabs.appendChild(tab);
+    });
+    document.getElementById('sheet-edit-info').textContent =
+        wb.SheetNames.length + (wb.SheetNames.length === 1 ? ' sheet' : ' sheets') + ' · click a cell to edit';
+    modal.style.display = 'flex';
+}
+
+function _sheetApplyEdits(ws, table) {
+    var range = ws['!ref'] ? XLSX.utils.decode_range(ws['!ref']) : null;
+    var maxR = range ? range.e.r : -1, maxC = range ? range.e.c : -1;
+    var changed = false;
+    table.querySelectorAll('td[data-addr]').forEach(function (td) {
+        var text = td.textContent;
+        if (text === td.dataset.orig) return; // untouched cells keep their
+        // original object — formats, cached values and formulas intact.
+        var addr = td.dataset.addr;
+        if (text === '') {
+            delete ws[addr];
+            changed = true;
+            return;
+        }
+        var ref = XLSX.utils.decode_cell(addr);
+        var orig = ws[addr];
+        var t, v;
+        if (orig && orig.t === 'n' && isFinite(Number(text))) {
+            t = 'n'; v = Number(text);
+        } else if (orig && orig.t === 'b' && /^(true|false)$/i.test(text)) {
+            t = 'b'; v = text.toLowerCase() === 'true';
+        } else if (!orig && /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(text.trim())) {
+            // New cells only: infer a number, but keep leading zeros ("007")
+            // as the text they are.
+            t = 'n'; v = Number(text);
+        } else {
+            t = 's'; v = text;
+        }
+        var cell = { t: t, v: v };
+        if (orig && orig.z) cell.z = orig.z;
+        // Deliberately a fresh object: a formula the user typed over goes away.
+        ws[addr] = cell;
+        changed = true;
+        if (ref.r > maxR) maxR = ref.r;
+        if (ref.c > maxC) maxC = ref.c;
+    });
+    if (changed && maxR >= 0) {
+        ws['!ref'] = XLSX.utils.encode_range({
+            s: { r: range ? range.s.r : 0, c: range ? range.s.c : 0 },
+            e: { r: maxR, c: maxC },
+        });
+    }
+}
+
+function _sheetSaveEdits() {
+    var st = _sheetEditorState;
+    if (!st) return;
+    try {
+        document.querySelectorAll('#sheet-edit-body table[data-sheet]').forEach(function (table) {
+            var name = table.dataset.sheet;
+            if (!st.workbook.Sheets[name]) st.workbook.Sheets[name] = {};
+            _sheetApplyEdits(st.workbook.Sheets[name], table);
+        });
+        var out = XLSX.write(st.workbook, { bookType: st.bookType, type: 'array' });
+        var blob = new Blob([out], { type: st.mime });
+        var newFile = new File([blob], st.fileName, { type: st.mime, lastModified: Date.now() });
+        selectedFiles[currentFileIndex] = newFile;
+        _clearUploadEditState(currentFileIndex);
+        document.getElementById('sheet-edit-modal').style.display = 'none';
+        renderUploadPreview();
+        _showUploadQuickActions();
+    } catch (e) {
+        if (window.showToast) showToast('Could not save the spreadsheet: ' + e.message);
+    }
 }
 
 // G5 — client-side magic-byte validation. The server stores every upload as
@@ -25706,6 +28993,12 @@ async function uploadFileToServer(file) {
         throw new Error(magicErr);
     }
 
+    // One signal for the whole batch: an aborted request rejects immediately, so
+    // Cancel stops the transfer instead of only flipping a flag the next loop
+    // iteration would have noticed.
+    var signal = _uploadAbortController ? _uploadAbortController.signal : undefined;
+    var file_id = null;
+
     const fileKey = E2ECrypto.generateFileKey();
     const fileKeyB64 = E2ECrypto.arrayBufferToBase64(fileKey);
 
@@ -25713,45 +29006,59 @@ async function uploadFileToServer(file) {
     var rawMime = getCorrectMimeType(file.name, file.type) || 'application/octet-stream';
     var encMime = E2ECrypto.aeadEncrypt(rawMime, fileKey);
 
-    const initRes = await authFetch('/api/files/init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            size: file.size,
-            encrypted_mime: encMime.ciphertext,
-            mime_nonce: encMime.nonce
-        })
-    });
-    if (!initRes.ok) {
-        const err = await initRes.json();
-        throw new Error(err.error || 'Failed to initialize upload');
-    }
-    const { file_id } = await initRes.json();
-
-    const CHUNK_SIZE = 64 * 1024;
-    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-
-    for (let i = 0; i < totalChunks; i++) {
-        const start = i * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, file.size);
-        const chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
-        const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
-        const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
+    try {
+        const initRes = await authFetch('/api/files/init', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: encryptedChunk
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                size: file.size,
+                encrypted_mime: encMime.ciphertext,
+                mime_nonce: encMime.nonce
+            }),
+            signal: signal
         });
-        if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
+        if (!initRes.ok) {
+            const err = await initRes.json();
+            throw new Error(err.error || 'Failed to initialize upload');
+        }
+        file_id = (await initRes.json()).file_id;
+        _uploadInFlightFileId = file_id;
+
+        const CHUNK_SIZE = 64 * 1024;
+        const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+        for (let i = 0; i < totalChunks; i++) {
+            if (_uploadCancelled) throw new Error('Upload cancelled');
+            const start = i * CHUNK_SIZE;
+            const end = Math.min(start + CHUNK_SIZE, file.size);
+            const chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
+            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+            const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: encryptedChunk,
+                signal: signal
+            });
+            if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
+        }
+
+        const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST', signal: signal });
+        if (!completeRes.ok) throw new Error('Failed to finalize upload');
+
+        return {
+            type: 'file', file_id, filename: file.name,
+            mime_type: getCorrectMimeType(file.name, file.type) || 'application/octet-stream',
+            file_size: file.size, file_key: fileKeyB64
+        };
+    } catch (err) {
+        // Nothing was posted anywhere yet, so the bytes already on the server are
+        // garbage: delete the record and forget them. Without this the cancel was
+        // purely cosmetic and the partial upload sat there forever.
+        if (file_id) _purgeUploadFiles([file_id]);
+        throw err;
+    } finally {
+        if (_uploadInFlightFileId === file_id) _uploadInFlightFileId = null;
     }
-
-    const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST' });
-    if (!completeRes.ok) throw new Error('Failed to finalize upload');
-
-    return {
-        type: 'file', file_id, filename: file.name,
-        mime_type: getCorrectMimeType(file.name, file.type) || 'application/octet-stream',
-        file_size: file.size, file_key: fileKeyB64
-    };
 }
 
 async function startFileUpload() {
@@ -25762,6 +29069,8 @@ async function startFileUpload() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
     isUploading = true;
+    _uploadCancelled = false;
+    _uploadBatchFileIds = [];
     _uploadAbortController = new AbortController();
     const confirmBtn = document.getElementById('confirm-upload');
     const progressContainer = document.getElementById('upload-progress-container');
@@ -25788,6 +29097,10 @@ async function startFileUpload() {
             progressFill.style.width = Math.round(((uploadedFiles) / totalFiles) * 100) + '%';
             var transformedFile = await _applyUploadTransformsToFile(file, fi);
             const payload = await uploadFileToServer(transformedFile);
+            // Remember it: if the user cancels later in this batch, every file
+            // that already finished has to be deleted too, because no message
+            // references any of them yet.
+            if (payload && payload.file_id) _uploadBatchFileIds.push(payload.file_id);
             filePayloads.push(payload);
             uploadedFiles++;
             progressFill.style.width = Math.round((uploadedFiles / totalFiles) * 100) + '%';
@@ -25878,14 +29191,49 @@ async function startFileUpload() {
             }
         }
 
+        // The message now owns these files; they are no longer cancellable. The
+        // flag must be cleared BEFORE closeUploadModal, which treats a close
+        // while uploading as a cancel.
+        _uploadBatchFileIds = [];
+        isUploading = false;
         closeUploadModal();
     } catch (err) {
+        if (_uploadCancelled || (err && err.name === 'AbortError') || !isUploading) {
+            // Cancelled by the user: the in-flight file was purged by
+            // uploadFileToServer, the finished ones are purged here, and the
+            // modal is already gone — so no error banner.
+            _purgeUploadFiles(_uploadBatchFileIds);
+            _uploadBatchFileIds = [];
+            isUploading = false;
+            return;
+        }
         console.error('File upload failed:', err);
         errorEl.textContent = err.message || 'Upload failed';
         errorEl.style.display = 'block';
         confirmBtn.disabled = false;
         confirmBtn.textContent = 'Retry';
     }
+}
+
+/**
+ * Cancel an in-flight upload batch for real: abort the transfer, delete every
+ * file that already reached the server (in-flight and finished), then close the
+ * modal. Nothing was sent to a channel or DM, so nothing should remain.
+ */
+function cancelUpload() {
+    _uploadCancelled = true;
+    isUploading = false;   // stops the batch loop at its next check
+    const batch = _uploadBatchFileIds.slice();
+    _uploadBatchFileIds = [];
+    // The in-flight file is not in `batch` until it finishes, so it is purged by
+    // uploadFileToServer's own catch (which runs because of this abort).
+    if (_uploadAbortController) {
+        try { _uploadAbortController.abort(); } catch (_) {}
+        _uploadAbortController = null;
+    }
+    _purgeUploadFiles(batch);
+    _closeUploadModalNow();
+    if (typeof showToast === 'function') showToast('Upload cancelled');
 }
 
 function buildFileCardHtml(fileData) {
@@ -25911,7 +29259,7 @@ function buildFileCardHtml(fileData) {
                 '<span class="audio-file-icon">' + icon('music') + '</span>' +
                 '<span class="audio-file-name">' + escapeHtml(fileData.filename) + '</span>' +
                 '<span class="audio-file-meta">' + formatFileSize(fileData.file_size) + '</span>' +
-                '<button class="file-download-btn audio-download-btn" title="Download">⬇</button>' +
+                '<button class="file-download-btn audio-download-btn" title="Download"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
             '</div>' +
             '<div class="file-preview" ' +
                 'data-file-id="' + escapeAttr(fileData.file_id) + '" ' +
@@ -25940,7 +29288,7 @@ function buildFileCardHtml(fileData) {
         'data-file-name="' + escapeAttr(fileData.filename) + '" ' +
         'data-file-mime="' + escapeAttr(fileData.mime_type) + '" ' +
         'data-file-size="' + fileData.file_size + '">' +
-        '<button class="file-download-btn" title="Download">⬇</button>' +
+        '<button class="file-download-btn" title="Download"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
         (isDoc ? '<button class="file-doc-preview-btn" title="Preview document">' + icon('eye') + '</button>' : '') +
 
         '<div class="file-details">' +
@@ -25953,9 +29301,131 @@ function buildFileCardHtml(fileData) {
 
 let blobUrls = []; // Track blob URLs for cleanup
 
+// ── 3.5 (FEATURE_PLAN.md): drag a file OUT of the app ───────────────────
+// The data type that makes an OS drop target (Explorer/Finder, a mail client,
+// an editor) receive a real FILE instead of a URL string is Chromium's
+// `DownloadURL`; the page supplies a blob: URL it already holds after
+// decrypting. Decryption is async while dragstart must answer synchronously,
+// so the URL is warmed on pointerdown — every drag starts with a press — and
+// attached at dragstart. A cold drag (first touch of a file still being
+// fetched) has nothing to attach: it is cancelled with a word to the user
+// rather than silently producing a broken drop. The same decryption path as
+// Save-as, so nothing new is trusted; bytes only leave through the drop
+// target the user chose, and the URL is revoked with the other blob URLs when
+// the view changes.
+let _dragOutCache = {};    // fileId -> { url, name, mime }
+let _dragOutPending = {};  // fileId -> Promise
+
+function _dragOutCardInfo(card) {
+    if (!card || !card.dataset) return null;
+    var fid = card.dataset.fileId;
+    if (!fid) return null;
+    return {
+        id: fid,
+        key: card.dataset.fileKey || '',
+        name: card.dataset.fileName || 'download',
+        mime: card.dataset.fileMime || 'application/octet-stream',
+        size: parseInt(card.dataset.fileSize, 10) || 0,
+    };
+}
+
+function warmDragOut(card) {
+    var info = _dragOutCardInfo(card);
+    if (!info) return Promise.resolve(null);
+    if (_dragOutCache[info.id]) return Promise.resolve(_dragOutCache[info.id]);
+    if (_dragOutPending[info.id]) return _dragOutPending[info.id];
+    _dragOutPending[info.id] = (async function () {
+        var key = info.key;
+        // Same key-recovery fallback the download button uses.
+        if (!key) { try { key = await recoverAttachmentFileKey(info.id, card); } catch (_) {} }
+        if (!key) return null;
+        var blob = await downloadAndDecryptFile(info.id, key, info.mime, info.size);
+        if (!blob) return null;
+        _dragOutCache[info.id] = { url: URL.createObjectURL(blob), name: info.name, mime: info.mime };
+        return _dragOutCache[info.id];
+    })().catch(function () { return null; }).then(function (r) {
+        delete _dragOutPending[info.id];
+        return r;
+    });
+    return _dragOutPending[info.id];
+}
+
+// ---- Bounded message window -------------------------------------------------
+// The rendered history used to grow forever: #message-list kept every row ever
+// loaded, so layout/hit-testing/paint crept up with the channel, and every blob
+// URL referenced by a row pinned its decrypted bytes in memory. We now keep at
+// most MESSAGE_DOM_SOFT_CAP rows and trim without ever moving what the user is
+// looking at:
+//   * at the bottom -> drop the oldest rows above the viewport (the browser
+//     clamps scrollTop, so the view stays on the newest message), or
+//   * scrolled up   -> drop the newest rows that sit below the viewport, so the
+//     rows on screen keep their position exactly.
+var MESSAGE_DOM_SOFT_CAP = 600;
+var _messagePruneTimer = null;
+
+function _releaseRowObjects(row) {
+    try {
+        var media = row.querySelectorAll('img, video, source');
+        for (var i = 0; i < media.length; i++) {
+            var src = media[i].getAttribute('src') || '';
+            if (src.indexOf('blob:') !== 0) continue;
+            try { URL.revokeObjectURL(src); } catch (_) {}
+            try {
+                var at = blobUrls.indexOf(src);
+                if (at >= 0) blobUrls.splice(at, 1);
+            } catch (_) {}
+        }
+    } catch (_) {}
+}
+
+function pruneMessageWindow(list) {
+    if (!list) return;
+    var rows = list.querySelectorAll('.message');
+    var n = rows.length;
+    if (n <= MESSAGE_DOM_SOFT_CAP) return;
+    var remove = n - MESSAGE_DOM_SOFT_CAP;
+    var atBottom = (list.scrollHeight - list.scrollTop - list.clientHeight) < 150;
+    var dropped = 0;
+    if (atBottom) {
+        for (var i = 0; i < remove; i++) {
+            _releaseRowObjects(rows[i]);
+            rows[i].remove();
+            dropped++;
+        }
+    } else {
+        var viewBottom = list.scrollTop + list.clientHeight + 200;
+        for (var j = n - 1; j >= 0 && remove > 0; j--) {
+            if (rows[j].offsetTop <= viewBottom) break;
+            _releaseRowObjects(rows[j]);
+            rows[j].remove();
+            remove--;
+            dropped++;
+        }
+    }
+    if (dropped) {
+        try { window.__messageWindowTrimmed = (window.__messageWindowTrimmed || 0) + dropped; } catch (_) {}
+    }
+}
+
+function _scheduleMessagePrune() {
+    if (_messagePruneTimer) return;
+    _messagePruneTimer = setTimeout(function () {
+        _messagePruneTimer = null;
+        pruneMessageWindow(document.getElementById('message-list'));
+    }, 500);
+}
+
 function revokeBlobUrls() {
     for (const u of blobUrls) { try { URL.revokeObjectURL(u); } catch (_) {} }
     blobUrls = [];
+    // 3.5: the drag-out cache holds decrypted bytes behind blob URLs too, so it
+    // has exactly the same lifetime as the blobUrls list.
+    try {
+        for (var _dk in _dragOutCache) {
+            if (_dragOutCache[_dk] && _dragOutCache[_dk].url) URL.revokeObjectURL(_dragOutCache[_dk].url);
+        }
+    } catch (_) {}
+    _dragOutCache = {};
 }
 
 /**
@@ -26235,8 +29705,10 @@ async function loadMediaPreview(container, fileData) {
             audio.src = url;
             audio.style.width = '100%';
             audio.onerror = () => {
-                console.warn('Audio preview failed:', blob.type, blob.size, 'file:', fileData.filename);
-                container.innerHTML = '<span style="font-size:24px">🎵</span><span style="color:var(--text-muted);font-size:13px">Audio preview unavailable</span>';
+                // No filename: it is decrypted user content, and the console is
+                // a surface the project's own R3 rule keeps plaintext out of.
+                console.warn('Audio preview failed:', blob.type, blob.size);
+                container.innerHTML = '<span class="u-81351bd1" ><svg class="ui-icon" width="24" height="24"><use href="#icon-music"/></svg></span><span class="u-aad8e636" >Audio preview unavailable</span>';
             };
             // Custom loop toggle next to the native player.
             const audioWrap = document.createElement('div');
@@ -26307,12 +29779,12 @@ async function loadMediaPreview(container, fileData) {
                 var docIcon = getFileIcon(fileData.mime_type, fileData.filename);
                 container.innerHTML = '<div class="doc-preview-hint" style="display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--bg-secondary,rgba(255,255,255,0.05));border-radius:8px;cursor:pointer;transition:background .15s" ' +
                     'title="Click to preview">' +
-                    '<span style="font-size:24px">' + docIcon + '</span>' +
-                    '<div style="flex:1;min-width:0">' +
-                        '<div style="font-size:13px;color:var(--text-primary,#eee);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(fileData.filename) + '</div>' +
-                        '<div style="font-size:11px;color:var(--text-muted,#999)">' + formatFileSize(fileData.file_size) + ' — click to preview</div>' +
+                    '<span class="u-81351bd1" >' + docIcon + '</span>' +
+                    '<div class="u-59eddc67" >' +
+                        '<div class="u-28256b04" >' + escapeHtml(fileData.filename) + '</div>' +
+                        '<div class="u-f61207b2" >' + formatFileSize(fileData.file_size) + ' — click to preview</div>' +
                     '</div>' +
-                    '<span style="font-size:18px;opacity:0.6">' + icon('eye', 18) + '</span>' +
+                    '<span class="u-50f2bef5" >' + icon('eye', 18) + '</span>' +
                     '</div>';
                 // Click to open preview modal
                 container.querySelector('.doc-preview-hint').addEventListener('click', function () {
@@ -26343,31 +29815,26 @@ async function downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize) {
     const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
     const totalChunks = fileSize ? Math.ceil(fileSize / CHUNK_PLAINTEXT) : Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
-    const decryptedChunks = [];
+    // The whole encrypted body is already in `data` before any decryption: one
+    // request, then decrypt. Decrypting straight into one output buffer (instead
+    // of an array holding every chunk AND a second concatenated copy) keeps peak
+    // memory near "ciphertext + one plaintext" rather than double the plaintext —
+    // which is what a weak device feels on a large image or GIF.
+    const result = new Uint8Array(data.length);
+    let offset = 0;
     for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_ENCRYPTED_FULL;
-        let chunkData;
-        if (i < totalChunks - 1) {
-            chunkData = data.slice(start, start + CHUNK_ENCRYPTED_FULL);
-        } else {
-            chunkData = data.slice(start);
-        }
+        const chunkData = (i < totalChunks - 1)
+            ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
+            : data.subarray(start);
         if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
         const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
-        decryptedChunks.push(decrypted);
-    }
-
-    let totalLength = 0;
-    for (const c of decryptedChunks) totalLength += c.length;
-    const result = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const c of decryptedChunks) {
-        result.set(c, offset);
-        offset += c.length;
+        result.set(decrypted, offset);
+        offset += decrypted.length;
     }
 
     const normalizedMime = mimeType && mimeType.startsWith('audio/') ? normalizeAudioMimeType(mimeType) : (mimeType || 'application/octet-stream');
-    return new Blob([result], { type: normalizedMime });
+    return new Blob([result.subarray(0, offset)], { type: normalizedMime });
 }
 
 // Same multi-chunk decryption as downloadAndDecryptFile, but accepts Uint8Array key directly
@@ -26382,73 +29849,64 @@ async function downloadAndDecryptStickerData(fileId, fileKey, mimeType) {
     const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
     const totalChunks = Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
-    const decryptedChunks = [];
+    // One output buffer, as in `downloadAndDecryptFile` (see the note there).
+    const result = new Uint8Array(data.length);
+    let offset = 0;
     for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_ENCRYPTED_FULL;
-        let chunkData;
-        if (i < totalChunks - 1) {
-            chunkData = data.slice(start, start + CHUNK_ENCRYPTED_FULL);
-        } else {
-            chunkData = data.slice(start);
-        }
+        const chunkData = (i < totalChunks - 1)
+            ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
+            : data.subarray(start);
         if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
         const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
-        decryptedChunks.push(decrypted);
+        result.set(decrypted, offset);
+        offset += decrypted.length;
     }
 
-    let totalLength = 0;
-    for (const c of decryptedChunks) totalLength += c.length;
-    const result = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const c of decryptedChunks) {
-        result.set(c, offset);
-        offset += c.length;
-    }
-
-    return new Blob([result], { type: mimeType || 'image/png' });
+    return new Blob([result.subarray(0, offset)], { type: mimeType || 'image/png' });
 }
 
 async function downloadFileById(fileId, fileKeyB64, filename, mimeType, fileSize) {
     try {
         const blob = await downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize);
-        const url = URL.createObjectURL(blob);
-        blobUrls.push(url);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => {
-            URL.revokeObjectURL(url);
-            blobUrls = blobUrls.filter(u => u !== url);
-        }, 5000);
+        // Inside the shell an <a download> on a blob: URL is a silent no-op, so
+        // this goes through triggerBlobDownload, which reaches the native save
+        // bridge when there is one and falls back to a plain download otherwise.
+        triggerBlobDownload(blob, filename);
     } catch (e) {
         console.error('Download failed:', e);
         alert('Failed to download file: ' + e.message);
     }
 }
 
-function downloadBlobAs(url, filename, mimeType) {
-    const a = document.createElement('a');
-    a.href = url;
-    const ext = mimeType ? mimeType.split('/')[1] || 'png' : 'png';
-    a.download = filename + '.' + ext;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-}
-
-// Download an in-memory blob under an EXACT filename (no extension guessed /
-// appended) — used by the multi-file "Download all" zip.
-function triggerBlobDownload(blob, filename) {
-    const url = URL.createObjectURL(blob);
+// The plain-browser download: an anchor with `download` on it. This is the
+// fallback everywhere below — a real browser needs nothing else, while both
+// shells silently drop the click, so those paths go native first.
+function _anchorDownload(url, filename) {
     const a = document.createElement('a');
     a.href = url;
     a.download = filename || 'download';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+}
+
+function downloadBlobAs(url, filename, mimeType) {
+    const ext = mimeType ? mimeType.split('/')[1] || 'png' : 'png';
+    const full = filename + '.' + ext;
+    // saveUrlAs (box-shell.js) is native-first inside a shell and a plain
+    // download everywhere else — see the native save bridge notes above.
+    if (typeof window.saveUrlAs === 'function') { window.saveUrlAs(url, full, mimeType); return; }
+    _anchorDownload(url, full);
+}
+
+// Download an in-memory blob under an EXACT filename (no extension guessed /
+// appended) — used by the multi-file "Download all" zip.
+function triggerBlobDownload(blob, filename) {
+    const name = filename || 'download';
+    if (typeof window.saveBlobToDisk === 'function') { window.saveBlobToDisk(blob, name); return; }
+    const url = URL.createObjectURL(blob);
+    _anchorDownload(url, name);
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 5000);
 }
 
@@ -26504,12 +29962,12 @@ async function downloadAllGalleryFiles(gallery, btn) {
             const fsize = parseInt(card.getAttribute('data-file-size'), 10) || 0;
             let key = card.getAttribute('data-file-key') || '';
             if (!key) { try { key = await recoverAttachmentFileKey(fid, card); } catch (_) {} }
-            if (!key) { console.warn('Download all: no key for', fname); continue; }
+            if (!key) { console.warn('Download all: skipped one attachment (no key)'); continue; }
             try {
                 const blob = await downloadAndDecryptFile(fid, key, fmime, fsize);
                 files.push({ name: uniqueZipEntryName(used, fname), blob: blob });
             } catch (err) {
-                console.warn('Download all: skipped', fname, err);
+                console.warn('Download all: skipped one attachment:', (err && err.message) || err);
             }
         }
         if (files.length === 0) { showToast('Could not download those files'); return; }
@@ -26602,7 +30060,19 @@ function showContextMenuAt(e, items) {
         if (!it || (it.label === undefined && it.action === undefined)) return; // skip separators/nulls
         var item = document.createElement('div');
         item.className = 'context-menu-item' + (it.danger ? ' context-menu-danger' : '') + (it.disabled ? ' disabled' : '');
-        item.textContent = it.label; // textContent — never inject
+        // An item may carry `icon` (a sprite name) — render the glyph next to
+        // the label. The icon markup comes from the trusted local icon() sprite
+        // helper; the LABEL is always inserted as text, never as HTML, so a
+        // filename/channel/user name in a label can't inject markup.
+        if (it.icon && typeof icon === 'function') {
+            item.innerHTML = icon(it.icon, it.iconSize || 14);
+            var _lbl = document.createElement('span');
+            _lbl.className = 'context-menu-label';
+            _lbl.textContent = it.label;
+            item.appendChild(_lbl);
+        } else {
+            item.textContent = it.label; // textContent — never inject
+        }
         if (it.disabled) {
             item.style.opacity = '0.4';
             item.style.cursor = 'default';
@@ -26643,10 +30113,34 @@ function showContextDownloadMenu(e, src, label, filename, mimeType, onClick) {
 // ---------------------------------------------------------------------------
 // Copy message media / attachments to the clipboard
 // ---------------------------------------------------------------------------
-// Chrome only accepts a small set of clipboard image types (image/png above
-// all), so non-PNG images are re-encoded through a canvas first. Everything
-// else is attempted with its real MIME type; if the browser refuses we say so
-// honestly instead of silently doing nothing.
+// Three mechanisms, because no single one covers every file:
+//
+//  * **Images** go through the page's own clipboard (`navigator.clipboard`), so
+//    a pasted sticker arrives as a picture in an editor instead of as a file.
+//    Chrome takes only a small set of image types (image/png above all), so any
+//    other image is re-encoded through a canvas first.
+//  * **Every other type** is handed to the shell (`copyFileToOsClipboard`). The
+//    async Clipboard API accepts text/plain, text/html and image/png and
+//    nothing else — `clipboard.write()` with a real file type is refused *by the
+//    engine*, which is what the old "this browser only allows images" message
+//    was really reporting. A file needs a platform format (Windows CF_HDROP, the
+//    macOS file pasteboard, X11/Wayland text/uri-list, an Android FileProvider
+//    URI) and only native code can build one.
+//
+//    The bytes travel as **base64 inside a JSON argument**, on desktop and
+//    Android alike. Desktop used to send them as one raw request body, which is
+//    smaller and never a string — and which, it turned out, cannot be relied on:
+//    the page is served by a *server-supplied* CSP, and the app's own server
+//    sends `connect-src 'self' ws: wss:`, so the engine blocks Tauri's
+//    custom-protocol IPC endpoint (`http://ipc.localhost`). Tauri notices, falls
+//    back to its `postMessage` interface, and that interface serialises the
+//    payload as JSON and **cannot carry a request body at all** — so the shell
+//    answered "expected the raw request body" and every file copy inside the app
+//    ended in "this browser only allows images" while the user was *in* the app.
+//  * **A plain browser** — the app opened from the server in a normal browser,
+//    with no shell behind it — can do neither for a file, so it says exactly
+//    that and points at Save a copy. A silent no-op would look like a broken
+//    button.
 function clipboardImageSupported() {
     return !!(navigator.clipboard && window.ClipboardItem);
 }
@@ -26669,27 +30163,93 @@ function blobToPngBlob(blob) {
     });
 }
 
-async function copyBlobToClipboard(blob, label) {
-    if (!clipboardImageSupported()) {
-        showToast('This browser cannot copy files to the clipboard');
-        return false;
-    }
-    var type = blob.type || 'application/octet-stream';
-    if (type.indexOf('image/') === 0 && type !== 'image/png') {
-        var png = await blobToPngBlob(blob);
-        if (png) { blob = png; type = 'image/png'; }
+// The largest file worth handing to the shell as one base64 string. Mirrors the
+// shell's own ceiling (box-shell: `MAX_CLIPBOARD_BYTES` / the Kotlin half's
+// `MAX_SHARED_FILE_BYTES`) — the page checks it too, and *before* it builds the
+// payload: assembling 1.3x of a gigabyte only to be refused is the crash, not
+// the fix. Keep the numbers in step with the shell.
+var CLIPBOARD_SHELL_MAX_BYTES = 25 * 1024 * 1024;
+
+// Ask the shell to put the decrypted file on the OS clipboard.
+//
+// A file on the clipboard *is* a path on every platform, so the shell writes
+// the bytes into the app's own cache directory and hands the path over in the
+// platform's file format — on Android a `FileProvider` URI, which is what a
+// paste in another app reads.
+//
+// Resolves `{ ok: true }` only when the OS took it, and `{ ok: false, reason }`
+// with the shell's own words when it refused (too large, a held clipboard, a
+// permission), or `{ ok: false }` with no reason when there is no shell at all
+// — the caller keeps a visible fallback for every case, so a refusal is never
+// silent.
+async function copyFileToOsClipboard(blob, filename, mime) {
+    var t = window.__TAURI__;
+    if (!t || !t.core || typeof t.core.invoke !== 'function') return { ok: false };
+    var name = filename || 'attachment';
+    if (!blob || !blob.size) return { ok: false, reason: 'the file is empty' };
+    if (blob.size > CLIPBOARD_SHELL_MAX_BYTES) {
+        return {
+            ok: false,
+            reason: 'it is over ' + (CLIPBOARD_SHELL_MAX_BYTES / (1024 * 1024)) + ' MB, more than a clipboard copy carries',
+        };
     }
     try {
-        var item = {};
-        item[type] = blob;
-        await navigator.clipboard.write([new ClipboardItem(item)]);
-        showToast((label || (type.indexOf('image/') === 0 ? 'Image' : 'File')) + ' copied to clipboard');
-        return true;
+        await t.core.invoke('plugin:box-shell|copyFileToClipboard', {
+            name: name,
+            mime: mime || 'application/octet-stream',
+            data: E2ECrypto.arrayBufferToBase64(await blob.arrayBuffer()),
+        });
+        return { ok: true };
     } catch (err) {
-        console.warn('Clipboard write failed:', err);
-        showToast('Could not copy that file type — this browser only allows images');
-        return false;
+        console.warn('Native clipboard copy failed:', err);
+        return { ok: false, reason: (err && err.message) ? String(err.message) : String(err) };
     }
+}
+
+// Copy a blob to the clipboard under its own name.
+async function copyBlobToClipboard(blob, label, filename, mime) {
+    var type = blob.type || mime || 'application/octet-stream';
+    var name = filename || ('copied.' + (type.split('/')[1] || 'bin'));
+
+    // Images first: the page's own clipboard makes a paste arrive as a picture
+    // (which is what a sticker is for), and PNG is a type the engine accepts.
+    if (type.indexOf('image/') === 0 && clipboardImageSupported()) {
+        var imgBlob = blob;
+        var imgType = type;
+        if (imgType !== 'image/png') {
+            var png = await blobToPngBlob(blob);
+            if (png) { imgBlob = png; imgType = 'image/png'; }
+        }
+        try {
+            var item = {};
+            item[imgType] = imgBlob;
+            await navigator.clipboard.write([new ClipboardItem(item)]);
+            showToast((label || 'Image') + ' copied to clipboard');
+            return true;
+        } catch (err) {
+            // Not fatal: an image is still a file, and the shell can copy it as
+            // one. Fall through.
+            console.warn('Image clipboard write failed:', err);
+        }
+    }
+
+    var copy = await copyFileToOsClipboard(blob, name, type);
+    if (copy.ok) {
+        showToast('"' + name + '" copied to clipboard — paste it anywhere');
+        return true;
+    }
+
+    // Two different refusals deserve two different sentences: inside the app the
+    // shell was there and said why (too large, clipboard held by another app,
+    // permission), while a plain browser genuinely cannot put a file on the
+    // clipboard at all.
+    if (copy.reason) {
+        showToast('Could not copy "' + name + '" to the clipboard: ' + copy.reason);
+    } else {
+        showToast('Copying a file to the clipboard needs the app — this browser only allows images. ' +
+            'Use "Save a copy" to download "' + name + '" instead');
+    }
+    return false;
 }
 
 // Right-click a rendered image (sticker / GIF / file preview) → copy its bytes.
@@ -26699,7 +30259,7 @@ async function copyImageElementToClipboard(imgEl, label) {
     try {
         var res = await fetch(src);
         if (!res.ok) throw new Error('fetch ' + res.status);
-        await copyBlobToClipboard(await res.blob(), label);
+        await copyBlobToClipboard(await res.blob(), label, label);
     } catch (err) {
         console.warn('Copy image failed:', err);
         showToast('Could not copy that image');
@@ -26719,7 +30279,7 @@ async function copyAttachmentToClipboard(card) {
         if (!key) { try { key = await recoverAttachmentFileKey(fileId, card); } catch (_) {} }
         if (!key) throw new Error('file key unavailable');
         var blob = await downloadAndDecryptFile(fileId, key, mime, size);
-        await copyBlobToClipboard(blob, (mime.indexOf('image/') === 0 ? 'Image "' + filename + '"' : 'File "' + filename + '"'));
+        await copyBlobToClipboard(blob, (mime.indexOf('image/') === 0 ? 'Image "' + filename + '"' : 'File "' + filename + '"'), filename, mime);
     } catch (err) {
         console.warn('Copy attachment failed:', err);
         showToast('Could not copy "' + filename + '"');
@@ -26750,8 +30310,8 @@ function showAttachmentContextMenu(e, card) {
     var isImage = mime.indexOf('image/') === 0;
     var name = card.getAttribute('data-file-name') || 'file';
     showContextMenuAt(e, [
-        { label: '⬇ Download ' + name, action: function () { downloadAttachmentFromCard(card); } },
-        { label: (isImage ? '🖼 Copy image' : '📋 Copy file'), action: function () { copyAttachmentToClipboard(card); } },
+        { icon: 'download', label: 'Download ' + name, action: function () { downloadAttachmentFromCard(card); } },
+        { icon: isImage ? 'image' : 'clipboard', label: isImage ? 'Copy image' : 'Copy file', action: function () { copyAttachmentToClipboard(card); } },
     ]);
 }
 
@@ -26793,8 +30353,8 @@ function handleMediaContextMenu(e) {
         var src = emojiImg.currentSrc || emojiImg.src;
         if (!src) return false;
         showContextMenuAt(e, [
-            { label: '⬇ Download :' + name + ':', action: function () { downloadBlobAs(src, safeDownloadName(name, 'emoji') + '.png', 'image/png'); } },
-            { label: '🖼 Copy image', action: function () { copyImageElementToClipboard(emojiImg, 'Emoji'); } },
+            { icon: 'download', label: 'Download :' + name + ':', action: function () { downloadBlobAs(src, safeDownloadName(name, 'emoji') + '.png', 'image/png'); } },
+            { icon: 'image', label: 'Copy image', action: function () { copyImageElementToClipboard(emojiImg, 'Emoji'); } },
         ]);
         return true;
     }
@@ -26808,8 +30368,8 @@ function handleMediaContextMenu(e) {
         var sName = (stickerContainer._stickerData && stickerContainer._stickerData.sticker_name) || 'sticker';
         var sMime = stickerContainer.getAttribute('data-mime-type') || 'image/png';
         showContextMenuAt(e, [
-            { label: '⬇ Download ' + sName, action: function () { downloadBlobAs(sUrl, safeDownloadName(sName, 'sticker'), sMime); } },
-            { label: '🖼 Copy image', action: function () { copyImageElementToClipboard(sImg, 'Sticker'); } },
+            { icon: 'download', label: 'Download ' + sName, action: function () { downloadBlobAs(sUrl, safeDownloadName(sName, 'sticker'), sMime); } },
+            { icon: 'image', label: 'Copy image', action: function () { copyImageElementToClipboard(sImg, 'Sticker'); } },
         ]);
         return true;
     }
@@ -26824,8 +30384,8 @@ function handleMediaContextMenu(e) {
         if (!gifUrl) return false;
         var gifName = (gifBtn && gifBtn.getAttribute('data-filename')) || 'sticker.gif';
         showContextMenuAt(e, [
-            { label: '⬇ Download GIF', action: function () { downloadRemoteAs(gifUrl, gifName, 'image/gif'); } },
-            { label: '🖼 Copy image', action: function () { copyImageElementToClipboard(gifImg, 'GIF'); } },
+            { icon: 'download', label: 'Download GIF', action: function () { downloadRemoteAs(gifUrl, gifName, 'image/gif'); } },
+            { icon: 'image', label: 'Copy image', action: function () { copyImageElementToClipboard(gifImg, 'GIF'); } },
         ]);
         return true;
     }
@@ -26937,8 +30497,8 @@ function openMediaViewer(url, type, fileData, galleryItems) {
         const audioInfo = document.createElement('div');
         audioInfo.style.cssText = 'text-align:center;color:#fff;padding:40px 20px;max-width:400px';
         const audioFilename = (fileData && fileData.filename) ? escapeHtml(fileData.filename) : 'Audio';
-        audioInfo.innerHTML = '<div style="font-size:64px;margin-bottom:16px">&#127925;</div>' +
-            '<div style="font-size:16px;margin-bottom:20px;word-break:break-all;opacity:0.9">' + audioFilename + '</div>';
+        audioInfo.innerHTML = '<div class="u-7cbd797d" >&#127925;</div>' +
+            '<div class="u-b4088674" >' + audioFilename + '</div>';
         content.appendChild(audioInfo);
         audio.src = url;
         audio.controls = false;
@@ -26964,7 +30524,7 @@ function openMediaViewer(url, type, fileData, galleryItems) {
 
         const header = document.createElement('div');
         header.className = 'text-viewer-header';
-        header.innerHTML = '<span class="text-viewer-icon">' + (isMd ? '📝' : '📄') + '</span><span class="text-viewer-filename">' + escapeHtml(filename) + '</span><span class="text-viewer-meta">' + formatFileSize(fullText.length) + '</span>';
+        header.innerHTML = '<span class="text-viewer-icon">' + (isMd ? '<svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg>' : '<svg class="ui-icon" width="16" height="16"><use href="#icon-clipboard"/></svg>') + '</span><span class="text-viewer-filename">' + escapeHtml(filename) + '</span><span class="text-viewer-meta">' + formatFileSize(fullText.length) + '</span>';
         wrapper.appendChild(header);
 
         const codeEl = document.createElement('div');
@@ -27019,7 +30579,7 @@ function openMediaViewer(url, type, fileData, galleryItems) {
     }
 
     viewer.style.display = 'flex';
-    document.body.style.overflow = 'hidden';
+    document.body.classList.remove('u-69824400'), document.body.classList.add('u-69824400');
 }
 
 function viewerKeyHandler(e) {
@@ -27055,7 +30615,7 @@ function navigateViewer(direction) {
         const img = document.createElement('img');
         img.src = item.url;
         img.draggable = false;
-        img.onerror = () => { content.innerHTML = '<div style="color:#fff;text-align:center;padding:40px">Failed to load image</div>'; };
+        img.onerror = () => { content.innerHTML = '<div class="u-a6f880c2" >Failed to load image</div>'; };
         img.addEventListener('mousedown', (e) => {
             e.preventDefault();
             if (!viewerZoomed) {
@@ -27077,7 +30637,7 @@ function navigateViewer(direction) {
         video.src = item.url;
         video.controls = false;
         video.playsInline = true;
-        video.onerror = () => { content.innerHTML = '<div style="color:#fff;text-align:center;padding:40px">Failed to load video</div>'; };
+        video.onerror = () => { content.innerHTML = '<div class="u-a6f880c2" >Failed to load video</div>'; };
         content.appendChild(video);
         videoControls.style.display = 'flex';
         audioControls.style.display = 'none';
@@ -27086,7 +30646,7 @@ function navigateViewer(direction) {
         const audio = document.createElement('audio');
         audio.src = item.url;
         audio.controls = false;
-        audio.onerror = () => { content.innerHTML = '<div style="color:#fff;text-align:center;padding:40px">Failed to load audio</div>'; };
+        audio.onerror = () => { content.innerHTML = '<div class="u-a6f880c2" >Failed to load audio</div>'; };
         content.appendChild(audio);
         videoControls.style.display = 'none';
         audioControls.style.display = 'flex';
@@ -27107,7 +30667,7 @@ function navigateViewer(direction) {
 
         const header = document.createElement('div');
         header.className = 'text-viewer-header';
-        header.innerHTML = '<span class="text-viewer-icon">' + (isMd ? '📝' : '📄') + '</span><span class="text-viewer-filename">' + escapeHtml(filename) + '</span><span class="text-viewer-meta">' + formatFileSize(fullText.length) + '</span>';
+        header.innerHTML = '<span class="text-viewer-icon">' + (isMd ? '<svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg>' : '<svg class="ui-icon" width="16" height="16"><use href="#icon-clipboard"/></svg>') + '</span><span class="text-viewer-filename">' + escapeHtml(filename) + '</span><span class="text-viewer-meta">' + formatFileSize(fullText.length) + '</span>';
         wrapper.appendChild(header);
 
         const codeEl = document.createElement('div');
@@ -27181,7 +30741,7 @@ function closeMediaViewer() {
     // Do NOT revoke - shared with inline preview
     content.innerHTML = '';
     viewer.style.display = 'none';
-    document.body.style.overflow = '';
+    document.body.style.overflow = '', document.body.classList.remove('u-69824400');
     viewerZoomed = false;
     document.getElementById('video-controls').style.display = 'none';
     document.getElementById('audio-controls').style.display = 'none';
@@ -28008,7 +31568,7 @@ function renderEmojiGrid(container, searchQuery) {
     grid.className = 'emoji-grid';
 
     if (filtered !== null && filtered.length === 0) {
-        grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;color:#888;padding:20px;font-size:13px;">No emojis matching &quot;' + escapeHtml(searchQuery) + '&quot;</div>';
+        grid.innerHTML = '<div class="u-cbf99aca" >No emojis matching &quot;' + escapeHtml(searchQuery) + '&quot;</div>';
         container.appendChild(grid);
         return;
     }
@@ -28408,7 +31968,7 @@ function renderStickerGrid(container) {
     loadUserStickers().then(stickers => {
         container.innerHTML = '';
         if (!stickers || stickers.length === 0) {
-            container.innerHTML = '<div style="text-align:center;color:#888;padding:20px;font-size:13px;">No stickers yet. Use the + tab to upload one.</div>';
+            container.innerHTML = '<div class="u-9c7335bf" >No stickers yet. Use the + tab to upload one.</div>';
             return;
         }
         const searchBar = document.createElement('div');
@@ -28561,7 +32121,7 @@ function renderGifPanel(container, searchQuery) {
         }
         
         if (gifs.length === 0) {
-            grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;color:#888;padding:20px;font-size:13px;">' +
+            grid.innerHTML = '<div class="u-cbf99aca" >' +
                 (query ? 'No GIFs matching &quot;' + escapeHtml(query) + '&quot;' : 'No GIFs yet. Upload one from the + tab.') +
                 '</div>';
             return;
@@ -28865,15 +32425,15 @@ async function sendStickerMessage(sticker) {
 function renderUploadStickerPanel(container) {
     const wrap = document.createElement('div');
     wrap.style.cssText = 'padding:16px;text-align:center;';
-    wrap.innerHTML = '<p style="color:#888;font-size:13px;margin-bottom:12px;">Add to your personal collection</p>' +
-        '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">' +
-        '<button id="sticker-upload-trigger" style="background:var(--accent);color:var(--bg-primary);border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">' + icon('image') + ' Upload Sticker</button>' +
-        '<button id="gif-upload-trigger" style="background:#2a6a3a;color:#fff;border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">' + icon('video') + ' Upload GIF</button>' +
-        '<button id="emoji-upload-trigger" style="background:#6a3a8a;color:#fff;border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">😊 Upload Emoji</button>' +
+    wrap.innerHTML = '<p class="u-696ae0ee" >Add to your personal collection</p>' +
+        '<div class="u-a142aabb" style="display:flex">' +
+        '<button class="u-79fb88bd" id="sticker-upload-trigger" >' + icon('image') + ' Upload Sticker</button>' +
+        '<button class="u-2b9c48bc" id="gif-upload-trigger" >' + icon('video') + ' Upload GIF</button>' +
+        '<button class="u-5f6fbce5" id="emoji-upload-trigger" >😊 Upload Emoji</button>' +
         '</div>' +
-        '<p style="color:#666;font-size:11px;margin-top:10px;">Emoji: small inline images • use :emoji_name: in messages to insert</p>' +
-        '<p style="color:#666;font-size:11px;margin-top:4px;">Stickers: cropped to square • GIFs always uploaded as-is</p>' +
-        '<div style="margin-top:16px;"><button id="sticker-upload-cancel-btn" style="background:rgba(255,255,255,0.1);color:#aaa;border:1px solid #444;padding:8px 20px;border-radius:8px;font-size:13px;cursor:pointer;transition:all 0.15s;">Cancel</button></div>';
+        '<p class="u-a4bd636e" >Emoji: small inline images • use :emoji_name: in messages to insert</p>' +
+        '<p class="u-30016dd2" >Stickers: cropped to square • GIFs always uploaded as-is</p>' +
+        '<div class="u-8a359a76" ><button class="u-1f0f0af8" id="sticker-upload-cancel-btn" >Cancel</button></div>';
     container.appendChild(wrap);
 
     // Cancel button closes the sticker panel
@@ -28975,6 +32535,9 @@ function setupStickerUploadModal() {
 
     if (cancelBtn) {
         cancelBtn.addEventListener('click', () => {
+            // Cancel during the transfer stops it and deletes the partial file.
+            var stickerFile = _stickerUploadAbort;
+            if (stickerFile) { try { stickerFile.abort(); } catch (_) {} }
             document.getElementById('sticker-upload-modal').style.display = 'none';
             resetStickerUpload();
         });
@@ -29205,6 +32768,12 @@ async function processAndUploadSticker() {
     if (progressText) progressText.textContent = 'Processing image...';
     if (progressFill) progressFill.style.width = '2%';
 
+    // Abortable like the attachment uploader: cancelling the sticker/GIF/emoji
+    // upload must stop the transfer and delete the file it already created.
+    _stickerUploadAbort = new AbortController();
+    var stickerSignal = _stickerUploadAbort.signal;
+    var stickerFileId = null;
+
     try {
         const img = stickerCropState.image;
         const originalFile = stickerCropState.file;
@@ -29275,10 +32844,12 @@ async function processAndUploadSticker() {
         const initRes = await authFetch('/api/files/init', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ size: blob.size })
+            body: JSON.stringify({ size: blob.size }),
+            signal: stickerSignal
         });
         if (!initRes.ok) { const errText = await initRes.text(); console.error('Upload init failed:', initRes.status, errText); throw new Error('Failed to initialize upload (HTTP ' + initRes.status + ')'); }
         const { file_id } = await initRes.json();
+        stickerFileId = file_id;
 
         // Read blob and upload in 64KB encrypted chunks
         const fileData = new Uint8Array(await blob.arrayBuffer());
@@ -29295,12 +32866,13 @@ async function processAndUploadSticker() {
             const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
-                body: encryptedChunk
+                body: encryptedChunk,
+                signal: stickerSignal
             });
             if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
         }
 
-        const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST' });
+        const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST', signal: stickerSignal });
         if (!completeRes.ok) throw new Error('Failed to finalize upload');
 
         // Register as user sticker. All types store their random shareable key
@@ -29363,8 +32935,14 @@ async function processAndUploadSticker() {
         }
 
     } catch (e) {
-        if (errorDiv) { errorDiv.textContent = e.message || 'Upload failed'; errorDiv.style.display = 'block'; }
+        // Whatever reached the server belongs to a cancelled/failed upload: the
+        // sticker was never registered, so no message can reference it.
+        if (stickerFileId) _purgeUploadFiles([stickerFileId]);
         if (progressContainer) progressContainer.style.display = 'none';
+        if (e && e.name === 'AbortError') return;   // cancelled — the modal is gone
+        if (errorDiv) { errorDiv.textContent = e.message || 'Upload failed'; errorDiv.style.display = 'block'; }
+    } finally {
+        _stickerUploadAbort = null;
     }
 }
 
@@ -29401,14 +32979,14 @@ function showDmForwardModal() {
 async function loadDmForwardList() {
     const list = document.getElementById('dm-forward-list');
     if (!list) return;
-    list.innerHTML = '<div style="color:#888;padding:12px;">Loading friends...</div>';
+    list.innerHTML = '<div class="u-645f25b7" >Loading friends...</div>';
     try {
         // Use already-loaded dmConversations data
         if (!dmConversations || dmConversations.length === 0) {
             await loadDmConversations();
         }
         if (!Array.isArray(dmConversations) || dmConversations.length === 0) {
-            list.innerHTML = '<div style="color:#666;padding:12px;font-size:13px;">No friends to forward to.</div>';
+            list.innerHTML = '<div class="u-cd87cd9e" >No friends to forward to.</div>';
             return;
         }
         let html = '';
@@ -29423,20 +33001,20 @@ async function loadDmForwardList() {
             var fwdColor = (_fwdCache && _fwdCache.username_color) || null;
             var fwdBorderColor = (_fwdCache && _fwdCache.username_border_color) || null;
             var fwdNameStyle = fwdColor ? 'font-size:14px;color:' + fwdColor + ';text-shadow:' + getDisplayNameTextShadow(fwdColor, fwdBorderColor) : 'font-size:14px;color:var(--text-primary)';
-            var usernameHtml = (c.other_username && fwdDisplayName !== c.other_username) ? '<span style="font-size:12px;color:var(--text-muted);margin-left:6px;">@' + escapeHtml(c.other_username) + '</span>' : '';
+            var usernameHtml = (c.other_username && fwdDisplayName !== c.other_username) ? '<span class="u-dfc3cbc1" >@' + escapeHtml(c.other_username) + '</span>' : '';
             html += '<div class="dm-forward-item" data-user-id="' + c.other_user_id + '" data-username="' + escapeAttr(c.other_username) + '" data-dm-channel-id="' + escapeAttr(c.dm_channel_id || '') + '" data-search-term="' + escapeAttr((fwdDisplayName + ' ' + (c.other_username || '')).toLowerCase()) + '" style="display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;border-radius:6px;border-bottom:1px solid var(--bg-border);transition:background .15s;">' +
                 avatarHtml +
                 '<span style="' + fwdNameStyle + ';">' + escapeHtml(fwdDisplayName) + usernameHtml + '</span>' +
                 '</div>';
         }
         if (!html) {
-            list.innerHTML = '<div style="color:#666;padding:12px;font-size:13px;">No friends to forward to.</div>';
+            list.innerHTML = '<div class="u-cd87cd9e" >No friends to forward to.</div>';
             return;
         }
         list.innerHTML = html;
         list.querySelectorAll('.dm-forward-item').forEach(item => {
             item.addEventListener('mouseenter', () => item.style.background = 'rgba(79,195,247,0.08)');
-            item.addEventListener('mouseleave', () => item.style.background = '');
+            item.addEventListener('mouseleave', () => item.style.background = '', item.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'));
             item.addEventListener('click', () => {
                 const userId = item.dataset.userId;
                 const username = item.dataset.username;
@@ -29447,7 +33025,7 @@ async function loadDmForwardList() {
             });
         });
     } catch (e) {
-        list.innerHTML = '<div style="color:#666;padding:12px;">Failed to load friends.</div>';
+        list.innerHTML = '<div class="u-9e4aa9b0" >Failed to load friends.</div>';
     }
     // Wire up DM search
     var dmSearchInput = document.getElementById('dm-forward-search');
@@ -29617,119 +33195,283 @@ async function decryptProfilePicData(fileKey, data) {
     const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
     const totalChunks = Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
-    const decryptedChunks = [];
+    // One output buffer, decrypted in place as each chunk arrives, so an avatar
+    // never needs the ciphertext plus two copies of the plaintext at once.
+    const result = new Uint8Array(data.length);
+    let offset = 0;
     for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_ENCRYPTED_FULL;
-        let chunkData;
-        if (i < totalChunks - 1) {
-            chunkData = data.slice(start, start + CHUNK_ENCRYPTED_FULL);
-        } else {
-            chunkData = data.slice(start);
-        }
+        const chunkData = (i < totalChunks - 1)
+            ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
+            : data.subarray(start);
         if (chunkData.length < 40) {
             // Too small to be an encrypted chunk - probably not encrypted data
             return null;
         }
         try {
             const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
-            decryptedChunks.push(decrypted);
+            result.set(decrypted, offset);
+            offset += decrypted.length;
         } catch (e) {
             return null; // Decryption failed - not encrypted or wrong key
         }
     }
-
-    let totalLength = 0;
-    for (const c of decryptedChunks) totalLength += c.length;
-    const result = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const c of decryptedChunks) {
-        result.set(c, offset);
-        offset += c.length;
-    }
-    return result;
+    return result.subarray(0, offset);
 }
 
-function getProfilePicUrl(fileId, userId) {
+// ===== Profile-picture auto-load =====
+// Its own setting, independent of autoLoadPreviews: a long member list or DM
+// sidebar would otherwise fetch and decrypt every avatar the moment it renders.
+// With it off, placeholders stay as the user's initial until clicked, and every
+// fetch path goes through getProfilePicUrl(), so one gate covers all surfaces
+// (message avatars, DM rows, member list, mentions, search, hover cards).
+function profilePicsAutoLoadEnabled() {
+    return localStorage.getItem('autoLoadProfilePics') !== 'false';
+}
+
+// Cache keys of pictures a fetch is already running for. The mutation observer
+// below must never re-arm these as "click to load" while they are in flight.
+var _pfpLoading = {};
+var _pfpObserver = null;
+
+// Turn every placeholder waiting for a picture into a click-to-load avatar.
+// Idempotent, and skips in-flight fetches so a user-initiated load survives.
+function markProfilePicsManual(root) {
+    var scope = (root && root.querySelectorAll) ? root : document;
+    var nodes = scope.querySelectorAll('[data-profile-pic-load]');
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var key = el.getAttribute('data-profile-pic-load');
+        if (!key || _pfpLoading[key]) continue;
+        el.removeAttribute('data-profile-pic-load');
+        el.setAttribute('data-profile-pic-manual', key);
+        if (!el.getAttribute('title')) el.setAttribute('title', 'Click to load profile picture');
+        el.style.cursor = 'pointer';
+    }
+}
+
+function _pfpObserverPush(mutations) {
+    for (var i = 0; i < mutations.length; i++) {
+        var added = mutations[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+            var n = added[j];
+            if (!n || n.nodeType !== 1) continue;
+            // Mark the node itself plus everything under it.
+            if (n.getAttribute) {
+                var own = n.getAttribute('data-profile-pic-load');
+                if (own && !_pfpLoading[own]) {
+                    n.removeAttribute('data-profile-pic-load');
+                    n.setAttribute('data-profile-pic-manual', own);
+                    if (!n.getAttribute('title')) n.setAttribute('title', 'Click to load profile picture');
+                    n.style.cursor = '', n.classList.remove('u-3b6a3a65', 'u-2a9295c3'), n.classList.add('u-3b6a3a65');
+                }
+            }
+            if (n.querySelectorAll) markProfilePicsManual(n);
+        }
+    }
+}
+
+// Apply the setting: with it off, watch for new placeholders and mark them;
+// with it on, stop watching and load everything that was waiting for a click.
+function setProfilePicsAutoLoad(enabled) {
+    if (enabled) {
+        if (_pfpObserver) { _pfpObserver.disconnect(); _pfpObserver = null; }
+        var pending = document.querySelectorAll('[data-profile-pic-manual]');
+        var seen = {};
+        for (var i = 0; i < pending.length; i++) {
+            var el = pending[i];
+            var key = el.getAttribute('data-profile-pic-manual');
+            el.removeAttribute('data-profile-pic-manual');
+            el.removeAttribute('title');
+            el.style.cursor = '', el.classList.remove('u-3b6a3a65', 'u-2a9295c3');
+            if (!key) continue;
+            el.setAttribute('data-profile-pic-load', key);
+            if (seen[key]) continue;
+            seen[key] = true;
+            var idx = key.indexOf(':');
+            if (idx > 0) getProfilePicUrl(key.slice(idx + 1), key.slice(0, idx), { manual: true });
+        }
+    } else {
+        if (!_pfpObserver && typeof MutationObserver !== 'undefined') {
+            _pfpObserver = new MutationObserver(_pfpObserverPush);
+            _pfpObserver.observe(document.documentElement, { childList: true, subtree: true });
+        }
+        markProfilePicsManual(document);
+    }
+}
+
+// Clicking a marked avatar loads just that picture. No preventDefault: the
+// places that own the click (a message avatar opening the profile card, a DM
+// row opening the conversation) keep working, and those views load their own
+// copy anyway.
+document.addEventListener('click', function (e) {
+    if (profilePicsAutoLoadEnabled()) return;
+    var el = e.target && e.target.closest ? e.target.closest('[data-profile-pic-manual]') : null;
+    if (!el) return;
+    var key = el.getAttribute('data-profile-pic-manual');
+    if (!key) return;
+    var idx = key.indexOf(':');
+    if (idx <= 0) return;
+    el.removeAttribute('data-profile-pic-manual');
+    el.removeAttribute('title');
+    el.style.cursor = '', el.classList.remove('u-3b6a3a65', 'u-2a9295c3');
+    el.setAttribute('data-profile-pic-load', key);
+    getProfilePicUrl(key.slice(idx + 1), key.slice(0, idx), { manual: true });
+});
+
+// Some render paths only carry the sender's HMAC hash, but userDisplayNameCache
+// (and everything else keyed by user) uses the raw UUID. Resolve it back through
+// the DM list, the open server's member list, or our own id.
+function resolveRawUserId(userId) {
+    if (!userId || userId.length !== 64 || !/^[a-f0-9]{64}$/i.test(userId)) return userId;
+    var _hk = cachedHmacKey();
+    if (!_hk) return userId;
+    var resolved = userId;
+    // Try DM conversations to find the raw UUID
+    for (var _ci = 0; _ci < (dmConversations || []).length; _ci++) {
+        var _c = dmConversations[_ci];
+        if (_c && _c.other_user_id && E2ECrypto.hmacHex(_hk, _c.other_user_id) === userId) {
+            return _c.other_user_id;
+        }
+    }
+    // If not found in DMs, try the server member list
+    if (currentServerMemberList && currentServerMemberList.length > 0) {
+        for (var _mi = 0; _mi < currentServerMemberList.length; _mi++) {
+            var _m = currentServerMemberList[_mi];
+            if (_m && _m.id && E2ECrypto.hmacHex(_hk, _m.id) === userId) {
+                return _m.id;
+            }
+        }
+    }
+    // Check if it's our own HMAC hash
+    if (user && E2ECrypto.hmacHex(_hk, user.id) === userId) return user.id;
+    return resolved;
+}
+
+// The 360x360 preview that belongs to the picture identified by (userId, fileId),
+// if this client holds one: { fileId, key } where key may be null (id known,
+// key still missing). Both the resolved UUID and the raw id are tried, because
+// callers pass either.
+function _pfpThumbFor(fileId, uidA, uidB) {
+    try {
+        var entries = [];
+        var push = function (uid) {
+            if (!uid) return;
+            if (user && uid === user.id) {
+                if (!myProfile) return;
+                if (entries.indexOf(myProfile) === -1) entries.push(myProfile);
+            }
+            if (userDisplayNameCache[uid] && entries.indexOf(userDisplayNameCache[uid]) === -1) {
+                entries.push(userDisplayNameCache[uid]);
+            }
+        };
+        push(uidA);
+        push(uidB);
+        for (var i = 0; i < entries.length; i++) {
+            var e = entries[i];
+            if (!e || !e.profile_picture_thumb_file_id) continue;
+            // Only trust a preview that claims to belong to the picture we are
+            // about to render — a stale entry must never show the wrong person.
+            var ePic = e.profile_picture_file_id;
+            if (ePic && ePic !== fileId && e.profile_picture_file_id_hash !== fileId) continue;
+            var key = e.profile_picture_thumb_file_key || null;
+            if (!key) {
+                try { key = fileKeyCache.get(e.profile_picture_thumb_file_id); } catch (_) {}
+            }
+            // Without the preview's own key we cannot decrypt it, so it is not
+            // used at all: the caller falls back to the full-size picture.
+            if (!key) continue;
+            return { fileId: e.profile_picture_thumb_file_id, key: key };
+        }
+    } catch (_) {}
+    return null;
+}
+
+function getProfilePicUrl(fileId, userId, opts) {
     if (!fileId || !userId) return null;
     var cacheKey = userId + ':' + fileId;
     if (profilePicCache[cacheKey]) return profilePicCache[cacheKey];
+    // Auto-load off: this call is a render-time prefetch, not a user request,
+    // so leave the picture alone and let the placeholder ask for a click.
+    if (!(opts && opts.manual) && !profilePicsAutoLoadEnabled()) {
+        markProfilePicsManual(document);
+        return null;
+    }
+    _pfpLoading[cacheKey] = true;
     
-    // Use hash-based URL if fileId looks like a SHA-256 hex hash (64 hex chars)
+    // Prefer the 360x360 preview when we hold it: avatars are 32-64px, so they
+    // should never download (or decode) the full-size original. The cache key
+    // stays the full-size id, so every placeholder already in the DOM keeps
+    // matching without a single change at the render sites.
+    var _resolvedUserId = resolveRawUserId(userId);
+    var _thumb = (opts && opts.noThumb) ? null : _pfpThumbFor(fileId, _resolvedUserId, userId);
+    var fetchId = _thumb ? _thumb.fileId : fileId;
+    var _fetchIsThumb = !!_thumb;
+
+    // Use hash-based URL if fetchId looks like a SHA-256 hex hash (64 hex chars)
     // Otherwise use the raw file_id URL (for backward compatibility)
-    var isHash = /^[a-f0-9]{64}$/i.test(fileId);
-    var urlPath = isHash ? '/api/files/by-hash/' + fileId + '/download' : '/api/files/' + fileId + '/download';
+    var isHash = /^[a-f0-9]{64}$/i.test(fetchId);
+    var urlPath = isHash ? '/api/files/by-hash/' + fetchId + '/download' : '/api/files/' + fetchId + '/download';
     
     // Fetch encrypted file and update DOM when done (or fail cleanly)
     authFetch(urlPath).then(async function (res) {
         var cacheKeyForLoad = cacheKey;
+        // A preview that cannot be fetched, keyed or decrypted must never cost
+        // this render: fall back to the full-size picture (this is exactly what
+        // accounts without a preview do from the start).
+        var retryWithFullSize = function () {
+            if (!_fetchIsThumb || (opts && opts.noThumb)) return;
+            setTimeout(function () {
+                getProfilePicUrl(fileId, userId, { manual: opts && opts.manual, noThumb: true });
+            }, 0);
+        };
         try {
-            if (!res.ok) return;
+            if (!res.ok) {
+                retryWithFullSize();
+                return;
+            }
             var encryptedArray = new Uint8Array(await res.arrayBuffer());
-            
-            // Get the file key from cache, own profile, or fetch user's profile
-            var fileKeyB64 = null;
-            
-            // Resolve userId to a raw UUID if it looks like an HMAC hash (64 hex chars)
-            // userDisplayNameCache is keyed by raw UUID, so HMAC-hashed lookups fail silently
-            var _resolvedUserId = userId;
-            if (userId && userId.length === 64 && /^[a-f0-9]{64}$/i.test(userId)) {
-                var _hk = localStorage.getItem('e2e_hmac_key');
-                if (_hk) {
-                    // Try DM conversations to find the raw UUID
-                    for (var _ci = 0; _ci < (dmConversations || []).length; _ci++) {
-                        var _c = dmConversations[_ci];
-                        if (_c && _c.other_user_id && E2ECrypto.hmacHex(_hk, _c.other_user_id) === userId) {
-                            _resolvedUserId = _c.other_user_id;
-                            break;
-                        }
-                    }
-                    // If not found in DMs, try server member list
-                    if (_resolvedUserId === userId && currentServerMemberList && currentServerMemberList.length > 0) {
-                        for (var _mi = 0; _mi < currentServerMemberList.length; _mi++) {
-                            var _m = currentServerMemberList[_mi];
-                            if (_m && _m.id && E2ECrypto.hmacHex(_hk, _m.id) === userId) {
-                                _resolvedUserId = _m.id;
-                                break;
-                            }
-                        }
-                    }
-                    // Check if it's our own HMAC hash
-                    if (_resolvedUserId === userId && user) {
-                        var _myHmac = E2ECrypto.hmacHex(_hk, user.id);
-                        if (_myHmac === userId) _resolvedUserId = user.id;
-                    }
-                }
-            }
-            
+
+            // Get the file key from cache, own profile, or fetch user's profile.
+            // A preview's key is resolved together with its id, so it is already here.
+            var fileKeyB64 = (_thumb && _thumb.key) ? _thumb.key : null;
+
             // Try own profile first
-            if (myProfile && myProfile.profile_picture_file_id === fileId && myProfile.profile_picture_file_key) {
-                fileKeyB64 = myProfile.profile_picture_file_key;
+            if (!fileKeyB64 && myProfile && myProfile.profile_picture_file_id === fileId) {
+                fileKeyB64 = _fetchIsThumb
+                    ? (myProfile.profile_picture_thumb_file_key || null)
+                    : (myProfile.profile_picture_file_key || null);
             }
-            
+
             // Try userDisplayNameCache using resolved UUID
-            if (!fileKeyB64 && userDisplayNameCache[_resolvedUserId] && userDisplayNameCache[_resolvedUserId].profile_picture_file_key) {
-                fileKeyB64 = userDisplayNameCache[_resolvedUserId].profile_picture_file_key;
+            if (!fileKeyB64 && userDisplayNameCache[_resolvedUserId]) {
+                fileKeyB64 = _fetchIsThumb
+                    ? (userDisplayNameCache[_resolvedUserId].profile_picture_thumb_file_key || null)
+                    : (userDisplayNameCache[_resolvedUserId].profile_picture_file_key || null);
             }
             // Also try with the raw userId (for cases where it's already a UUID)
-            if (!fileKeyB64 && userId !== _resolvedUserId && userDisplayNameCache[userId] && userDisplayNameCache[userId].profile_picture_file_key) {
-                fileKeyB64 = userDisplayNameCache[userId].profile_picture_file_key;
+            if (!fileKeyB64 && userId !== _resolvedUserId && userDisplayNameCache[userId]) {
+                fileKeyB64 = _fetchIsThumb
+                    ? (userDisplayNameCache[userId].profile_picture_thumb_file_key || null)
+                    : (userDisplayNameCache[userId].profile_picture_file_key || null);
             }
-            
+
             // Try fileKeyCache (for file attachment keys, not profile pics)
             if (!fileKeyB64) {
-                fileKeyB64 = fileKeyCache.get(fileId);
+                fileKeyB64 = fileKeyCache.get(fetchId);
             }
-            
-            // Fallback: try legacy profileKeyCache for backward compatibility
-            if (!fileKeyB64) {
+
+            // Fallback: try legacy profileKeyCache for backward compatibility.
+            // Full-size only: a picture key can never decrypt a preview.
+            if (!fileKeyB64 && !_fetchIsThumb) {
                 fileKeyB64 = profileKeyCache[cacheKeyForLoad];
             }
-            
+
             // Persist a resolved key into the fkc_* media cache so it survives
             // the next page load even if profile_key_cache / display-name cache
             // are later evicted.
             if (fileKeyB64) {
-                try { fileKeyCache.set(fileId, fileKeyB64); } catch (_) {}
+                try { fileKeyCache.set(fetchId, fileKeyB64); } catch (_) {}
             }
             
             // Fetch user's profile to get the file key
@@ -29741,24 +33483,31 @@ function getProfilePicUrl(fileId, userId) {
                         // For own user: decrypt encrypted_pic_key with identity key
                         if (profileData && _resolvedUserId === (user && user.id)) {
                             var identForDec = E2ECrypto.getIdentityKeyPair();
-                            if (identForDec && profileData.encrypted_pic_key && profileData.pic_key_nonce) {
+                            // Own profile: the server holds the identity-key encrypted
+                            // copy of whichever file we are fetching (preview or full).
+                            var encKeyField = _fetchIsThumb ? 'encrypted_pic_thumb_key' : 'encrypted_pic_key';
+                            var encNonceField = _fetchIsThumb ? 'pic_thumb_key_nonce' : 'pic_key_nonce';
+                            if (identForDec && profileData[encKeyField] && profileData[encNonceField]) {
                                 try {
-                                    var decB64 = E2ECrypto.decodeEncryptedFileKey(profileData.encrypted_pic_key + ':' + profileData.pic_key_nonce, identForDec.privateKey);
+                                    var decB64 = E2ECrypto.decodeEncryptedFileKey(profileData[encKeyField] + ':' + profileData[encNonceField], identForDec.privateKey);
                                     if (decB64) {
                                         fileKeyB64 = decB64;
-                                        fileKeyCache.set(fileId, fileKeyB64);
+                                        fileKeyCache.set(fetchId, fileKeyB64);
                                         if (!userDisplayNameCache[_resolvedUserId]) userDisplayNameCache[_resolvedUserId] = {};
-                                        userDisplayNameCache[_resolvedUserId].profile_picture_file_key = fileKeyB64;
+                                        if (_fetchIsThumb) userDisplayNameCache[_resolvedUserId].profile_picture_thumb_file_key = fileKeyB64;
+                                        else userDisplayNameCache[_resolvedUserId].profile_picture_file_key = fileKeyB64;
                                     }
                                 } catch (e) {}
                             }
                             if (!fileKeyB64) {
                                 decryptOwnProfileFileKeys(profileData);
-                                if (profileData.profile_picture_file_key) {
-                                    fileKeyB64 = profileData.profile_picture_file_key;
-                                    fileKeyCache.set(fileId, fileKeyB64);
+                                var ownRawKey = _fetchIsThumb ? profileData.profile_picture_thumb_file_key : profileData.profile_picture_file_key;
+                                if (ownRawKey) {
+                                    fileKeyB64 = ownRawKey;
+                                    fileKeyCache.set(fetchId, fileKeyB64);
                                     if (!userDisplayNameCache[_resolvedUserId]) userDisplayNameCache[_resolvedUserId] = {};
-                                    userDisplayNameCache[_resolvedUserId].profile_picture_file_key = fileKeyB64;
+                                    if (_fetchIsThumb) userDisplayNameCache[_resolvedUserId].profile_picture_thumb_file_key = fileKeyB64;
+                                    else userDisplayNameCache[_resolvedUserId].profile_picture_file_key = fileKeyB64;
                                 }
                             }
                         } else if (profileData && _resolvedUserId !== (user && user.id)) {
@@ -29784,16 +33533,19 @@ function getProfilePicUrl(fileId, userId) {
             }
             
             var blob;
-            if (!fileKeyB64) return;
+            if (!fileKeyB64) {
+                retryWithFullSize();
+                return;
+            }
             try {
                 var actualKeyB64 = fileKeyB64;
                 var identity = E2ECrypto.getIdentityKeyPair();
-                var isOwnPic = myProfile && myProfile.profile_picture_file_id === fileId;
+                var isOwnPic = myProfile && (myProfile.profile_picture_file_id === fileId || (_fetchIsThumb && myProfile.profile_picture_thumb_file_id === fetchId));
                 if (identity && fileKeyB64.indexOf(':') > 0 && isOwnPic) {
                     var decryptedKey = E2ECrypto.decodeEncryptedFileKey(fileKeyB64, identity.privateKey);
                     if (decryptedKey) actualKeyB64 = decryptedKey;
                 }
-                if (actualKeyB64.indexOf(':') > 0) {
+                if (actualKeyB64.indexOf(':') > 0 && !_fetchIsThumb) {
                     var cachedKey = profileKeyCache[cacheKeyForLoad];
                     if (cachedKey && cachedKey.indexOf(':') === -1) {
                         actualKeyB64 = cachedKey;
@@ -29802,15 +33554,19 @@ function getProfilePicUrl(fileId, userId) {
                 if (actualKeyB64.indexOf(':') > 0) return;
                 var fileKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(actualKeyB64));
                 var decrypted = await decryptProfilePicData(fileKey, encryptedArray);
-                if (!decrypted) return;
+                if (!decrypted) {
+                    retryWithFullSize();
+                    return;
+                }
                 blob = new Blob([decrypted], { type: 'image/png' });
             } catch (e) {
                 console.warn('Profile pic decrypt failed:', e);
+                retryWithFullSize();
                 return;
             }
             
             var url = URL.createObjectURL(blob);
-            profilePicCache[cacheKeyForLoad] = url;
+            profilePicCachePut(cacheKeyForLoad, url);
             // Update loaded avatars
             document.querySelectorAll('[data-profile-pic="' + cacheKeyForLoad + '"]').forEach(function (el) {
                 el.src = url;
@@ -29821,11 +33577,21 @@ function getProfilePicUrl(fileId, userId) {
                 el.style.background = 'transparent';
                 el.removeAttribute('data-profile-pic-load');
             });
+            // Avatars that were armed as click-to-load (auto-load off) while this
+            // fetch was already running: the bytes are here, so show them.
+            document.querySelectorAll('[data-profile-pic-manual="' + cacheKeyForLoad + '"]').forEach(function (el) {
+                el.innerHTML = '<img class="avatar-img" src="' + url + '" alt="" data-profile-pic="' + cacheKeyForLoad + '">';
+                el.style.background = 'transparent';
+                el.style.cursor = '', el.classList.remove('u-3b6a3a65', 'u-2a9295c3');
+                el.removeAttribute('title');
+                el.removeAttribute('data-profile-pic-manual');
+            });
             // Update forward sender placeholders
             document.querySelectorAll('[data-fwd-pic-load="' + cacheKeyForLoad + '"]').forEach(function (el) {
                 el.outerHTML = '<img class="forward-sender-pic" src="' + url + '" alt="">';
             });
         } finally {
+            delete _pfpLoading[cacheKeyForLoad];
             // Always remove the loading indicator so pulse stops, even if fetch/decrypt fails
             document.querySelectorAll('[data-profile-pic-load="' + cacheKeyForLoad + '"]').forEach(function (el) {
                 el.removeAttribute('data-profile-pic-load');
@@ -29835,7 +33601,7 @@ function getProfilePicUrl(fileId, userId) {
                 el.removeAttribute('data-fwd-pic-load');
             });
         }
-    }).catch(function () {});
+    }).catch(function () { delete _pfpLoading[cacheKeyForLoad]; });
     return null; // Will be updated async when fetch completes
 }
 
@@ -29902,7 +33668,7 @@ function updateSidebarFooter() {
     usernameEl.style.color = userColor;
     if (subEl) {
         subEl.textContent = '@' + user.username;
-        subEl.style.color = ''; // keep subtitle default muted color
+        subEl.style.color = '', subEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'); // keep subtitle default muted color
     }
     
     // Remove stale data attributes
@@ -29914,7 +33680,7 @@ function updateSidebarFooter() {
         var picUrl = getProfilePicUrl(myProfile.profile_picture_file_id, user.id);
         if (picUrl) {
             avatarEl.innerHTML = '<img class="avatar-img" src="' + picUrl + '" alt="" data-profile-pic="' + cacheKey + '">';
-            avatarEl.style.background = 'transparent';
+            avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
         } else {
             avatarEl.innerHTML = initial;
             avatarEl.setAttribute('data-profile-pic-load', cacheKey);
@@ -30038,6 +33804,14 @@ async function uploadCurrentProfileToConversations() {
         profile_picture_file_key: myProfile.profile_picture_file_key || null,
         profile_banner_file_key: myProfile.profile_banner_file_key || null,
     };
+    // The 360x360 preview travels in the same blob, so the profiles everyone else
+    // reads keep pointing at the small file. Only added when this device holds it:
+    // this is a NON-authoritative re-upload, so a device that only knows about
+    // the full-size picture must omit the fields rather than null them out.
+    if (myProfile.profile_picture_thumb_file_id && myProfile.profile_picture_thumb_file_key) {
+        profileData.profile_picture_thumb_file_id = myProfile.profile_picture_thumb_file_id;
+        profileData.profile_picture_thumb_file_key = myProfile.profile_picture_thumb_file_key;
+    }
     var profileDataJson = JSON.stringify(profileData);
     // authoritative=false: a background re-upload. The server rejects it if it
     // would DROP a banner/PFP the user currently has — a second line of
@@ -30076,9 +33850,12 @@ async function loadMyProfile() {
                                     if (decrypted.profile_background_color) data.profile_background_color = decrypted.profile_background_color;
                                     // Extract pic/banner fields from encrypted_profile_data
                                     if (decrypted.profile_picture_file_id) data.profile_picture_file_id = decrypted.profile_picture_file_id;
+                                    // The 360x360 preview → small avatars, full picture → profile view.
+                                    if (decrypted.profile_picture_thumb_file_id) data.profile_picture_thumb_file_id = decrypted.profile_picture_thumb_file_id;
                                     if (decrypted.profile_banner_file_id) data.profile_banner_file_id = decrypted.profile_banner_file_id;
                                     // Raw keys are stored directly in profileData (not identity-key-encrypted)
                                     if (decrypted.profile_picture_file_key) data.profile_picture_file_key = decrypted.profile_picture_file_key;
+                                    if (decrypted.profile_picture_thumb_file_key) data.profile_picture_thumb_file_key = decrypted.profile_picture_thumb_file_key;
                                     if (decrypted.profile_banner_file_key) data.profile_banner_file_key = decrypted.profile_banner_file_key;
                                 }
                             }
@@ -30117,6 +33894,11 @@ async function loadMyProfile() {
         // (chat, server popup, DM panel, channel-list chips) can load them.
         if (data.profile_picture_file_id !== undefined) userDisplayNameCache[user.id].profile_picture_file_id = data.profile_picture_file_id;
         if (data.profile_picture_file_key) userDisplayNameCache[user.id].profile_picture_file_key = data.profile_picture_file_key;
+        if (data.profile_picture_thumb_file_id !== undefined) userDisplayNameCache[user.id].profile_picture_thumb_file_id = data.profile_picture_thumb_file_id;
+        if (data.profile_picture_thumb_file_key) {
+            userDisplayNameCache[user.id].profile_picture_thumb_file_key = data.profile_picture_thumb_file_key;
+            try { fileKeyCache.set(data.profile_picture_thumb_file_id, data.profile_picture_thumb_file_key); } catch (_) {}
+        }
         if (data.profile_banner_file_id !== undefined) userDisplayNameCache[user.id].profile_banner_file_id = data.profile_banner_file_id;
         if (data.profile_banner_file_key) userDisplayNameCache[user.id].profile_banner_file_key = data.profile_banner_file_key;
         scheduleUserDisplayNameSave();
@@ -30195,7 +33977,7 @@ function updateProfileSettingsUI(data) {
         var picUrl = getProfilePicUrl(data.profile_picture_file_id, user.id);
         if (picUrl) {
             avatarEl.innerHTML = '<img src="' + picUrl + '" alt="">';
-            avatarEl.style.background = 'transparent';
+            avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
         } else {
             // Async load - show initial while loading
             avatarEl.innerHTML = initial;
@@ -30206,7 +33988,7 @@ function updateProfileSettingsUI(data) {
                 var cacheKey = user.id + ':' + data.profile_picture_file_id;
                 if (profilePicCache[cacheKey]) {
                     avatarEl.innerHTML = '<img src="' + profilePicCache[cacheKey] + '" alt="">';
-                    avatarEl.style.background = 'transparent';
+                    avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
                     updateSidebarFooter();
                     clearInterval(checkCache);
                 }
@@ -30312,8 +34094,10 @@ function handleDecryptedNotification(notifData) {
             if (!isMuted(notifData.server_id, notifData.channel_id) && !isUserMuted(notifData.sender_user_id || notifData.sender_id)) {
                 trackUnreadMention(notifData.server_id, notifData.channel_id, notifData.dm_channel_id, notifData.message_id, dSender, dChannel, dServer, ntype === 'mention_notification' ? 'mention' : 'reply', notifData.sender_user_id || notifData.sender_id, notifData.sender_profile_pic);
                 playNotificationSound();
-                var loc = dChannel ? dChannel : (notifData.dm_channel_id ? 'your DM' : 'a channel');
-                showBrowserNotification(ntype === 'mention_notification' ? 'Mentioned by ' + dSender : 'Reply from ' + dSender, 'in ' + (dServer ? dServer + ' ' : '') + loc, function () {
+                var _pNotif = notifText(ntype === 'mention_notification' ? 'mention' : 'reply', {
+                    username: dSender, dm: !!notifData.dm_channel_id
+                });
+                showBrowserNotification(_pNotif.title, _pNotif.body, function () {
                     navigateToMessage(notifData.server_id, notifData.channel_id, notifData.dm_channel_id, notifData.message_id);
                 });
                 updateMentionBadge();
@@ -30324,7 +34108,10 @@ function handleDecryptedNotification(notifData) {
         if (notifData.dm_channel_id && notifData.dm_channel_id !== currentDmChannelId) {
             trackUnreadDm(notifData.dm_channel_id);
             playNotificationSound();
-            showBrowserNotification('New DM', 'You received a new direct message', null);
+            var _offDmNotif = notifText('dm', { userId: notifData.sender_user_id || notifData.sender_id, dm: true });
+            showBrowserNotification(_offDmNotif.title, _offDmNotif.body, function () {
+                navigateToMessage(notifData.server_id, notifData.channel_id, notifData.dm_channel_id, notifData.message_id);
+            });
         }
     } else if (ntype === 'friend_request_accepted' || ntype === 'friend_request_received') {
         // Offline-replayed friend event — reload DM conversations so the new
@@ -30357,13 +34144,47 @@ function handleDecryptedNotification(notifData) {
     }
 }
 
+// Publish the account's ML-KEM-768 identity public key so peers can address
+// hybrid (v2) envelopes to us and the server can hybrid-encrypt offline
+// notifications. Derived deterministically from the identity private key, so
+// every device of one account publishes identical bytes — idempotent and
+// best-effort: the v1 path stays available until it succeeds.
+async function publishIdentityPqKeyIfNeeded() {
+    try {
+        var identity = E2ECrypto.getIdentityKeyPair();
+        if (!identity || !identity.privateKey || !user || !user.id) return;
+        await E2ECrypto.pqReady();
+        var myPqB64 = E2ECrypto.getIdentityPqPublicKeyB64(identity.privateKey);
+        var res = await authFetch('/api/identity/' + user.id);
+        if (res.ok) {
+            var data = await res.json();
+            if (data.identity_pq_public_key === myPqB64) return;
+        }
+        await authFetch('/api/identity/pq-key', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identity_pq_public_key: myPqB64 }),
+        });
+    } catch (_) {}
+}
+
 function decryptEncryptedNotificationPayload(encryptedPayload) {
     if (!encryptedPayload || typeof encryptedPayload !== 'string') return null;
     var parts = encryptedPayload.split(':');
-    // ECDH-encrypted payloads have 3+ parts, each long base64
-    if (parts.length < 3 || parts[0].length < 40 || parts[1].length < 30 || parts[2].length < 20) return null;
+    // v2 (hybrid, first element is the 'v2' tag) or the legacy v1 shape
+    // (3+ parts, each long base64).
+    var isV2 = parts[0] === 'v2';
+    if (!isV2 && (parts.length < 3 || parts[0].length < 40 || parts[1].length < 30 || parts[2].length < 20)) return null;
     var identity = E2ECrypto.getIdentityKeyPair();
     if (!identity || !identity.privateKey) return null;
+    if (isV2) {
+        // The PQ secret is derived from the same identity private key; when
+        // the vendored library is not loaded yet the notification is skipped
+        // (the offline replay happens again on the next connect).
+        var pqSecret = null;
+        try { pqSecret = E2ECrypto.getIdentityPqSecretKey(identity.privateKey); } catch (_) { return null; }
+        return E2ECrypto.decryptEscrowPayload(encryptedPayload, identity, pqSecret);
+    }
     try {
         var epkB64 = parts[0];
         var nonceB64 = parts[1];
@@ -31008,11 +34829,11 @@ function updateServerSettingsPreview() {
         } else {
             // Trigger async fetch; show fallback for now
             getServerPictureUrl(srv.server_picture_file_id, srv.id);
-            preview.innerHTML = '<span style="font-size:22px;font-weight:700;">' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
+            preview.innerHTML = '<span class="u-38fd0e12" >' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
         }
         if (removeBtn) removeBtn.style.display = '';
     } else {
-        preview.innerHTML = '<span style="font-size:22px;font-weight:700;">' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
+        preview.innerHTML = '<span class="u-38fd0e12" >' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
         if (removeBtn) removeBtn.style.display = 'none';
     }
 }
@@ -31085,7 +34906,7 @@ function renderBorderGlowOptions(baseColor, selectedBorderColor) {
     
     var options = generateBorderGlowOptions(baseColor);
     if (!options || options.length === 0) {
-        container.innerHTML = '<div style="color:#888;font-size:13px;padding:8px 0;">Select a username color first to see glow options</div>';
+        container.innerHTML = '<div class="u-d301eafb" >Select a username color first to see glow options</div>';
         return;
     }
     
@@ -31224,6 +35045,12 @@ let profileBannerFileId = null;
 let profileBannerFileKey = null;
 let profilePfpFileId = null;
 let profilePfpFileKey = null;
+// 360x360 preview of the same crop, uploaded as its own encrypted file. It is
+// what every avatar slot renders from; the full-size picture is only used by the
+// profile view. Null whenever the thumbnail upload failed or the picture was
+// set by an older client — every reader falls back to the original.
+let profilePfpThumbFileId = null;
+let profilePfpThumbFileKey = null;
 var _removePfpFlag = false;
 var _removeBannerFlag = false;
 let bannerCropState = null;
@@ -31243,6 +35070,14 @@ function decryptOwnProfileFileKeys(data) {
             if (rawKey) data.profile_picture_file_key = rawKey;
         } catch (e) {}
     }
+    // The 360x360 preview has its own key, encrypted with the same identity key.
+    if (data.encrypted_pic_thumb_key && data.pic_thumb_key_nonce) {
+        try {
+            var combinedThumb = data.pic_thumb_key_nonce + ':' + data.encrypted_pic_thumb_key;
+            var rawThumbKey = E2ECrypto.decodeEncryptedFileKey(combinedThumb, identity.privateKey);
+            if (rawThumbKey) data.profile_picture_thumb_file_key = rawThumbKey;
+        } catch (e) {}
+    }
     if (data.encrypted_banner_key && data.banner_key_nonce) {
         try {
             var combinedB = data.banner_key_nonce + ':' + data.encrypted_banner_key;
@@ -31253,6 +35088,110 @@ function decryptOwnProfileFileKeys(data) {
 }
 
 // Open profile modal for a given user ID
+// ── 5.4 (FEATURE_PLAN.md): device verification (SAS) ────────────────────
+// TOFU already pins a fingerprint per user; this is the part two humans can
+// actually compare out loud. The string mixes BOTH identity keys, so neither
+// side can pick it alone, and it comes out identical on both devices because
+// the two fingerprints are sorted before hashing. Everything here renders IN
+// APP ONLY — never a notification, a widget or a log (a verification code on a
+// lock screen is readable by the very shoulder-surfer it defeats).
+var SAS_EMOJI = ['\uD83D\uDC36','\uD83D\uDC31','\uD83E\uDD8A','\uD83D\uDC3B','\uD83D\uDC3C','\uD83D\uDC28','\uD83D\uDC2F','\uD83E\uDD81','\uD83D\uDC2E','\uD83D\uDC37','\uD83D\uDC38','\uD83D\uDC35','\uD83D\uDC14','\uD83D\uDC27','\uD83D\uDC26','\uD83E\uDD86','\uD83E\uDD89','\uD83E\uDD87','\uD83D\uDC3A','\uD83D\uDC37','\uD83D\uDC34','\uD83E\uDD84','\uD83D\uDC1D','\uD83D\uDC1B','\uD83E\uDD8B','\uD83D\uDC0C','\uD83D\uDC1E','\uD83D\uDC22','\uD83D\uDC0D','\uD83D\uDC19','\uD83E\uDD91','\uD83E\uDD80','\uD83E\uDD9E','\uD83D\uDC20','\uD83D\uDC1F','\uD83D\uDC2C','\uD83D\uDC33','\uD83D\uDC0A','\uD83E\uDD93','\uD83D\uDC18','\uD83E\uDD8F','\uD83D\uDC2A','\uD83E\uDD92','\uD83D\uDC06','\uD83D\uDC07','\uD83D\uDC3F','\uD83E\uDD94','\uD83D\uDC30','\uD83C\uDF35','\uD83C\uDF32','\uD83C\uDF33','\uD83C\uDF34','\uD83C\uDF31','\uD83C\uDF3F','\u2618\uFE0F','\uD83C\uDF40','\uD83C\uDF41','\uD83C\uDF42','\uD83C\uDF43','\uD83C\uDF44','\uD83C\uDF38','\uD83C\uDF3C','\uD83C\uDF3B'];
+
+// Pure: derived from the two fingerprints alone, so it is trivially testable
+// and provably order-independent.
+function sasFromFingerprints(fpA, fpB) {
+    var pair = [String(fpA || ''), String(fpB || '')].sort().join('|');
+    var hash = sodium.crypto_generichash(32, new TextEncoder().encode(pair));
+    var emoji = [];
+    for (var i = 0; i < 6; i++) emoji.push(SAS_EMOJI[hash[i] % SAS_EMOJI.length]);
+    var digits = '';
+    for (var d = 0; d < 6; d++) digits += String(hash[6 + d] % 10);
+    return { emoji: emoji, digits: digits };
+}
+
+async function computeDeviceSas(peerPubB64) {
+    if (!peerPubB64 || !E2ECrypto || typeof sodium === 'undefined') return null;
+    var kp = E2ECrypto.getIdentityKeyPair(user && user.id);
+    if (!kp || !kp.publicKey) return null;
+    var mineBytes = kp.publicKey instanceof Uint8Array ? kp.publicKey : new Uint8Array(kp.publicKey);
+    var mine = E2ECrypto.computeFingerprint(mineBytes);
+    var theirs = E2ECrypto.computeFingerprint(new Uint8Array(E2ECrypto.base64ToArrayBuffer(peerPubB64)));
+    var sas = sasFromFingerprints(mine, theirs);
+    sas.mine = mine;
+    sas.theirs = theirs;
+    return sas;
+}
+
+var _verifyTarget = null; // { userId, name, fingerprint }
+
+function _renderDeviceVerifyStatus(userId) {
+    var el = document.getElementById('profile-verify-status');
+    if (!el) return;
+    var stored = E2ECrypto.getVerifiedFingerprint(userId);
+    el.textContent = stored
+        ? 'Verified \u2014 ' + stored.slice(0, 4) + '\u2026'
+        : 'Not verified yet.';
+}
+
+async function openDeviceVerify(userId, displayName) {
+    var modal = document.getElementById('device-verify-modal');
+    if (!modal || !userId) return;
+    var nameEl = document.getElementById('device-verify-name');
+    if (nameEl) nameEl.textContent = displayName || 'this device';
+    var emojiEl = document.getElementById('device-verify-emoji');
+    var digitsEl = document.getElementById('device-verify-digits');
+    if (emojiEl) emojiEl.textContent = '\u2026';
+    if (digitsEl) digitsEl.textContent = '';
+    modal.style.display = 'flex';
+    try {
+        var res = await authFetch('/api/identity/' + encodeURIComponent(userId));
+        if (!res || !res.ok) throw new Error('identity unavailable');
+        var data = await res.json();
+        var sas = await computeDeviceSas(data && data.identity_public_key);
+        if (!sas) throw new Error('no identity key');
+        _verifyTarget = { userId: userId, name: displayName || '', fingerprint: sas.theirs };
+        if (emojiEl) emojiEl.textContent = sas.emoji.join(' ');
+        if (digitsEl) digitsEl.textContent = sas.digits;
+        var mineEl = document.getElementById('device-verify-mine');
+        var theirsEl = document.getElementById('device-verify-theirs');
+        if (mineEl) mineEl.textContent = sas.mine;
+        if (theirsEl) theirsEl.textContent = sas.theirs;
+    } catch (e) {
+        if (emojiEl) emojiEl.textContent = '\u26A0';
+        if (digitsEl) digitsEl.textContent = 'Could not load their identity key.';
+    }
+}
+
+(function setupDeviceVerify() {
+    var btn = document.getElementById('profile-verify-btn');
+    if (btn) {
+        btn.addEventListener('click', function () {
+            var nameEl = document.getElementById('profile-modal-display-name');
+            openDeviceVerify(profileModalUserId, nameEl ? nameEl.textContent : '');
+        });
+    }
+    var cancel = document.getElementById('device-verify-cancel');
+    if (cancel) cancel.addEventListener('click', function () {
+        document.getElementById('device-verify-modal').style.display = 'none';
+    });
+    var confirm = document.getElementById('device-verify-confirm');
+    if (confirm) confirm.addEventListener('click', function () {
+        if (_verifyTarget) {
+            // Pin the fingerprint we just showed. This is the SAME store the TOFU
+            // check reads, so a later key change now raises its warning here.
+            E2ECrypto.verifyFingerprint(_verifyTarget.userId, _verifyTarget.fingerprint);
+        }
+        document.getElementById('device-verify-modal').style.display = 'none';
+        if (_verifyTarget) _renderDeviceVerifyStatus(_verifyTarget.userId);
+        if (typeof showToast === 'function') showToast('Device verified \u2014 you will be warned if that key ever changes.');
+    });
+})();
+window.__deviceVerify = {
+    sasFromFingerprints: sasFromFingerprints,
+    compute: computeDeviceSas,
+    open: openDeviceVerify,
+};
+
 async function openProfileModal(userId) {
     profileModalUserId = userId;
     profileEditMode = false;
@@ -31260,6 +35199,8 @@ async function openProfileModal(userId) {
     profileBannerFileKey = null;
     profilePfpFileId = null;
     profilePfpFileKey = null;
+    profilePfpThumbFileId = null;
+    profilePfpThumbFileKey = null;
     _removePfpFlag = false;
     _removeBannerFlag = false;
     
@@ -31272,9 +35213,17 @@ async function openProfileModal(userId) {
     document.getElementById('profile-modal-display-name').textContent = 'Loading...';
     document.getElementById('profile-modal-nickname').textContent = '';
     document.getElementById('profile-modal-description').textContent = '';
-    document.getElementById('profile-modal-avatar').innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">...</div>';
+    document.getElementById('profile-modal-avatar').innerHTML = '<div class="u-619874db" >...</div>';
     document.getElementById('profile-modal-username-tag').textContent = '';
     document.getElementById('profile-edit-btn').style.display = 'none';
+
+    // 5.4: verifying a device key is about OTHER people's keys.
+    var _verifyRow = document.getElementById('profile-verify-row');
+    if (_verifyRow) {
+        var _isOwnProfile = (userId === (user && user.id));
+        _verifyRow.style.display = _isOwnProfile ? 'none' : 'flex';
+        if (!_isOwnProfile) _renderDeviceVerifyStatus(userId);
+    }
     
     // Fetch profile data
     try {
@@ -31479,7 +35428,7 @@ function renderProfileView(data, decrypted, uid) {
     if (borderColor) {
         dnEl.style.textShadow = '0 0 8px ' + borderColor + ', 0 0 16px ' + borderColor;
     } else {
-        dnEl.style.textShadow = 'none';
+        dnEl.style.textShadow = '', dnEl.classList.add('u-49c19f28');
     }
     
     // Set nickname
@@ -31554,11 +35503,11 @@ function renderProfileView(data, decrypted, uid) {
             if (url) {
                 avatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
             } else {
-                avatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
+                avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
             }
         }, uid);
     } else {
-        avatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
+        avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
     }
     
     // Show edit button only for own profile
@@ -31629,7 +35578,7 @@ function getDecryptedFileUrl(fileId, fileKey, callback, userId) {
                     if (decrypted) {
                         var blob = new Blob([decrypted], { type: 'image/png' });
                         var url = URL.createObjectURL(blob);
-                        profilePicCache[cacheKey] = url;
+                        profilePicCachePut(cacheKey, url);
                         callback(url);
                         return;
                     }
@@ -31825,11 +35774,11 @@ function updateProfileEditPreview() {
                 if (url) {
                     avatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
                 } else {
-                    avatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
+                    avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
                 }
             });
         } else {
-            avatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
+            avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
         }
     }
     
@@ -31854,7 +35803,7 @@ function updateProfileEditPreview() {
                 if (url) {
                     viewAvatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
                 } else {
-                    viewAvatarEl.innerHTML = '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(dn2.charAt(0).toUpperCase()) + '</div>';
+                    viewAvatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn2.charAt(0).toUpperCase()) + '</div>';
                 }
             });
         }
@@ -31907,7 +35856,7 @@ function renderEditGlowOptions(baseColor) {
                 if (val) {
                     ep.style.textShadow = '0 0 8px ' + val + ', 0 0 16px ' + val;
                 } else {
-                    ep.style.textShadow = 'none';
+                    ep.style.textShadow = '', ep.classList.add('u-49c19f28');
                 }
             }
         });
@@ -31967,7 +35916,25 @@ function storeEncryptedPassword(password) {
 }
 
 function loadDecryptedPassword() {
-    // Try encrypted password first
+    // 5.6: after the vault migration the password is not stored on the device
+    // any more, so the only copy for the rest of THIS page load is the one the
+    // user just typed — the vault unlock (or the migration itself) keeps it in
+    // memory. Nothing is written down: a reload asks again, which is the point
+    // of the vault.
+    if (window._vaultSessionPassword) return window._vaultSessionPassword;
+    // 5.6: the session ticket — the password re-read from the vault-era copy
+    // that secure-storage encrypts under the live storage key. This is what
+    // keeps the key-blob mirror (and every other in-page consumer above) working
+    // after a reload, WITHOUT an at-rest plaintext bootstrap existing: while the
+    // vault is locked there is no key, so the ticket reads as null and callers
+    // fall through to asking the user.
+    try {
+        if (typeof window._kvTicketRead === 'function') {
+            var ticket = window._kvTicketRead();
+            if (ticket) return ticket;
+        }
+    } catch (_) {}
+    // Try encrypted password first (legacy bootstrap, pre-5.6 devices)
     var encrypted = localStorage.getItem('e2e_encrypted_password');
     if (encrypted) {
         var deviceKey = getDeviceWrappingKey();
@@ -31975,6 +35942,9 @@ function loadDecryptedPassword() {
         if (decryptedB64) {
             try { return atob(decryptedB64); } catch (_) {}
         }
+        // Present but undecryptable: say so (dev diagnostics only — the
+        // message names the storage key, never the password itself).
+        if (window.__DEV_LOGS) console.error('failed to decode password from e2e_encrypted_password');
     }
     // Fall back to legacy plaintext password and auto-migrate to encrypted
     var legacy = localStorage.getItem('e2e_password');
@@ -31993,7 +35963,9 @@ async function verifyStoredPassword() {
             try {
                 sendPassword = await computeHashedPasswordGlobal(stored);
             } catch (_) {
-                sendPassword = stored; // Fall back to raw password for legacy accounts
+                // No raw-password fallback: without the auth key we cannot
+                // prove the password. Fall through to asking the user.
+                throw new Error('auth key unavailable');
             }
             var res = await authFetch('/api/reauth', {
                 method: 'POST',
@@ -32014,17 +35986,12 @@ async function verifyStoredPassword() {
             // Try logging in as a fallback before prompting the user.
             if (user && user.username) {
                 try {
-                    // Hash password client-side (HMAC-SHA256) if auth key is available
-                    var loginPassword;
-                    try {
-                        loginPassword = await computeHashedPasswordGlobal(stored);
-                    } catch (_) {
-                        loginPassword = stored; // Fall back to raw password for legacy accounts
-                    }
+                    // F3 — build the body through the shared helper: the
+                    // account signs a fresh server nonce.
                     var loginRes = await fetch('/api/login', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ username: user.username, password: loginPassword })
+                        body: JSON.stringify(await E2ECrypto.loginRequestBody(user.username, stored))
                     });
                     if (loginRes.ok) {
                         var loginData = await loginRes.json();
@@ -32047,20 +36014,20 @@ async function verifyStoredPassword() {
         // Also update the token via reauth with the new password
         try {
             // Hash password client-side (HMAC-SHA256) if auth key is available
-            var reauthPassword;
+            var reauthPassword = null;
             try {
                 reauthPassword = await computeHashedPasswordGlobal(newPassword);
-            } catch (_) {
-                reauthPassword = newPassword; // Fall back to raw password for legacy accounts
-            }
-            var pwRes = await authFetch('/api/reauth', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password: reauthPassword })
-            });
-            if (pwRes.ok) {
-                var pwData = await pwRes.json();
-                if (pwData && pwData.token) localStorage.setItem('token', pwData.token);
+            } catch (_) {}
+            if (reauthPassword) {
+                var pwRes = await authFetch('/api/reauth', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: reauthPassword })
+                });
+                if (pwRes.ok) {
+                    var pwData = await pwRes.json();
+                    if (pwData && pwData.token) localStorage.setItem('token', pwData.token);
+                }
             }
         } catch (_) {}
         return newPassword;
@@ -32072,7 +36039,7 @@ async function saveProfile() {
     var statusEl = document.getElementById('profile-edit-status');
     if (!statusEl) return;
     statusEl.style.display = 'block';
-    statusEl.style.color = 'var(--text-muted)';
+    statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-5872de20');
     statusEl.textContent = 'Saving...';
     
     var displayName = document.getElementById('profile-edit-display-name').value.trim();
@@ -32086,22 +36053,22 @@ async function saveProfile() {
     var borderColor = glowInput ? glowInput.value : '';
     
     // Validate
-    if (displayName.length > 21) { statusEl.textContent = 'Display name too long (max 21 chars)'; statusEl.style.color = 'var(--danger)'; return; }
-    if (nickname.length > 32) { statusEl.textContent = 'Nickname too long (max 32 chars)'; statusEl.style.color = 'var(--danger)'; return; }
+    if (displayName.length > 21) { statusEl.textContent = 'Display name too long (max 21 chars)'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8'); return; }
+    if (nickname.length > 32) { statusEl.textContent = 'Nickname too long (max 32 chars)'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8'); return; }
     // Hard-cap description at 300 characters
     if (description.length > 300) {
         description = description.substring(0, 300);
         document.getElementById('profile-edit-description').value = description;
         updateDescriptionWordCount();
     }
-    if (description.length > 300) { statusEl.textContent = 'Description too long (max 300 characters)'; statusEl.style.color = 'var(--danger)'; return; }
+    if (description.length > 300) { statusEl.textContent = 'Description too long (max 300 characters)'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8'); return; }
     
     try {
         // Get identity key FIRST — needed for encrypting PFP/banner keys in profileData
         var identityForKeys = E2ECrypto.getIdentityKeyPair();
         if (!identityForKeys) {
             statusEl.textContent = 'Identity key not found. Please log in again.';
-            statusEl.style.color = 'var(--danger)';
+            statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8');
             return;
         }
 
@@ -32131,6 +36098,9 @@ async function saveProfile() {
             // When _removePfpFlag/_removeBannerFlag is true, explicitly null the
             // field to signal removal — bypassing the myProfile fallback.
             profile_picture_file_id: _removePfpFlag ? null : (profilePfpFileId || _curProfile.profile_picture_file_id || null),
+            // The 360x360 preview travels with the picture it belongs to: a thumb
+            // without its picture (or the other way round) would mislead readers.
+            profile_picture_thumb_file_id: _removePfpFlag ? null : (profilePfpThumbFileId || _curProfile.profile_picture_thumb_file_id || null),
             profile_banner_file_id: _removeBannerFlag ? null : (profileBannerFileId || _curProfile.profile_banner_file_id || null),
             // Store RAW file keys here — not identity-key-encrypted.
             // The entire profileData is encrypted with profileDataKey before storage,
@@ -32138,6 +36108,7 @@ async function saveProfile() {
             // Other users get profileDataKey via shared_profile_data_keys or conversation
             // profiles, so they can decrypt profileData and get the raw keys directly.
             profile_picture_file_key: _removePfpFlag ? null : (profilePfpFileKey || _curProfile.profile_picture_file_key || null),
+            profile_picture_thumb_file_key: _removePfpFlag ? null : (profilePfpThumbFileKey || _curProfile.profile_picture_thumb_file_key || null),
             profile_banner_file_key: _removeBannerFlag ? null : (profileBannerFileKey || _curProfile.profile_banner_file_key || null)
         };
         
@@ -32184,6 +36155,13 @@ async function saveProfile() {
                 body.encrypted_pic_key = pfpParts[1] || null;
                 body.pic_key_nonce = pfpParts[0] || null;
             }
+            if (profilePfpThumbFileId && profilePfpThumbFileKey) {
+                body.profile_picture_thumb_file_id = profilePfpThumbFileId;
+                var encThumb = E2ECrypto.encodeEncryptedFileKey(profilePfpThumbFileKey, identityForKeys.privateKey);
+                var thumbParts = encThumb.split(':');
+                body.encrypted_pic_thumb_key = thumbParts[1] || null;
+                body.pic_thumb_key_nonce = thumbParts[0] || null;
+            }
         } else if (_removePfpFlag) {
             body.remove_picture = true;
         }
@@ -32207,12 +36185,12 @@ async function saveProfile() {
         if (!res.ok) {
             var errData = await res.json().catch(function() { return {}; });
             statusEl.textContent = errData.error || 'Failed to save profile';
-            statusEl.style.color = 'var(--danger)';
+            statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8');
             return;
         }
         
         statusEl.textContent = 'Profile saved!';
-        statusEl.style.color = 'var(--success)';
+        statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-5a452988');
         
         // Reload profile data and explicitly update the sidebar footer
         await loadMyProfile();
@@ -32244,6 +36222,8 @@ async function saveProfile() {
         // dropped the whole PATCH (the banner-loss bug).
         profilePfpFileId = null;
         profilePfpFileKey = null;
+        profilePfpThumbFileId = null;
+        profilePfpThumbFileKey = null;
         profileBannerFileId = null;
         profileBannerFileKey = null;
         _removePfpFlag = false;
@@ -32266,7 +36246,7 @@ async function saveProfile() {
         setTimeout(function() { statusEl.style.display = 'none'; }, 2000);
     } catch (e) {
         statusEl.textContent = 'Error saving profile: ' + e.message;
-        statusEl.style.color = 'var(--danger)';
+        statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8');
     }
 }
 
@@ -32796,7 +36776,7 @@ function cancelPfpCrop() {
         var avatarEl = document.getElementById('profile-modal-avatar');
         var editAvatarEl = document.getElementById('profile-edit-avatar');
         var restoreFn = function(url) {
-            var html = url ? '<img src="' + url + '" alt="Avatar">' : '<div style="font-size:36px;color:#1a1a2e;font-weight:700;">' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
+            var html = url ? '<img src="' + url + '" alt="Avatar">' : '<div class="u-619874db" >' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
             if (avatarEl) avatarEl.innerHTML = html;
             if (editAvatarEl) editAvatarEl.innerHTML = html;
         };
@@ -32832,6 +36812,24 @@ async function processPfpCrop() {
         
         profilePfpFileId = uploadResult.fileId;
         profilePfpFileKey = uploadResult.fileKey;
+        profilePfpThumbFileId = null;
+        profilePfpThumbFileKey = null;
+        // Upload the 360x360 preview as its own encrypted file. Avatars render at
+        // 32-64px all over the app, so they should never pull (or decode) the
+        // full-size picture. Best-effort: if it fails, readers fall back to the
+        // original, which is exactly today's behaviour.
+        try {
+            var thumbBlob = await makePfpThumbBlob(s.img, natX, natY, natSize);
+            if (thumbBlob) {
+                var thumbUpload = await uploadBannerImage(new File([thumbBlob], 'avatar_thumb.png', { type: 'image/png' }));
+                if (thumbUpload) {
+                    profilePfpThumbFileId = thumbUpload.fileId;
+                    profilePfpThumbFileKey = thumbUpload.fileKey;
+                }
+            }
+        } catch (e) {
+            console.warn('PFP thumbnail upload failed (avatars will use the full picture):', e);
+        }
         _removePfpFlag = false;
         document.getElementById('profile-pfp-crop-container').style.display = 'none';
         if (pfpCropState && pfpCropState._cleanup) pfpCropState._cleanup();
@@ -32844,6 +36842,27 @@ async function processPfpCrop() {
     } catch (e) {
         alert('PFP crop failed: ' + e.message);
     }
+}
+
+// Longest edge of the avatar thumbnail. Big enough for the largest avatar in
+// the app (the 96px profile header in a DM call / voice tile at 3x DPR) and for
+// the 288px profile-view avatar on a retina screen, small enough that a whole
+// member list costs a few hundred KB instead of tens of MB.
+var PFP_THUMB_SIZE = 360;
+
+// Draw the SAME square crop the user chose, at 360x360, so the thumbnail is the
+// full picture scaled down and nothing about framing changes.
+async function makePfpThumbBlob(srcImg, natX, natY, natSize) {
+    var size = Math.min(PFP_THUMB_SIZE, Math.max(1, Math.round(natSize || 0)));
+    var c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    var ctx = c.getContext('2d');
+    ctx.drawImage(srcImg, natX, natY, natSize, natSize, 0, 0, size, size);
+    var blob = await new Promise(function (resolve) { c.toBlob(resolve, 'image/png'); });
+    c.width = 0;
+    c.height = 0;
+    return blob;
 }
 
 // Upload a processed image file with encryption, return { fileId, fileKey }
@@ -32927,27 +36946,37 @@ function extractUrls(text) {
     });
 }
 
+// Broken link-preview images hide their tile. This used to be an inline
+// `onerror=` attribute on the <img>; the CSP blocks inline handlers now,
+// and `error` does not bubble, so one capture-phase listener covers them.
+document.addEventListener('error', function (e) {
+    var t = e.target;
+    if (t && t.tagName === 'IMG' && t.classList && t.classList.contains('link-preview-thumb') && t.parentElement) {
+        t.parentElement.style.display = 'none';
+    }
+}, true);
+
 function buildLinkPreviewHtml(preview) {
     if (!preview) return '';
-    var html = '<div class="link-preview-card" style="display:flex;border:1px solid var(--border-color,#333);border-radius:8px;overflow:hidden;max-width:420px;margin-top:6px;background:var(--bg-secondary,#1a1a2e)">';
+    var html = '<div class="link-preview-card u-87cb356c" style="display:flex">';
     if (preview.image) {
-        html += '<div style="width:120px;min-height:80px;flex-shrink:0;background:#111;display:flex;align-items:center;justify-content:center;overflow:hidden">';
-        html += '<img src="' + escapeHtml(preview.image) + '" alt="" style="width:100%;height:100%;object-fit:cover" onerror="this.parentElement.style.display=\'none\'">';
+        html += '<div class="u-36f0b566" style="display:flex">';
+        html += '<img src="' + escapeHtml(preview.image) + '" alt="" style="width:100%;height:100%;object-fit:cover" class="link-preview-thumb">';
         html += '</div>';
     }
-    html += '<div style="padding:8px 12px;flex:1;min-width:0">';
+    html += '<div class="u-b1c7aec9" >';
     if (preview.site_name) {
-        html += '<div style="font-size:11px;color:var(--text-muted,#888);text-transform:uppercase;margin-bottom:2px">' + escapeHtml(preview.site_name) + '</div>';
+        html += '<div class="u-6168431f" >' + escapeHtml(preview.site_name) + '</div>';
     }
     if (preview.title) {
-        html += '<div style="font-size:13px;font-weight:600;color:var(--text-primary,#e0e0e0);margin-bottom:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(preview.title) + '</div>';
+        html += '<div class="u-0b6a313a" >' + escapeHtml(preview.title) + '</div>';
     }
     if (preview.description) {
         var desc = preview.description.length > 120 ? preview.description.substring(0, 120) + '…' : preview.description;
-        html += '<div style="font-size:12px;color:var(--text-muted,#888);line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">' + escapeHtml(desc) + '</div>';
+        html += '<div class="u-5ebbd878" style="display:-webkit-box">' + escapeHtml(desc) + '</div>';
     }
     if (preview.domain) {
-        html += '<div style="font-size:11px;color:var(--accent,#4fc3f7);margin-top:4px">' + escapeHtml(preview.domain) + '</div>';
+        html += '<div class="u-adb28073" >' + escapeHtml(preview.domain) + '</div>';
     }
     html += '</div></div>';
     return html;
@@ -33031,3 +37060,55 @@ window.requestPushPermission = async function () {
 window.isPushEnabled = function () {
     return 'Notification' in window && Notification.permission === 'granted';
 };
+
+// === Role circle tap label ===
+// The member list's role circle carries its role name in `data-role-name` (plus
+// a native `title` tooltip, which desktop shows on hover). A phone can't hover,
+// so a tap opens the name in a floating label that stays until the user taps
+// anywhere else. Delegated on <body> because the member list is re-rendered.
+(function () {
+    var roleCircleLabelEl = null;
+
+    function hideRoleCircleLabel() {
+        if (roleCircleLabelEl && roleCircleLabelEl.parentNode) {
+            roleCircleLabelEl.parentNode.removeChild(roleCircleLabelEl);
+        }
+        roleCircleLabelEl = null;
+        var open = document.querySelector('.role-circle.role-circle-open');
+        if (open) open.classList.remove('role-circle-open');
+    }
+
+    function showRoleCircleLabel(circle) {
+        hideRoleCircleLabel();
+        var name = circle.getAttribute('data-role-name') || circle.getAttribute('title') || '';
+        if (!name) return;
+        var el = document.createElement('div');
+        el.className = 'role-circle-label';
+        el.textContent = name;
+        document.body.appendChild(el);
+        var r = circle.getBoundingClientRect();
+        var w = el.offsetWidth;
+        // Sit just right of the circle, centred on it — i.e. over that member's
+        // own row — and clamp to the viewport so a circle near the right edge of
+        // a narrow phone cannot push the label off screen. The label is
+        // pointer-events:none (see style.css), so it can never swallow a tap
+        // meant for the row underneath.
+        var left = Math.min(r.right + 8, window.innerWidth - 8 - w);
+        if (left < 8) left = 8;
+        el.style.left = left + 'px';
+        el.style.top = (r.top + r.height / 2) + 'px';
+        el.style.transform = 'translateY(-50%)';
+        roleCircleLabelEl = el;
+        circle.classList.add('role-circle-open');
+    }
+
+    document.addEventListener('click', function (e) {
+        var circle = e.target && e.target.closest ? e.target.closest('.role-circle') : null;
+        if (circle) { showRoleCircleLabel(circle); return; }
+        hideRoleCircleLabel();
+    });
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') hideRoleCircleLabel();
+    });
+    window.addEventListener('resize', hideRoleCircleLabel);
+})();

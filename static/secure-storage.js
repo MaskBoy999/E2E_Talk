@@ -65,6 +65,11 @@
         'e2e_encrypted_password': true,
         'e2e_friend_code': true,
         'e2e_local_storage_key': true,
+        // 5.6: the key vault (keyvault.js) is stored exactly as written. It is
+        // self-protecting — Argon2id + XChaCha20-Poly1305 — and it must be
+        // readable BEFORE any storage key exists (it is what produces one),
+        // so encrypting it under that key would be circular.
+        'e2e_key_vault': true,
     };
 
     var SESSION_KEY_NAME = '_ssk';
@@ -73,6 +78,32 @@
     // This is a BOOTSTRAP key (kept unencrypted) so _ensureKey() can find it
     // even without the password.
     var LOCAL_KEY_NAME = 'e2e_local_storage_key';
+
+    // 5.6 (option): "ask for my password after a restart".
+    //
+    // The vault seals the storage key under the password, which is why a cold
+    // start shows the lock screen. That is the strongest setting and the
+    // default, but typing the password on every new tab/restart is a real cost,
+    // so it is a preference now:
+    //
+    //   '1' / absent (default) — password required; the device holds no copy of
+    //                            the storage key (this is the behaviour the
+    //                            vault replaced the old plaintext bootstrap
+    //                            with).
+    //   '0'                    — the app keeps the storage key in the
+    //                            device-local bootstrap slot so a cold start
+    //                            opens without a password. Honest consequence:
+    //                            anyone who can read this origin's storage
+    //                            (a local attacker, a compromised browser
+    //                            profile, a backup) can decrypt the stored
+    //                            session WITHOUT the password. The vault blob
+    //                            is kept, so switching back to '1' is instant.
+    //
+    // Deliberately NOT e2e_-prefixed: that prefix is "sensitive", and the
+    // interceptor would encrypt this flag under the very key its value decides
+    // whether to keep on the device. It is a one-character preference, not a
+    // secret.
+    var VAULT_ASK_KEY = 'vaultAskPassword';
     var MAGIC = '~';  // single magic byte prepended to encrypted values
 
     // Length of the plaintext checksum tag in hex chars (8 bytes → 16 nibbles)
@@ -80,6 +111,11 @@
 
     // Cached encryption/decryption key as a Uint8Array
     var _key = null;
+
+    // 5.6: true when a key vault exists but no key could be produced on this
+    // load, i.e. the password has not been supplied yet. Pages must show the
+    // lock screen when this is set — never the "you are logged out" path.
+    window._secLocked = false;
 
     // S7 — Secure memory erasure: zero out sensitive buffers after use.
     // JavaScript doesn't guarantee memory zeroing, but fill(0) prevents
@@ -484,6 +520,72 @@
     }
 
     /**
+     * 5.6: is there a key vault on this device? `_kvExists` is synchronous (a
+     * plain read of the blob) even though creating and opening the vault are
+     * not, because _ensureKey() has to be able to answer this at parse time.
+     */
+    function _vaultPresent() {
+        try { return typeof window._kvExists === 'function' && window._kvExists(); }
+        catch (_) { return false; }
+    }
+
+    /** Does this device require the password after a restart? (Default: yes.) */
+    function _vaultAsksPassword() {
+        try { return _realOrigGet.call(localStorage, VAULT_ASK_KEY) !== '0'; }
+        catch (_) { return true; }
+    }
+
+    /**
+     * Keep the device-local key copy in step with the preference.
+     *
+     * Called wherever a real key is adopted from the password. When the
+     * preference is ON this is the existing behaviour — drop the stale
+     * plaintext-key slot. When it is OFF the slot is rewritten with the key in
+     * use now, so a cold start finds it (that is the whole feature) and so a
+     * re-keyed/re-logged-in session does not leave a stale key that opens
+     * nothing.
+     */
+    function _settleLocalKeyCopy() {
+        if (!_key || _key.length !== 32) return false;
+        if (!_vaultAsksPassword()) {
+            try {
+                _realOrigSet.call(localStorage, LOCAL_KEY_NAME, _bytesToBase64(_key));
+                return true;
+            } catch (_) { return false; }
+        }
+        try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+        return true;
+    }
+
+    window._secVaultAsksPassword = _vaultAsksPassword;
+
+    /**
+     * Turn "ask for my password after a restart" on or off.
+     *
+     * Turning it OFF mirrors the current key into the device-local slot (and
+     * fails if there is no key in hand — the caller keeps the old setting
+     * then). Turning it ON deletes that copy, so the vault is once again the
+     * only way in. The vault blob itself is never touched either way: the
+     * setting is about WHERE the key is kept, not about re-sealing it.
+     */
+    // There is deliberately NO unverified setter for this preference: the two
+    // functions below are the only way to change it, and both check a password
+    // against the vault and settle the whole store onto the key it releases. An
+    // earlier revision had a plain `_secSetVaultAskPassword(on)` flag-flipper;
+    // it is gone, so "the setting cannot be moved without your password" is a
+    // property of the code rather than a convention.
+
+    /**
+     * A key can be produced on this load when EITHER the legacy password
+     * bootstrap is intact OR a 5.6 vault is present. Both mean the key is
+     * recoverable — but through a password, not from storage alone — so the
+     * random fallback must never be allowed to win over them (see _ensureKey).
+     */
+    function _hasKeySource() {
+        return _hasPasswordBootstrap() || _vaultPresent();
+    }
+
+    /**
      * Ensure the encryption key is available.
      *
      * Priority order:
@@ -516,12 +618,12 @@
         // random fallback win over it: a fallback minted by an earlier load
         // that lost the sodium-ready race would otherwise orphan the token
         // forever (the cold-start "logged out on mobile" bug).
-        if (_hasPasswordBootstrap()) {
+        if (_hasKeySource()) {
             var derivedNow = _tryDeriveFromEncryptedPassword();
             if (derivedNow) {
                 _key = derivedNow;
                 try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
-                try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+                _settleLocalKeyCopy();
                 window._secDerivationPending = false;
                 return _key;
             }
@@ -541,9 +643,23 @@
                 var fbKey = _realOrigGet.call(localStorage, LOCAL_KEY_NAME);
                 if (fbKey) {
                     var fk = _base64ToBytes(fbKey);
-                    if (fk.length === 32) { _key = fk; return _key; }
+                    // 5.6 (option): a device set to open without asking for the
+                    // password keeps the key in this bootstrap slot on purpose,
+                    // so finding it here is the intended path — not a stale
+                    // random fallback.
+                    if (fk.length === 32) {
+                        _key = fk;
+                        window._secDerivationPending = false;
+                        return _key;
+                    }
                 }
             } catch (_) {}
+            // 5.6: a vault with no derivable bootstrap means the key is sealed
+            // behind the password. Say so, and hand back nothing: a random key
+            // here would orphan every stored value, and "no key" must never be
+            // read as "no session" (that path runs the login page's wipe). The
+            // page shows the lock screen instead.
+            if (_vaultPresent()) window._secLocked = true;
             return null;
         }
 
@@ -868,10 +984,198 @@
         if (!derived) return false;
         _key = derived;
         try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
-        // The random fallback is now definitively stale.
-        try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+        // The random fallback is now definitively stale — unless the device is
+        // keeping the key on purpose (see VAULT_ASK_KEY), in which case the
+        // slot is rewritten with the key this session actually uses.
+        _settleLocalKeyCopy();
         window._secDerivationPending = false;
         return true;
+    };
+
+    /**
+     * 5.6: the vault needs the KEY ITSELF, not a value encrypted under it, so it
+     * can seal it for the next cold start. Returns base64 (32 bytes) or null.
+     */
+    window._secKeyB64 = function () {
+        var k = _key || _currentKeyRaw();
+        if (!k) {
+            try { k = _ensureKey(); } catch (_) { k = null; }
+        }
+        if (!k || k.length !== 32) return null;
+        return _bytesToBase64(k);
+    };
+
+    /**
+     * 5.6: open the vault with `password` and adopt the storage key inside it.
+     * Only the tab is remembering it (sessionStorage): writing it to
+     * localStorage would be the plaintext key copy the vault just replaced.
+     * Returns true when the vault opened and the key was adopted.
+     */
+    window._secUnlockVault = function (password) {
+        if (typeof window._kvUnlock !== 'function') return Promise.resolve(false);
+        return Promise.resolve(window._kvUnlock(password)).then(function (opened) {
+            if (!opened || !opened.k) return false;
+            var k;
+            try { k = _base64ToBytes(opened.k); } catch (_) { return false; }
+            if (!k || k.length !== 32) return false;
+            _key = k;
+            try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
+            // Hold it for this page load first (memory — nothing written),
+            // then refresh the session ticket so in-page flows that need the
+            // password (key-blob mirror, reauth) keep working across reloads.
+            // The ticket is storage-key-encrypted and dies with the session /
+            // the wipes — see keyvault.js for why it is not the old bootstrap.
+            window._vaultSessionPassword = password;
+            try { if (typeof window._kvTicketWrite === 'function') window._kvTicketWrite(password); } catch (_) {}
+            _settleLocalKeyCopy();
+            window._secLocked = false;
+            window._secVaultUnlocked = true;
+            return true;
+        }).catch(function () { return false; });
+    };
+
+    /** Diagnostics + tests: what the storage layer can and cannot do right now. */
+    window._secVaultStatus = function () {
+        return {
+            locked: !!window._secLocked,
+            vault: _vaultPresent(),
+            passwordBootstrap: _hasPasswordBootstrap(),
+            hasKey: !!(_key || _currentKeyRaw()),
+            // false = this device keeps the key on the device and opens without
+            // asking for the password (the Security setting below).
+            asksPassword: _vaultAsksPassword(),
+            keyOnDevice: !!_realOrigGet.call(localStorage, LOCAL_KEY_NAME),
+        };
+    };
+
+    /**
+     * Re-encrypt every sensitive value from the CURRENT key to `targetKey`, then
+     * adopt `targetKey`.
+     *
+     * This is what makes the key-vault toggle a real "everything is encrypted
+     * with the key your password releases" rather than a flag flip:
+     *
+     *   * turning "ask for my password after a restart" ON — the target is the
+     *     key the vault hands back for the password just typed, so nothing can
+     *     be left under a key the vault does not hold (and the device-local copy
+     *     is removed);
+     *   * turning it OFF — the same target, plus the device-local copy, so the
+     *     store this device keeps IS the store the password released.
+     *
+     * Re-keying is skipped when the target is already the current key (the
+     * normal case, since the vault is kept in step with the session), and the
+     * session ticket is re-encrypted with the rest — it is a sensitive key — so
+     * password-consuming flows keep working afterwards.
+     *
+     * Returns true when the store is settled under `targetKey`.
+     */
+    window._secReKeyTo = function (targetKey) {
+        try {
+            if (!targetKey || targetKey.length !== 32) return false;
+            var current = _currentKeyRaw();
+            var same = false;
+            if (current && current.length === 32) {
+                same = true;
+                for (var bit = 0; bit < 32; bit++) {
+                    if (current[bit] !== targetKey[bit]) { same = false; break; }
+                }
+            }
+            if (same) {
+                _key = targetKey;
+                try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
+                _settleLocalKeyCopy();
+                window._secLocked = false;
+                return true;
+            }
+
+            // Collect plaintexts under the key the data is ACTUALLY under.
+            var plaintexts = {};
+            for (var i = 0; i < localStorage.length; i++) {
+                var k = localStorage.key(i);
+                if (!k || !isSensitive(k)) continue;
+                var raw = _realOrigGet.call(localStorage, k);
+                if (raw === null) continue;
+                if (_isEncrypted(raw)) {
+                    try {
+                        var dec = current ? _decryptInnerWithKey(raw.substring(1), current) : null;
+                        if (dec !== null) plaintexts[k] = dec;
+                    } catch (_) {}
+                } else {
+                    plaintexts[k] = raw;
+                }
+            }
+
+            _key = targetKey;
+            try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
+            for (var key in plaintexts) {
+                if (!plaintexts.hasOwnProperty(key)) continue;
+                try {
+                    _realOrigSet.call(localStorage, key, MAGIC + _aeadEncryptWithKey(String(plaintexts[key]), targetKey));
+                } catch (_) {}
+            }
+            _settleLocalKeyCopy();
+            window._secLocked = false;
+            window._secDerivationPending = false;
+            return true;
+        } catch (_) { return false; }
+    };
+
+    /**
+     * Turn "ask for my password after a restart" ON, verified.
+     *
+     * The password is not taken on trust: it has to open THIS device's vault,
+     * and the key that comes out becomes the storage key for everything (see
+     * _secReKeyTo). A wrong password changes nothing at all — no flag, no key,
+     * no re-encryption.
+     */
+    window._secVaultRequirePassword = function (password) {
+        if (!password) return Promise.resolve({ ok: false, reason: 'no-password' });
+        if (typeof window._kvUnlock !== 'function') return Promise.resolve({ ok: false, reason: 'no-vault' });
+        return Promise.resolve(window._kvUnlock(password)).then(function (opened) {
+            if (!opened || !opened.k) return { ok: false, reason: 'wrong-password' };
+            var target;
+            try { target = _base64ToBytes(opened.k); } catch (_) { return { ok: false, reason: 'bad-key' }; }
+            if (!target || target.length !== 32) return { ok: false, reason: 'bad-key' };
+            // Flag first: _settleLocalKeyCopy() inside the re-key reads it, and
+            // the answer must be "do not keep a copy on this device".
+            try { _realOrigSet.call(localStorage, VAULT_ASK_KEY, '1'); } catch (_) {}
+            if (!window._secReKeyTo(target)) {
+                try { _realOrigSet.call(localStorage, VAULT_ASK_KEY, '0'); } catch (_) {}
+                return { ok: false, reason: 'rekey-failed' };
+            }
+            try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+            window._vaultSessionPassword = password;
+            try { if (typeof window._kvTicketWrite === 'function') window._kvTicketWrite(password); } catch (_) {}
+            return { ok: true, rekeyed: true };
+        }).catch(function () { return { ok: false, reason: 'failed' }; });
+    };
+
+    /**
+     * Turn "ask for my password after a restart" OFF, verified the same way.
+     *
+     * The password is checked against the vault, the key it releases is adopted
+     * for every stored value, and only then does this device start keeping that
+     * key so a restart can open without asking. A wrong password changes
+     * nothing.
+     */
+    window._secVaultDropRequirement = function (password) {
+        if (!password) return Promise.resolve({ ok: false, reason: 'no-password' });
+        if (typeof window._kvUnlock !== 'function') return Promise.resolve({ ok: false, reason: 'no-vault' });
+        return Promise.resolve(window._kvUnlock(password)).then(function (opened) {
+            if (!opened || !opened.k) return { ok: false, reason: 'wrong-password' };
+            var target;
+            try { target = _base64ToBytes(opened.k); } catch (_) { return { ok: false, reason: 'bad-key' }; }
+            if (!target || target.length !== 32) return { ok: false, reason: 'bad-key' };
+            try { _realOrigSet.call(localStorage, VAULT_ASK_KEY, '0'); } catch (_) {}
+            if (!window._secReKeyTo(target)) {
+                try { _realOrigSet.call(localStorage, VAULT_ASK_KEY, '1'); } catch (_) {}
+                try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+                return { ok: false, reason: 'rekey-failed' };
+            }
+            window._vaultSessionPassword = password;
+            try { if (typeof window._kvTicketWrite === 'function') window._kvTicketWrite(password); } catch (_) {}
+            return { ok: true, rekeyed: true };
+        }).catch(function () { return { ok: false, reason: 'failed' }; });
     };
 
     window._secReKey = function () {
@@ -921,8 +1225,9 @@
         sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key));
 
         // Remove any stale localStorage fallback key (we now have a proper
-        // password-derived key that will be found first by _ensureKey).
-        try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+        // password-derived key that will be found first by _ensureKey) — or
+        // rewrite it when this device is set not to ask for the password.
+        _settleLocalKeyCopy();
 
         // Re-encrypt all values with the new key using AEAD.
         // Use _realOrigSet (saved before interception) to bypass the interceptor.
@@ -978,11 +1283,23 @@
                 E2ECrypto.encodeEncryptedFileKey(btoa(newPassword), devKey));
             _secureZero(devKey);
 
-            // 3. Derive the NEW key and drop the old caches.
+            // 3. Derive the NEW key and drop the old caches. The derived key
+            //    MUST be installed in `_key` (and the sessionStorage cache)
+            //    before step 4 rewrites anything: step 4 encrypts with `_key`,
+            //    so leaving it null there meant every throwaway write was
+            //    swallowed by the per-key try/catch and the sensitive values
+            //    stayed encrypted under the OLD key while
+            //    `e2e_encrypted_password` already held the new password — the
+            //    session token, `user` and the identity keys became
+            //    unreadable on the very device that just changed the password.
+            //    `_secReKey` installs its derived key the same way.
             _key = null;
             sessionStorage.removeItem(SESSION_KEY_NAME);
-            if (!_tryDeriveFromEncryptedPassword()) return false;
-            try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
+            var newKey = _tryDeriveFromEncryptedPassword();
+            if (!newKey) return false;
+            _key = newKey;
+            try { sessionStorage.setItem(SESSION_KEY_NAME, _bytesToBase64(_key)); } catch (_) {}
+            _settleLocalKeyCopy();
 
             // 4. Re-write the collected plaintexts using AEAD.
             for (var key in plaintexts) {

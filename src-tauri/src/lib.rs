@@ -11,14 +11,28 @@
 //! the same crate builds for Android via `cargo tauri android build`.
 
 mod cert_probe;
+// WebKitGTK certificate hook (Linux) — compiled everywhere so its pure helpers
+// stay unit-testable; `install` is a no-op outside Linux. See the file header.
+mod linux_webview;
 mod config;
 #[cfg(windows)]
 mod win_webview;
 
+// Desktop: the native always-on "clear all app data" overlay window. See the
+// module docs — it exists so the wipe control (and the wipe itself) survives
+// the WebView's own error page, a blank/grey boot and a host that is gone for
+// good, none of which can run a page script to draw one.
+#[cfg(desktop)]
+mod wipe_overlay;
+// Desktop toast with an OS-enforced expiration (F3): the notification plugin
+// has no close on desktop, so `box:notify` bypasses it on Windows.
+#[cfg(desktop)]
+mod toast;
+
 use std::sync::Mutex;
 
 use tauri::ipc::CapabilityBuilder;
-use tauri::{Listener, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Listener, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -44,6 +58,206 @@ const SETUP_PAGE: &str = "box-setup.html";
 /// origin does get).
 const CHANGE_SERVER_EVENT: &str = "box:change-server";
 
+/// The always-on "clear all app data" overlay (`static/app-overlay.js`) has
+/// erased the page's own storage and signed the account out; what is left is the
+/// one thing a page cannot reach — the *connection*, which lives in this shell's
+/// config file (server address + the pinned certificate). Without this the next
+/// launch would open the app window straight back at the old host.
+const CLEAR_CONNECTION_EVENT: &str = "box:clear-connection";
+
+/// The running page's liveness beacon, and the pair of events that bracket it.
+///
+/// The one state this shell cannot otherwise see is a main window showing the
+/// WebView's **own** error page ("can't reach this page", `ERR_CONNECTION_
+/// REFUSED`). That page runs no script at all, so `static/app-overlay.js` never
+/// executes and the always-on "clear all app data" control is the first thing to
+/// disappear — exactly when the saved server has gone away for good and the user
+/// most needs a way back to the address screen. From Rust the window still looks
+/// perfect: visible, focused, its URL still the remote address, no error
+/// reported anywhere.
+///
+/// So the overlay emits [`PAGE_ALIVE_EVENT`] every few seconds while it is
+/// running and visible, and [`PAGE_HIDDEN_EVENT`] when the page is hidden (a
+/// minimized desktop window, a backgrounded Android activity — where timers are
+/// throttled or frozen and silence means nothing). `watch_page_alive` treats
+/// *visible* silence as "this is the error page" and puts the window back on the
+/// bundled address screen, which is a local page and therefore does run the
+/// overlay. A page that never reports at all is watched the same way once the
+/// launch watchers (`watch_closed_host` / `watch_unconfirmed_host`) have had
+/// their half-minute, so a page that died while the window was minimized cannot
+/// leave the user stuck either — see [`PAGE_ALIVE_STARTUP_GRACE`].
+const PAGE_ALIVE_EVENT: &str = "box:page-alive";
+const PAGE_HIDDEN_EVENT: &str = "box:page-hidden";
+
+/// How long a **visible** page may be silent before the shell assumes it is the
+/// WebView's own error page. Long enough to survive a stall, short enough that
+/// the wait is not itself the complaint.
+const PAGE_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// How long the app runs before a window that is on the remote address and has
+/// **never** heard from the page is treated as one the user is stuck behind.
+///
+/// The launch path owns the first half-minute and is the more precise answer
+/// there (`watch_closed_host` / `watch_unconfirmed_host` probe the host
+/// directly, and a refused port is certain on the first pass). This grace is the
+/// backstop for what that path cannot see — a page that died while the window
+/// was hidden or minimized, where the launch watcher has already returned and no
+/// beacon was ever missed because none was ever recorded.
+const PAGE_ALIVE_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Everything the watchdog decides, as a pure function, so the rule can be
+/// tested without a window, a thread or a WebView.
+///
+/// `since_beacon` is how long ago the page last reported itself
+/// ([`PAGE_ALIVE_EVENT`]), or `None` when it has never reported at all.
+/// `silent_for` is how long the window has been on screen, on the remote
+/// address, and without a report. `running_for` is how long the app has been up.
+fn page_has_stopped(
+    since_beacon: Option<std::time::Duration>,
+    silent_for: std::time::Duration,
+    running_for: std::time::Duration,
+) -> bool {
+    match since_beacon {
+        // It reported, then it stopped: whatever is in the window now — the
+        // WebView's error page, or a page that hung — is not the app.
+        Some(since) => since >= PAGE_ALIVE_TIMEOUT,
+        // It has never reported. Past the launch grace that is no longer "still
+        // starting": no page this app serves stays silent for half a minute, so
+        // the window is on the error page, on a page that failed to run, or on
+        // nothing at all.
+        None => running_for >= PAGE_ALIVE_STARTUP_GRACE && silent_for >= PAGE_ALIVE_TIMEOUT,
+    }
+}
+
+/// Whether the main window is somewhere the user can see it, and so a page that
+/// has gone quiet has *stopped* rather than been parked.
+///
+/// A minimized desktop window and a hidden-to-tray one both stop their timers
+/// legitimately (`box:page-hidden`), and a backgrounded Android activity does
+/// too — so silence there means nothing at all.
+#[cfg(desktop)]
+fn window_is_on_screen(window: &tauri::WebviewWindow) -> bool {
+    let visible = window.is_visible().unwrap_or(true);
+    let minimized = window.is_minimized().unwrap_or(false);
+    visible && !minimized
+}
+#[cfg(not(desktop))]
+fn window_is_on_screen(_window: &tauri::WebviewWindow) -> bool {
+    // Android reports the window as visible even while the activity is
+    // backgrounded; `box:page-hidden` is what covers that case.
+    true
+}
+
+/// Event the page raises to ask for a **desktop** toast (audit fix F3,
+/// `FEATURE_PLAN.md`). An event rather than an app command for the same reason
+/// as [`CHANGE_SERVER_EVENT`]: Tauri refuses app commands to remote origins,
+/// while `core:event:default` is granted. The Rust side shows the toast via
+/// `toast.rs`, which gives it a fixed tag (replace, don't queue) and an
+/// expiration so Windows removes it from the Action Center database instead of
+/// accumulating OS-held copies of notification text.
+#[cfg(desktop)]
+const NOTIFY_EVENT: &str = "box:notify";
+
+/// Event the page raises when its call/unread state changes, so the desktop
+/// tray can reflect it (feature 4.6, `FEATURE_PLAN.md`). An event for the same
+/// reason as [`CHANGE_SERVER_EVENT`]. The payload is deliberately tiny —
+/// booleans and one count — because the tray is an OS surface: it may carry
+/// metadata the server already holds (counts, "muted") and never a channel
+/// name, a partner name or a nickname (rule R1).
+#[cfg(desktop)]
+const TRAY_STATE_EVENT: &str = "box:tray-state";
+
+/// Id of the tray icon, so the state listener can find it again from an event
+/// handler (`tray_by_id`).
+#[cfg(desktop)]
+const TRAY_ID: &str = "e2e-tray";
+
+/// Event the shell raises when the push-to-talk hotkey is pressed or released:
+/// `{down: bool}` (feature 4.1, `FEATURE_PLAN.md`). Key STATE only — the page
+/// turns it into the same gate the in-app hold button uses.
+#[cfg(desktop)]
+const PTT_EVENT: &str = "box:ptt";
+
+/// Event the page raises to say which accelerator (if any) push-to-talk uses:
+/// `{enabled, accelerator}`. The page owns the setting; the shell just obeys it,
+/// and `enabled: false` removes the registration so a global key is never held
+/// while push-to-talk is off.
+#[cfg(desktop)]
+const PTT_SHORTCUT_EVENT: &str = "box:ptt-shortcut";
+
+/// Fallback accelerator when the user enables push-to-talk and leaves the field
+/// blank. A chord rather than a bare key on purpose: a global shortcut swallows
+/// the key system-wide, so it must not collide with ordinary typing.
+#[cfg(desktop)]
+const DEFAULT_PTT_SHORTCUT: &str = "Ctrl+Shift+Space";
+
+/// Settings → Display → Hardware Acceleration. The page raises
+/// [`SET_HW_ACCEL_EVENT`] with `{enabled}`; the shell persists it for the next
+/// launch (an already-running WebView cannot be switched to software
+/// rendering) and answers with [`HW_ACCEL_EVENT`]. [`GET_HW_ACCEL_EVENT`] asks
+/// for the persisted value so the toggle reflects what the shell will do, not
+/// only what this browser profile remembers. Events, not commands, for the same
+/// remote-origin reason as [`CHANGE_SERVER_EVENT`].
+#[cfg(desktop)]
+const SET_HW_ACCEL_EVENT: &str = "box:set-hardware-acceleration";
+#[cfg(desktop)]
+const GET_HW_ACCEL_EVENT: &str = "box:get-hardware-acceleration";
+#[cfg(desktop)]
+const HW_ACCEL_EVENT: &str = "box:hardware-acceleration";
+
+/// Payload of [`SET_HW_ACCEL_EVENT`] and [`HW_ACCEL_EVENT`].
+#[cfg(desktop)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct HwAccelPayload {
+    enabled: bool,
+}
+
+/// Payload of [`PTT_EVENT`].
+#[cfg(desktop)]
+#[derive(Clone, serde::Serialize)]
+struct PttPayload {
+    down: bool,
+}
+
+/// The pieces of the tray that change at runtime. Tauri hands out neither the
+/// tooltip nor a menu item by id after construction, so the status line is kept
+/// here for [`TRAY_STATE_EVENT`] to update (4.6).
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct TrayUi {
+    status: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+/// Tooltip and status line for the tray: `(tooltip, status_line)`.
+///
+/// Pure, so the wording is unit-tested. Everything here is server-known
+/// metadata — a call flag, the local mute flags, and an unread count. Nothing
+/// is ever interpolated from a name (rule R1).
+#[cfg(desktop)]
+fn tray_status(in_call: bool, muted: bool, deafened: bool, unread: u32) -> (String, String) {
+    let mut parts: Vec<String> = Vec::new();
+    if in_call {
+        parts.push(
+            if deafened {
+                "In call · deafened".to_string()
+            } else if muted {
+                "In call · muted".to_string()
+            } else {
+                "In call".to_string()
+            },
+        );
+    }
+    if unread > 0 {
+        parts.push(format!("{unread} unread"));
+    }
+    if parts.is_empty() {
+        ("E2E Chat".to_string(), "Not in a call".to_string())
+    } else {
+        let summary = parts.join(" · ");
+        (format!("E2E Chat — {summary}"), summary)
+    }
+}
+
 /// Shared state so window events and commands can read the live config.
 #[derive(Default)]
 pub struct AppState {
@@ -55,6 +269,17 @@ pub struct AppState {
     /// was silent: the user just saw the address screen again. On a phone there
     /// is no console to read, so the reason has to reach the page.
     pub startup_error: Mutex<Option<String>>,
+    /// When the running page last said it was alive (`PAGE_ALIVE_EVENT`), or
+    /// `None` when it has never spoken or is currently hidden. See
+    /// [`watch_page_alive`].
+    pub page_alive_at: Mutex<Option<std::time::Instant>>,
+    /// The native wipe overlay (desktop, `wipe_overlay.rs`): hidden for the
+    /// rest of this run when the user presses "Hide this button". In memory on
+    /// purpose — a fresh launch always has the button back.
+    pub wipe_overlay_hidden: Mutex<bool>,
+    /// Whether the overlay is showing its panel (expanded) rather than the
+    /// button, so geometry and re-sync agree with what the page is showing.
+    pub wipe_panel_open: Mutex<bool>,
 }
 
 // ── Certificate pinning helpers ──────────────────────────────────────────
@@ -92,24 +317,326 @@ fn pin_mismatch(pinned: Option<&str>, probed: Result<String, String>) -> Option<
     }
 }
 
-/// Whether the configured host answers at all (TCP connect + TLS handshake),
-/// i.e. whether the main window could load anything from it.
+/// What a cold start concluded about the saved address.
+#[cfg(not(desktop))]
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// The host answered — open the app window.
+    App,
+    /// The host answered *and refused*: nothing is listening there, so the only
+    /// screen that can fix it is the address screen.
+    Setup,
+    /// No answer at all. Open the app window anyway (see [`launch_for_probe`])
+    /// and watch from behind it in case the host never turns up.
+    AppUnconfirmed,
+}
+
+/// Which screen a saved address should open, given one probe result.
 ///
-/// `fingerprint_blocking` errors exactly when nothing could be reached — DNS
-/// failure, connection refused, timeout — while a *changed certificate* still
-/// probes successfully. So this is **not** a pin check (that is
-/// `check_pinned_cert`, which deliberately treats an unreachable host as
-/// acceptable so an offline launch still opens the app window); it answers the
-/// blunter question "is this address alive?". Bounded by the connect/read
+/// This is the whole of the box's relaunch rule, and it exists because the rule
+/// used to be "the probe did not succeed → show the address screen". On a phone
+/// that is the wrong answer most of the time: Tailscale needs a moment to come
+/// up after a cold boot, and the box then demanded the address be typed again
+/// even though the saved one was perfectly correct — with the user's session
+/// gone, because the app window never opened. Only a **refusal** is evidence
+/// that there is genuinely nothing at that IP/port; anything else (a timeout, a
+/// DNS answer that never comes, a TLS failure) is "could not tell yet".
+///
+/// Pure, so the rule is unit-tested rather than argued about — see
+/// `saved_address_routing_never_strands_the_user`.
+#[cfg(not(desktop))]
+fn launch_for_probe(probe: Result<String, cert_probe::ProbeFailure>) -> Launch {
+    match probe {
+        Ok(_) => Launch::App,
+        Err(cert_probe::ProbeFailure::Refused) => Launch::Setup,
+        Err(cert_probe::ProbeFailure::Unknown(_)) => Launch::AppUnconfirmed,
+    }
+}
+
+/// Probe the saved address for the launch decision. Bounded by the connect/read
 /// timeouts in `cert_probe`.
 #[cfg(not(desktop))]
-fn host_reachable(url: &str) -> bool {
-    fingerprint_blocking(url).is_ok()
+fn launch_for(url: &str) -> Launch {
+    launch_for_probe(cert_probe::fingerprint_of_classified(url))
+}
+
+/// Watch an *unconfirmed* host from behind the app window that was just opened.
+///
+/// The launch is deliberately not delayed by this: the window opens immediately,
+/// which is what was asked for. The problem it solves is the one the old
+/// behaviour was avoiding — a phone has no tray and no address bar, so an app
+/// window sitting on the WebView's own error page used to have no way out at all.
+///
+/// So, off the main thread and with no effect on startup time:
+///
+/// * if the host answers within ~30 s (Tailscale finishing its own start-up is
+///   the usual reason it did not answer yet), the window is pointed at it again
+///   and the app simply loads — the user never sees the address screen;
+/// * if it never answers, the address screen is shown *with the reason*, which
+///   is the only place an address can be corrected on a phone.
+///
+/// It gives up as soon as the user has taken over: the saved address changed, or
+/// the window is showing one of the app's own bundled pages (the setup screen —
+/// they asked for it deliberately through *Settings → Change server address*,
+/// and nothing should yank it away mid-typing).
+#[cfg(not(desktop))]
+fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
+    std::thread::spawn(move || {
+        // 12 × 2.5 s ≈ 30 s. Long enough for a phone's Tailscale to come up,
+        // short enough that the address screen still appears in the same launch.
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+
+            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+                return; // closed, or the app is shutting down
+            };
+            // The user has moved on: another address was saved, or they opened
+            // the address screen themselves.
+            let saved = app
+                .state::<AppState>()
+                .cfg
+                .lock()
+                .ok()
+                .and_then(|c| c.server_url.clone());
+            if saved.as_deref() != Some(url.as_str()) {
+                return;
+            }
+            if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
+                return;
+            }
+
+            if cert_probe::fingerprint_of_classified(&url).is_ok() {
+                // Somewhere behind that error page the host has appeared; load
+                // the app for real, still without asking for anything.
+                eprintln!("saved host {url} answered again; loading the app");
+                match url.parse::<tauri::Url>() {
+                    Ok(parsed) => {
+                        let _ = window.navigate(parsed);
+                    }
+                    Err(e) => eprintln!("could not re-open {url}: {e}"),
+                }
+                return;
+            }
+        }
+
+        // Never answered. Say why on the address screen, which is the only
+        // screen on a phone that can do anything about it.
+        eprintln!("saved host {url} never answered; showing setup");
+        if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
+            *slot = Some(format!(
+                "Nothing answered at {url}. Check that the host is running and that \
+                 Tailscale is connected on this device, then save this address again."
+            ));
+        }
+        let _ = open_setup_in_main(&app);
+    });
+}
+
+/// Desktop twin of [`watch_unconfirmed_host`].
+///
+/// Desktop launches straight into the app window pointed at the saved address
+/// (deliberately: the tray can always get you back to the address screen, and
+/// probing up front would delay every launch by the connect timeout). The one
+/// hole in that is an address that is **refused** — a closed server — because
+/// then nothing ever paints except the WebView's own error page, and that page
+/// runs no script whatsoever. `static/app-overlay.js` never executes, so the
+/// "erase everything" control — which is supposed to be in the app in every
+/// state — is the first thing to disappear, exactly when a wipe is most likely
+/// to be wanted.
+///
+/// So the window still opens immediately, and this watcher runs behind it, off
+/// the main thread:
+///
+/// * a closed port is detected on the first pass (TCP refuses instantly) and the
+///   main window is put on the bundled address screen, which is a local page and
+///   therefore has the overlay;
+/// * a host that is merely slow (it may still be starting) gets ~20 s of grace
+///   and is then routed the same way;
+/// * a host that answers is left alone — the page loads and this returns.
+///
+/// It gives up as soon as the user has taken over, exactly like the mobile
+/// version: the saved address changed, or the window is already on one of the
+/// app's own pages.
+#[cfg(desktop)]
+fn watch_closed_host(app: tauri::AppHandle, url: String) {
+    std::thread::spawn(move || {
+        for attempt in 0..9 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+            }
+
+            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+                return; // closed, or the app is shutting down
+            };
+            // The user has moved on: another address was saved, or they opened
+            // the address screen themselves.
+            let saved = app
+                .state::<AppState>()
+                .cfg
+                .lock()
+                .ok()
+                .and_then(|c| c.server_url.clone());
+            if saved.as_deref() != Some(url.as_str()) {
+                return;
+            }
+            if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
+                return;
+            }
+
+            match cert_probe::fingerprint_of_classified(&url) {
+                Ok(_) => return, // it answered; the app page is on its way
+                // Nothing is listening. No amount of waiting will change that,
+                // so stop waiting for it.
+                Err(cert_probe::ProbeFailure::Refused) => break,
+                // Could not tell yet (slow start, DNS, TLS). Give it the rest of
+                // the window.
+                Err(cert_probe::ProbeFailure::Unknown(_)) => {}
+            }
+        }
+
+        eprintln!("saved host {url} did not answer; showing setup so the overlay exists");
+        if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
+            *slot = Some(format!(
+                "Nothing answered at {url}. Check that the server is running and reachable, \
+                 then save this address again."
+            ));
+        }
+        let _ = open_setup_in_main(&app);
+    });
+}
+
+/// Put the main window back on the bundled address screen because the page
+/// inside it stopped running, and record why.
+///
+/// The address screen is a *local* page, so it runs `app-overlay.js` — which is
+/// the whole point: the control the user needs when the server is gone exists
+/// there and nowhere on the WebView's error page.
+fn rescue_silent_page(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+        return;
+    };
+    // Already local (the setup screen heartbeats too): nothing to rescue.
+    if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
+        return;
+    }
+    let saved = app
+        .state::<AppState>()
+        .cfg
+        .lock()
+        .ok()
+        .and_then(|c| c.server_url.clone());
+    if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
+        *slot = Some(match saved {
+            Some(url) => format!(
+                "Nothing is answering at {url} any more. Check that the server is \
+                 running and reachable, then save this address again."
+            ),
+            None => "The chat page stopped responding. Enter the server address again.".to_string(),
+        });
+    }
+    let _ = open_setup_in_main(app);
+}
+
+/// Watch the main window for a page that has stopped running.
+///
+/// Started once per run (see `setup`). It never probes the network: a live page
+/// reports itself ([`PAGE_ALIVE_EVENT`]), and this reacts only to that report
+/// going quiet while the window is still on the remote address — which is
+/// precisely the WebView's own error page, and precisely the state where the
+/// wipe overlay cannot exist (see [`PAGE_ALIVE_EVENT`]).
+///
+/// A page that has gone quiet while the window is hidden is left alone — a
+/// minimized desktop window and a backgrounded Android activity stop their
+/// timers legitimately — but the window coming back **on screen** to a page that
+/// never reports again is watched from scratch, so a page that died while nobody
+/// was looking cannot leave the user stuck behind it (`page_has_stopped`).
+fn watch_page_alive(app: tauri::AppHandle) {
+    /// The watchdog's own tick, and the granularity of `silent_for`.
+    const TICK: std::time::Duration = std::time::Duration::from_secs(5);
+
+    std::thread::spawn(move || {
+        let launched_at = std::time::Instant::now();
+        // How long the window has been on screen, on the remote address, with no
+        // report from the page: reset by every report, and by the window leaving
+        // the screen or showing one of our own pages.
+        let mut silent_for = std::time::Duration::ZERO;
+        loop {
+            std::thread::sleep(TICK);
+            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+                return; // window closed, or the app is shutting down
+            };
+            let since_beacon = {
+                let state = app.state::<AppState>();
+                let Ok(guard) = state.page_alive_at.lock() else {
+                    return; // poisoned: the app is going down anyway
+                };
+                guard.map(|at| at.elapsed())
+            };
+            // The address screen heartbeats too, and it is a local page with the
+            // overlay on it: only a remote window is ever rescued.
+            let on_remote = !window.url().map(|u| is_app_page(&u)).unwrap_or(false);
+            if !on_remote || !window_is_on_screen(&window) {
+                silent_for = std::time::Duration::ZERO;
+                continue;
+            }
+            match since_beacon {
+                Some(_) => silent_for = std::time::Duration::ZERO,
+                None => silent_for += TICK,
+            }
+            if !page_has_stopped(since_beacon, silent_for, launched_at.elapsed()) {
+                continue;
+            }
+            // Disarm first: the address screen heartbeats again a moment from
+            // now, and until it does this must not fire twice.
+            if let Ok(mut guard) = app.state::<AppState>().page_alive_at.lock() {
+                *guard = None;
+            }
+            silent_for = std::time::Duration::ZERO;
+            rescue_silent_page(&app);
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// The watchdog's rule, at its boundaries.
+    ///
+    /// This is the rule that decides whether the user is looking at the WebView's
+    /// own error page — the state in which the app has no wipe control at all and
+    /// no way to change host — so the two ways it can be wrong both matter: firing
+    /// while the page is simply slow (which steals a working window) and staying
+    /// quiet while the page is gone (which strands the user).
+    #[test]
+    fn the_page_watchdog_rescues_a_page_that_has_stopped_and_only_that() {
+        let none = None;
+        let long_ago = Some(PAGE_ALIVE_TIMEOUT + Duration::from_secs(1));
+        let just_now = Some(Duration::from_secs(1));
+        let never = Duration::ZERO;
+        let long_up = PAGE_ALIVE_STARTUP_GRACE + Duration::from_secs(1);
+        let just_started = Duration::from_secs(1);
+
+        // A page that reported and then went quiet is the error page.
+        assert!(page_has_stopped(long_ago, never, long_up));
+        // …but a page that reported a moment ago is a working app, however long
+        // it has been up and however quiet the last tick was.
+        assert!(!page_has_stopped(just_now, never, long_up));
+
+        // A page that has *never* reported is rescued only after the launch grace
+        // AND after it has been silent on screen for the full timeout: this is the
+        // page that died while the window was hidden, which the launch watchers
+        // have already given up on.
+        assert!(!page_has_stopped(none, PAGE_ALIVE_TIMEOUT, just_started), "still starting up");
+        assert!(!page_has_stopped(none, PAGE_ALIVE_TIMEOUT - Duration::from_secs(1), long_up), "not silent long enough");
+        assert!(page_has_stopped(none, PAGE_ALIVE_TIMEOUT, long_up), "past the grace, silent on screen");
+
+        // The boundary itself is inclusive on both clocks, so a window that has
+        // been on screen and silent for exactly the timeout is not rescued only by
+        // a rounding accident.
+        assert!(page_has_stopped(Some(PAGE_ALIVE_TIMEOUT), never, just_started));
+    }
 
     /// A launch that cannot establish a pin must be refused rather than opened:
     /// the window would be handed the host's self-signed certificate with nothing
@@ -129,6 +656,54 @@ mod tests {
         assert!(require_pin(true, false, "https://100.1.2.3:3443").is_ok());
         assert!(require_pin(false, true, "https://100.1.2.3:3443").is_ok());
         assert!(require_pin(true, true, "https://100.1.2.3:3443").is_ok());
+    }
+
+    /// 4.6: the tray's wording. The tray is an OS surface shown to whoever is
+    /// standing at the machine, so it may only ever carry server-known
+    /// metadata: a call flag, local mute flags and a count. This pins the
+    /// wording AND the rule (nothing name-shaped gets interpolated).
+    #[cfg(desktop)]
+    #[test]
+    fn tray_shows_state_and_counts_but_never_a_name() {
+        let (tip, line) = tray_status(false, false, false, 0);
+        assert_eq!(tip, "E2E Chat");
+        assert_eq!(line, "Not in a call");
+
+        let (tip, line) = tray_status(true, false, false, 0);
+        assert_eq!(line, "In call");
+        assert_eq!(tip, "E2E Chat — In call");
+
+        // Mute wins the wording when deafen is off, deafen wins otherwise.
+        assert_eq!(tray_status(true, true, false, 0).1, "In call · muted");
+        assert_eq!(tray_status(true, true, true, 0).1, "In call · deafened");
+
+        // Unread is a count, call or no call.
+        assert_eq!(tray_status(false, false, false, 3).1, "3 unread");
+        assert_eq!(tray_status(true, false, false, 3).1, "In call · 3 unread");
+
+        // The rule itself: no `@`, no name-ish punctuation, ever.
+        for st in [tray_status(true, true, false, 0).1, tray_status(false, false, false, 12).1] {
+            assert!(!st.contains('@'), "{st}");
+            assert!(!st.contains('"'), "{st}");
+        }
+    }
+
+    /// 4.1: the shortcut the Settings field advertises as the default has to be
+    /// one the shell can actually register, and a typo has to be rejected
+    /// rather than silently registering nothing.
+    #[cfg(desktop)]
+    #[test]
+    fn the_default_ptt_shortcut_parses_and_nonsense_does_not() {
+        assert!(
+            DEFAULT_PTT_SHORTCUT
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .is_ok(),
+            "the documented default must be registerable"
+        );
+        assert!(
+            "not a key".parse::<tauri_plugin_global_shortcut::Shortcut>().is_err(),
+            "a typo must be refused, not silently ignored"
+        );
     }
 
     /// Regression guard for the "Save & Launch closes the app" bug.
@@ -153,6 +728,29 @@ mod tests {
         assert!(
             out.expect("the recheck task panicked on its own runtime").is_ok(),
             "an unreachable host must not be treated as a certificate mismatch"
+        );
+    }
+
+    /// The relaunch rule, on every kind of probe answer.
+    ///
+    /// The regression it guards is the box's oldest mobile complaint: a cold
+    /// start showed the address screen ("enter the IP again") whenever the probe
+    /// did not come back instantly, even though the saved address was fine — most
+    /// often because Tailscale needs a moment after a phone boots. Only a
+    /// *refusal* may route to setup; a timeout must open the app window.
+    #[cfg(not(desktop))]
+    #[test]
+    fn saved_address_routing_never_strands_the_user() {
+        use cert_probe::ProbeFailure;
+        assert_eq!(launch_for_probe(Ok("aa11".into())), Launch::App);
+        assert_eq!(launch_for_probe(Err(ProbeFailure::Refused)), Launch::Setup);
+        assert_eq!(
+            launch_for_probe(Err(ProbeFailure::Unknown("timed out".into()))),
+            Launch::AppUnconfirmed
+        );
+        assert_eq!(
+            launch_for_probe(Err(ProbeFailure::Unknown("Cannot resolve x: dns".into()))),
+            Launch::AppUnconfirmed
         );
     }
 
@@ -225,6 +823,36 @@ mod tests {
             assert!(!is_app_page(&url), "{bad} must not count as a bundled page");
         }
     }
+
+    /// Settings → Display → Hardware Acceleration maps to the WebView launch
+    /// flags the way it claims: off adds `--disable-gpu` while keeping wry's
+    /// default feature list, and the debug port still composes with it.
+    #[test]
+    fn hardware_acceleration_off_is_a_disable_gpu_flag() {
+        // Default-on with no debug port is "no override at all".
+        assert!(browser_args_string(None, false).is_none());
+
+        // Off always disables the GPU, and repeats wry's defaults — setting any
+        // args replaces wry's own, so dropping them would bring the Office/PDF
+        // overlay and SmartScreen back.
+        let off = browser_args_string(None, true).expect("off must produce args");
+        assert!(off.contains("--disable-gpu"), "{off}");
+        assert!(
+            off.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
+            "{off}"
+        );
+        assert!(!off.contains("--remote-debugging-port"), "{off}");
+
+        // On with a debug port is the debug-only string, and never disables GPU.
+        let debug = browser_args_string(Some("9333"), false).expect("debug port must produce args");
+        assert!(debug.contains("--remote-debugging-port=9333"), "{debug}");
+        assert!(!debug.contains("--disable-gpu"), "{debug}");
+
+        // Both at once.
+        let both = browser_args_string(Some("9333"), true).expect("both must produce args");
+        assert!(both.contains("--remote-debugging-port=9333"), "{both}");
+        assert!(both.contains("--disable-gpu"), "{both}");
+    }
 }
 
 // ── Windows ──────────────────────────────────────────────────────────────
@@ -274,10 +902,23 @@ fn grant_remote_ipc(app: &tauri::AppHandle, server_url: &str) {
     if let Err(e) = app.add_capability(call_service) {
         eprintln!("grant_remote_ipc: call-service for {origin} failed: {e}");
     }
+
+    // Android-only shell behaviour (immersive bars, Back button), same reasoning
+    // as above: its own capability, so a failure to resolve it is contained.
+    let box_shell = CapabilityBuilder::new("remote-box-shell")
+        .remote(origin.clone())
+        .window(MAIN_LABEL)
+        .permission("box-shell:default");
+    if let Err(e) = app.add_capability(box_shell) {
+        eprintln!("grant_remote_ipc: box-shell for {origin} failed: {e}");
+    }
 }
 
 /// The certificate fingerprint the user trusted, if any.
-fn pinned_cert(app: &tauri::AppHandle) -> Option<String> {
+///
+/// `pub(crate)` because the Linux certificate hook (`linux_webview.rs`) reads it
+/// live, per TLS failure, rather than capturing it when the window is built.
+pub(crate) fn pinned_cert(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AppState>()
         .cfg
         .lock()
@@ -404,19 +1045,60 @@ fn ensure_pin_blocking(app: &tauri::AppHandle, server_url: &str) -> bool {
 /// *replaces* them rather than appending — without them the Office/PDF overlay
 /// UI and SmartScreen would quietly come back and make a debug run behave
 /// differently from a normal one.
-fn webview_browser_args() -> Option<String> {
-    let port = std::env::var("E2E_BOX_DEBUG_PORT").ok()?;
-    let port = port.trim().to_string();
-    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-        eprintln!("E2E_BOX_DEBUG_PORT={port:?} is not a port number; ignoring it");
+fn webview_browser_args(disable_gpu: bool) -> Option<String> {
+    // Only the debug port is not a plain flag, so read it first and hand the
+    // pure builder a validated value.
+    let debug_port = match std::env::var("E2E_BOX_DEBUG_PORT") {
+        Ok(raw) => {
+            let port = raw.trim().to_string();
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                eprintln!("E2E_BOX_DEBUG_PORT={port:?} is not a port number; ignoring it");
+                None
+            } else {
+                Some(port)
+            }
+        }
+        Err(_) => None,
+    };
+    browser_args_string(debug_port.as_deref(), disable_gpu)
+}
+
+/// The pure half of [`webview_browser_args`], split out so the flag composition
+/// is unit-testable without touching the process environment.
+///
+/// `--disable-features` is repeated wry's defaults rather than appended to them,
+/// because setting `additional_browser_args` *replaces* wry's args — without it
+/// the Office/PDF overlay UI and SmartScreen quietly come back. That is why the
+/// base string is emitted whenever any argument is returned at all.
+fn browser_args_string(debug_port: Option<&str>, disable_gpu: bool) -> Option<String> {
+    if debug_port.is_none() && !disable_gpu {
         return None;
     }
-    // `--remote-allow-origins=*`: recent Chromium refuses a DevTools client whose
-    // Origin is not allowlisted, which is how a CDP attach presents itself.
-    Some(format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-         --remote-debugging-port={port} --remote-allow-origins=*"
-    ))
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+    if let Some(port) = debug_port {
+        // `--remote-allow-origins=*`: recent Chromium refuses a DevTools client
+        // whose Origin is not allowlisted, which is how a CDP attach presents
+        // itself.
+        args.push_str(&format!(
+            " --remote-debugging-port={port} --remote-allow-origins=*"
+        ));
+    }
+    if disable_gpu {
+        // WebView2/Chromium: render in software. The user-facing switch is
+        // Settings → Display → Hardware Acceleration.
+        args.push_str(" --disable-gpu");
+    }
+    Some(args)
+}
+
+/// Whether the persisted setting asks for software rendering. Read live so a
+/// change made in the running app is applied by the next window that is built.
+fn gpu_disabled(app: &tauri::AppHandle) -> bool {
+    app.state::<AppState>()
+        .cfg
+        .lock()
+        .map(|c| !c.hardware_acceleration)
+        .unwrap_or(false)
 }
 
 /// The main window's navigation allowlist: the window may only ever show the
@@ -522,13 +1204,24 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         .disable_drag_drop_handler()
         // Navigation allowlist — see `nav_allowlist`.
         .on_navigation(nav_allowlist(app));
-    if let Some(args) = webview_browser_args() {
+
+    #[cfg(desktop)]
+    {
+        builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
+    }
+    if let Some(args) = webview_browser_args(gpu_disabled(app)) {
         builder = builder.additional_browser_args(&args);
     }
     let window = builder.build().map_err(|e| e.to_string())?;
 
     #[cfg(windows)]
     win_webview::install(&window);
+
+    // Linux: same decision, different WebView. WebKitGTK has no
+    // `ServerCertificateErrorDetected` equivalent that wry exposes, so the hook
+    // goes through `load-failed-with-tls-errors` on the raw WebKit view — see
+    // `linux_webview.rs`. Installed here, before the first remote navigation.
+    linux_webview::install(&window, app.clone());
 
     // Never leave an invisible window behind: whatever happens, the user sees a
     // window (the error path shows the blank one rather than nothing at all).
@@ -595,7 +1288,12 @@ fn open_setup_in_main(app: &tauri::AppHandle) -> Result<(), String> {
         .title("E2E Chat — Setup")
         .inner_size(560.0, 660.0)
         .on_navigation(nav_allowlist(app));
-    if let Some(args) = webview_browser_args() {
+
+    #[cfg(desktop)]
+    {
+        builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
+    }
+    if let Some(args) = webview_browser_args(gpu_disabled(app)) {
         builder = builder.additional_browser_args(&args);
     }
     builder.build().map_err(|e| e.to_string())?;
@@ -624,7 +1322,8 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
                 .title("E2E Chat — Setup")
                 .inner_size(560.0, 660.0)
                 .resizable(false);
-        if let Some(args) = webview_browser_args() {
+        if let Some(args) = webview_browser_args(gpu_disabled(app)) {
+            setup_builder = setup_builder.initialization_script(wipe_overlay::INIT_SCRIPT);
             setup_builder = setup_builder.additional_browser_args(&args);
         }
         match setup_builder.build()
@@ -872,6 +1571,57 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// The command form of [`CLEAR_CONNECTION_EVENT`], for **local** pages only —
+/// the setup screen has the same wipe button and can call app commands directly
+/// (`open_setup`/`show_setup` are reached the same two ways). The app's own page
+/// is served by the host, where Tauri refuses app commands, so it asks over the
+/// event channel instead.
+#[tauri::command]
+fn reset_connection(app: tauri::AppHandle) -> Result<(), String> {
+    forget_connection(&app);
+    Ok(())
+}
+
+/// Forget the saved connection and put the address screen back in front of the
+/// user: the address and the pinned certificate are dropped, so the next launch
+/// starts at setup instead of reconnecting to a server this device no longer
+/// has any business talking to.
+///
+/// The main window is **navigated**, not closed, on purpose: on desktop it is
+/// usually the last window open, and closing it takes the whole app down with it
+/// (Tauri exits when the last window closes) — the user would press "erase
+/// everything" and watch the app quit. Navigating also drops the old page, whose
+/// in-memory session, keys and socket outlive the storage wipe that just ran.
+fn forget_connection(app: &tauri::AppHandle) {
+    if let Ok(mut cfg) = app.state::<AppState>().cfg.lock() {
+        cfg.server_url = None;
+        cfg.pinned_cert_sha256 = None;
+        if let Err(e) = config::save(app, &cfg) {
+            eprintln!("could not persist the wiped connection: {e}");
+        }
+    }
+    let had_main = app.get_webview_window(MAIN_LABEL).is_some();
+    if had_main {
+        // Two address screens would be worse than one: the main window is about
+        // to become the address screen.
+        if let Some(setup) = app.get_webview_window(SETUP_LABEL) {
+            let _ = setup.close();
+        }
+        if let Err(e) = open_setup_in_main(app) {
+            eprintln!("reset connection: could not show setup in the main window: {e}");
+            return;
+        }
+        if let Some(w) = app.get_webview_window(MAIN_LABEL) {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        return;
+    }
+    if let Err(e) = open_setup(app) {
+        eprintln!("reset connection: could not open setup: {e}");
+    }
+}
+
 // There is deliberately **no** `notify` command any more. Notifications go
 // through `tauri-plugin-notification` in every case: the plugin's init script
 // replaces `window.Notification` in the WebView with a shim that posts
@@ -886,12 +1636,25 @@ fn quit_app(app: tauri::AppHandle) {
 #[cfg(desktop)]
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show E2E Chat", true, None::<&str>)?;
+    // 4.6: a disabled line that tracks call state and unread count. The tooltip
+    // says the same thing, but a tooltip is easy to miss (and some shells do
+    // not draw it at all), so the menu carries it too.
+    let status = MenuItem::with_id(app, "status", "Not in a call", false, None::<&str>)?;
     let change = MenuItem::with_id(app, "change", "Change Server Address…", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &change, &separator, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&status, &separator, &show, &change, &separator2, &quit],
+    )?;
 
-    let mut builder = TrayIconBuilder::new()
+    // Hand the status line to the state listener (see TRAY_STATE_EVENT).
+    if let Ok(mut slot) = app.state::<TrayUi>().status.lock() {
+        *slot = Some(status.clone());
+    }
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .tooltip("E2E Chat")
@@ -929,8 +1692,38 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 // ── App ──────────────────────────────────────────────────────────────────
 
+/// Keep WebKitGTK on its non-DMABUF renderer on Linux.
+///
+/// v0.2.32 shipped, installed cleanly, launched — and painted a grey window on
+/// Arch. Nothing was missing: the packaged binary's shared libraries all resolve
+/// (checked in CI against a real Arch userland) and the .deb/AppImage have the
+/// same problem class. It is WebKitGTK's DMABUF renderer asking the driver for a
+/// buffer format it does not provide, which fails silently — Tauri's own
+/// "Linux Graphics Issues" page lists exactly this symptom and these variables
+/// (tauri-apps/tauri#9394). The accelerated path buys nothing in a chat window
+/// and the failure mode is an app that looks broken, so Linux defaults to it
+/// OFF here, in the binary rather than in a launcher script, so the AppImage,
+/// the .deb, the .rpm and the pacman package all get it identically.
+///
+/// Anyone who wants the fast path back sets `E2E_CHAT_WEBKIT_DMABUF=1` (or sets
+/// `WEBKIT_DISABLE_DMABUF_RENDERER=0` themselves); an explicit value from the
+/// environment always wins over this default.
+#[cfg(target_os = "linux")]
+fn apply_linux_webkit_workarounds() {
+    let opted_in = std::env::var_os("E2E_CHAT_WEBKIT_DMABUF").is_some();
+    let already_set = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+    if !opted_in && !already_set {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Must run before the first webview is created — WebKit reads these when it
+    // initialises its rendering backend.
+    #[cfg(target_os = "linux")]
+    apply_linux_webkit_workarounds();
+
     // Desktop: enforce one app instance. It must be the FIRST plugin: plugins'
     // setup hooks run in registration order, and this one claims the OS-wide
     // lock and forwards latecomers to the already-running instance before any
@@ -938,6 +1731,17 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
         |app, _args, _cwd| {
+            // 4.4 (FEATURE_PLAN.md): a cold-start deep link arrives on THIS
+            // (second) launch's argv. Hand the raw argv to the deep-link
+            // plugin — it validates the shape itself (bin + exactly one
+            // configured-scheme URL) and raises `deep-link://new-url` for the
+            // page. This is the pairing the plugin documents: without it,
+            // `e2e-chat://…` while the app is closed opens a plain window.
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                app.deep_link()
+                    .handle_cli_arguments(_args.iter().map(|s| s.as_str()));
+            }
             if let Some(w) = app.get_webview_window(MAIN_LABEL) {
                 let _ = w.unminimize();
                 let _ = w.show();
@@ -966,13 +1770,40 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         // Android foreground-service keepalive for voice calls. Registered on
         // every platform so the ACL is identical; on desktop it does nothing.
-        .plugin(tauri_plugin_call_service::init());
+        .plugin(tauri_plugin_call_service::init())
+        // Android shell behaviour: immersive system bars, and Back closing the
+        // current layer instead of the app. Also registered everywhere so the
+        // ACL is identical; inert on desktop.
+        .plugin(tauri_plugin_box_shell::init());
 
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_autostart::init(
         MacosLauncher::LaunchAgent,
         None,
     ));
+
+    // 4.1 (FEATURE_PLAN.md): the global push-to-talk hotkey. Registered from
+    // Rust only, so no capability/ACL entry is involved (the ACL gates IPC from
+    // the webview, and nothing here is callable from it). The handler carries
+    // key state and nothing else — no channel, no partner, no content.
+    #[cfg(desktop)]
+    let builder = builder.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, _shortcut, event| {
+                use tauri_plugin_global_shortcut::ShortcutState;
+                let down = event.state == ShortcutState::Pressed;
+                if let Err(e) = app.emit(PTT_EVENT, PttPayload { down }) {
+                    eprintln!("{PTT_EVENT}: could not reach the page: {e}");
+                }
+            })                .build(),
+    );
+
+    // 4.4 (FEATURE_PLAN.md): e2e-chat:// scheme registration comes from
+    // tauri.conf.json (plugins.deep-link.desktop.schemes). The page only ever
+    // receives the raw URL — accepting it (id-route validation) is the page's
+    // job, see `window.__handleDeepLink` in chat.js.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_deep_link::init());
 
     let builder = builder
         .manage(AppState::default())
@@ -983,6 +1814,7 @@ pub fn run() {
             probe_certificate,
             save_config,
             show_setup,
+            reset_connection,
             quit_app
         ])
         .setup(|app| {
@@ -1007,13 +1839,23 @@ pub fn run() {
             // still escape from). Cost on the happy path is one extra TLS
             // handshake, because `open_main` probes again for the pin.
             let saved_url = cfg.server_url.clone();
+            // Mobile routing rule (see `launch_for_probe`): a refused address —
+            // and only a refused address — goes to the setup screen. A host that
+            // could not be reached yet opens the app window anyway and is watched
+            // from behind, because re-typing a correct address is not a fix for
+            // "Tailscale has not finished starting".
             #[cfg(not(desktop))]
-            let saved_url = saved_url.filter(|url| {
-                let reachable = host_reachable(url);
-                if !reachable {
-                    eprintln!("saved host unreachable ({url}); showing setup");
+            let saved_url = saved_url.and_then(|url| match launch_for(&url) {
+                Launch::App => Some(url),
+                Launch::Setup => {
+                    eprintln!("nothing is listening at {url}; showing setup");
+                    None
                 }
-                reachable
+                Launch::AppUnconfirmed => {
+                    eprintln!("saved host {url} did not answer yet; opening the app and watching");
+                    watch_unconfirmed_host(handle.clone(), url.clone());
+                    Some(url)
+                }
             });
 
             match saved_url.as_deref() {
@@ -1027,6 +1869,15 @@ pub fn run() {
                             *slot = Some(e);
                         }
                         let _ = open_setup(&handle);
+                    } else {
+                        // Desktop opens the window straight at the host, so a
+                        // host that is not there leaves the WebView's own error
+                        // page — no scripts, no wipe overlay. Watch it from
+                        // behind and fall back to the local address screen (see
+                        // `watch_closed_host`). Mobile already answered this
+                        // question before opening the window.
+                        #[cfg(desktop)]
+                        watch_closed_host(handle.clone(), url.to_string());
                     }
                 }
                 None => {
@@ -1059,8 +1910,253 @@ pub fn run() {
                 });
             }
 
+            // The overlay's "erase everything" (see CLEAR_CONNECTION_EVENT).
+            // All-platform, like the change-server listener above: a phone needs
+            // it too, and the page reaches no app command on any platform.
+            {
+                let for_wipe = handle.clone();
+                handle.listen(CLEAR_CONNECTION_EVENT, move |_| {
+                    // The emitting page has already signed out and wiped what
+                    // JS can reach. This adds the half only the shell can do —
+                    // the WebView's own storage, HttpOnly cookies included —
+                    // and then drops the saved address and pinned certificate.
+                    // Every platform: on Android the page still draws its own
+                    // button and asks this way, and the clearing is harmless
+                    // when the page's JS wipe already ran.
+                    if let Some(main) = for_wipe.get_webview_window(MAIN_LABEL) {
+                        if let Err(e) = main.clear_all_browsing_data() {
+                            eprintln!(
+                                "{CLEAR_CONNECTION_EVENT}: could not clear the WebView's storage: {e}"
+                            );
+                        }
+                    }
+                    forget_connection(&for_wipe);
+                });
+            }
+
+            // The running page's liveness beacon (see PAGE_ALIVE_EVENT). Both
+            // handlers only write a timestamp, so the page may emit them as
+            // often as it likes — the event costs nothing to listen for.
+            {
+                let for_alive = handle.clone();
+                handle.listen(PAGE_ALIVE_EVENT, move |_| {
+                    if let Ok(mut slot) = for_alive.state::<AppState>().page_alive_at.lock() {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                });
+            }
+            {
+                let for_hidden = handle.clone();
+                handle.listen(PAGE_HIDDEN_EVENT, move |_| {
+                    // Hidden is not dead: drop the timestamp so the watchdog
+                    // stops counting, instead of reading a throttled or frozen
+                    // page as one that has crashed.
+                    if let Ok(mut slot) = for_hidden.state::<AppState>().page_alive_at.lock() {
+                        *slot = None;
+                    }
+                });
+            }
+            watch_page_alive(handle.clone());
+
+            // Hardware acceleration (Settings → Display). Desktop only: the flag
+            // is a WebView2/Chromium launch argument, and the page offers the
+            // switch only where that shell exists.
+            #[cfg(desktop)]
+            {
+                let for_set = handle.clone();
+                handle.listen(SET_HW_ACCEL_EVENT, move |event| {
+                    let enabled = serde_json::from_str::<HwAccelPayload>(event.payload())
+                        .map(|p| p.enabled)
+                        .unwrap_or(true);
+                    {
+                        let state = for_set.state::<AppState>();
+                        if let Ok(mut cfg) = state.cfg.lock() {
+                            cfg.hardware_acceleration = enabled;
+                            if let Err(e) = config::save(&for_set, &cfg) {
+                                eprintln!("{SET_HW_ACCEL_EVENT}: could not persist: {e}");
+                            }
+                        };
+                    }
+                    if let Err(e) = for_set.emit(HW_ACCEL_EVENT, HwAccelPayload { enabled }) {
+                        eprintln!("{HW_ACCEL_EVENT}: could not reach the page: {e}");
+                    }
+                });
+            }
+            #[cfg(desktop)]
+            {
+                let for_get = handle.clone();
+                handle.listen(GET_HW_ACCEL_EVENT, move |_| {
+                    let enabled = for_get
+                        .state::<AppState>()
+                        .cfg
+                        .lock()
+                        .map(|c| c.hardware_acceleration)
+                        .unwrap_or(true);
+                    if let Err(e) = for_get.emit(HW_ACCEL_EVENT, HwAccelPayload { enabled }) {
+                        eprintln!("{HW_ACCEL_EVENT}: could not reach the page: {e}");
+                    }
+                });
+            }
+
+            // F3: the page's desktop-toast requests. Payload is the same shape
+            // `showBrowserNotification` emits: {title, body, ttl}.
+            #[cfg(desktop)]
+            {
+                #[derive(serde::Deserialize)]
+                struct ToastPayload {
+                    title: String,
+                    #[serde(default)]
+                    body: String,
+                    #[serde(default = "default_toast_ttl")]
+                    ttl: u64,
+                }
+
+                fn default_toast_ttl() -> u64 {
+                    10
+                }
+
+                let for_toast = handle.clone();
+                handle.listen(NOTIFY_EVENT, move |event| {
+                    match serde_json::from_str::<ToastPayload>(event.payload()) {
+                        Ok(p) => {
+                            if let Err(e) = toast::show(&for_toast, &p.title, &p.body, p.ttl) {
+                                eprintln!("{NOTIFY_EVENT}: desktop toast failed: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("{NOTIFY_EVENT}: bad payload: {e}"),
+                    }
+                });
+            }
+
+            // 4.6: the tray's call/unread state. Same event-channel reason as
+            // the toast above; an unknown payload is ignored (the tray simply
+            // keeps its last text rather than showing something invented).
+            #[cfg(desktop)]
+            {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct TrayState {
+                    in_call: bool,
+                    muted: bool,
+                    deafened: bool,
+                    unread: u32,
+                }
+
+                let for_tray = handle.clone();
+                handle.listen(TRAY_STATE_EVENT, move |event| {
+                    let st = serde_json::from_str::<TrayState>(event.payload()).unwrap_or_default();
+                    let (tooltip, status) = tray_status(st.in_call, st.muted, st.deafened, st.unread);
+                    if let Some(tray) = for_tray.tray_by_id(TRAY_ID) {
+                        let _ = tray.set_tooltip(Some(&tooltip));
+                    }
+                    if let Ok(slot) = for_tray.state::<TrayUi>().status.lock() {
+                        if let Some(item) = slot.as_ref() {
+                            let _ = item.set_text(status);
+                        }
+                    }
+                });
+            }
+
+            // 4.1: which key is push-to-talk, as decided by the page's
+            // settings. Re-registering always unregisters first, so a changed
+            // accelerator can never leave the old key held.
+    // 4.2 (FEATURE_PLAN.md): the always-on-top mini call window. The page asks
+    // for it over an event (app commands are refused to the remote origin —
+    // same reason as box:notify). It loads the same index.html with ?mini=1,
+    // which boots a CONTROLS-ONLY view: no chat boot, no socket, no decryption
+    // of its own — buttons emit `box:mini-control` for the main window (which
+    // owns the call) to act on, and the main window pushes `box:call-state`
+    // back. Local pixels on the user's own screen: same exposure as the main
+    // window being visible (plan verdict for 4.2).
+    #[cfg(desktop)]
+    {
+        const MINI_WINDOW_EVENT: &str = "box:mini-window";
+        let for_mini = handle.clone();
+        handle.listen(MINI_WINDOW_EVENT, move |event| {
+            #[derive(serde::Deserialize, Default)]
+            #[serde(default)]
+            struct MiniReq {
+                open: bool,
+            }
+            let req: MiniReq = serde_json::from_str(event.payload()).unwrap_or_default();
+            if req.open {
+                if let Some(w) = for_mini.get_webview_window("mini") {
+                    let _ = w.set_focus();
+                    return;
+                }
+                let win = tauri::WebviewWindowBuilder::new(
+                    &for_mini,
+                    "mini",
+                    tauri::WebviewUrl::App("index.html?mini=1".into()),
+                )
+                .title("E2E Chat — call controls")
+                .inner_size(320.0, 170.0)
+                .min_inner_size(240.0, 120.0)
+                .resizable(false)
+                .decorations(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .build();
+                if let Err(e) = win {
+                    eprintln!("{MINI_WINDOW_EVENT}: could not open: {e}");
+                }
+            } else if let Some(w) = for_mini.get_webview_window("mini") {
+                let _ = w.close();
+            }
+        });
+    }
+
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct PttShortcut {
+                    enabled: bool,
+                    accelerator: String,
+                }
+
+                let for_ptt = handle.clone();
+                handle.listen(PTT_SHORTCUT_EVENT, move |event| {
+                    let cfg =
+                        serde_json::from_str::<PttShortcut>(event.payload()).unwrap_or_default();
+                    let shortcuts = for_ptt.global_shortcut();
+                    let _ = shortcuts.unregister_all();
+                    if !cfg.enabled {
+                        return;
+                    }
+                    let accelerator = if cfg.accelerator.trim().is_empty() {
+                        DEFAULT_PTT_SHORTCUT.to_string()
+                    } else {
+                        cfg.accelerator.trim().to_string()
+                    };
+                    match accelerator.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+                        Ok(sc) => {
+                            if let Err(e) = shortcuts.register(sc) {
+                                eprintln!(
+                                    "{PTT_SHORTCUT_EVENT}: could not register {accelerator}: {e}"
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "{PTT_SHORTCUT_EVENT}: '{accelerator}' is not a usable key: {e}"
+                        ),
+                    }
+                });
+            }
+
+            #[cfg(desktop)]
+            handle.manage(TrayUi::default());
             #[cfg(desktop)]
             build_tray(&handle)?;
+
+            // The native wipe overlay (desktop): created here, kept in place
+            // from here on. It is what makes "the button is always there" true
+            // even when the WebView cannot run a page at all — the error page,
+            // a blank boot, a host that stopped hosting forever.
+            #[cfg(desktop)]
+            wipe_overlay::install(&handle);
             Ok(())
         });
 
@@ -1078,6 +2174,19 @@ pub fn run() {
             if minimize && window.label() == MAIN_LABEL {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+        }
+        // Keep the native wipe overlay glued to whichever window the user is
+        // looking at, and hidden when none of them is on screen (minimized,
+        // hidden to the tray). The overlay's own events are ignored: it is what
+        // gets positioned, not what it floats over.
+        if window.label() != wipe_overlay::LABEL {
+            match event {
+                WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::Focused(_)
+                | WindowEvent::CloseRequested { .. } => wipe_overlay::sync(window.app_handle()),
+                _ => {}
             }
         }
     });

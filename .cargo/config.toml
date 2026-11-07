@@ -59,3 +59,59 @@ WRY_RUSTWEBVIEWCLIENT_CLASS_EXTENSION = { force = true, value = """
         handler.proceed()
     }
 """ }
+
+# ── Android: let the WebView capture the screen ──────────────────────────
+#
+# WHY THIS EXISTS
+#
+# Android WebView's `getDisplayMedia()` (used by `static/voice.js` `startScreen()`)
+# sends a `MediaProjection` permission request to the WebChromeClient. Wry's
+# generated `RustWebChromeClient.onPermissionRequest` maps `AUDIO_CAPTURE` /
+# `VIDEO_CAPTURE` to the matching Android runtime prompts, but does **not** handle
+# `MediaProjection` — which means the display-capture request may be auto-denied.
+#
+# The symptom: pressing Share screen on Android either does nothing, or the picker
+# opens and closes immediately with no track returned.
+#
+# KEY FIX: Grant MediaProjection BEFORE calling super. Wry's onPermissionRequest
+# auto-grants AUDIO/VIDEO_CAPTURE and auto-denies everything else — if super
+# runs first it denies MediaProjection.
+#
+# This is safe because:
+#   * screen capture is always user-initiated (the system picker must be dismissed
+#     by the user — the app cannot programmatically capture the screen);
+#   * the captured frames go through the same E2EE relay pipeline as camera video;
+#   * the user can stop sharing at any time via the in-app button.
+
+[WRY_RUSTWEBCHROME_CLIENT_CLASS_EXTENSION]
+WRY_RUSTWEBCHROME_CLIENT_CLASS_EXTENSION = { force = true, value = """
+    // ── E2E Chat: allow screen capture (getDisplayMedia) ────────────────────
+    // Injected by .cargo/config.toml. Wry's default RustWebChromeClient does not
+    // handle MediaProjection permission requests, which getDisplayMedia() needs on
+    // Android. Without this override the display-capture request is auto-denied.
+    //
+    // KEY FIX: Grant MediaProjection BEFORE calling super. Wry's
+    // onPermissionRequest auto-grants AUDIO/VIDEO_CAPTURE and auto-denies
+    // everything else — if super runs first it may deny MediaProjection.
+    // Also check both string-based resource names (the Chromium WebView may
+    // send either format depending on the Android version).
+    override fun onPermissionRequest(request: PermissionRequest) {
+        val resources = request.resources.toList()
+        val isMediaProjection = resources.any { r ->
+            r == android.Manifest.permission.ACCESS_MEDIA_PROJECTION ||
+            r == android.Manifest.permission.MEDIA_PROJECTION ||
+            r == "android.webkit.permission.MEDIA_PROJECTION" ||
+            r == "android.webkit.resource.MEDIA_PROJECTION"
+        }
+        if (isMediaProjection) {
+            // Grant immediately — the user has already approved via the system
+            // picker; calling super first would auto-deny this unknown resource.
+            android.util.Log.i("E2EChat", "Granting screen capture permission")
+            request.grant(request.resources)
+            return
+        }
+        // For audio/video capture: let wry's default handler show the
+        // Android permission dialog (RECORD_AUDIO, CAMERA).
+        super.onPermissionRequest(request)
+    }
+""" }

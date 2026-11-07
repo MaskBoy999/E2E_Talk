@@ -1,6 +1,6 @@
 [package]
 name = "e2e-chat-app"
-version = "0.2.12"
+version = "0.2.46"
 description = "E2E Chat — native desktop shell for the encrypted chat app"
 authors = ["E2E Chat"]
 edition = "2021"
@@ -20,6 +20,9 @@ tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"
 # Android foreground-service keepalive for voice calls (inert on desktop).
 tauri-plugin-call-service = { path = "plugins/call-service" }
+# Android shell behaviour: immersive system bars + a Back button that closes the
+# current layer instead of the app (inert on desktop).
+tauri-plugin-box-shell = { path = "plugins/box-shell" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -34,6 +37,13 @@ url = "2"
 # spawning a duplicate app (two tray icons, racing config writers).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
+# Desktop-only: the global push-to-talk hotkey (feature 4.1). Used from Rust
+# only, so no capability/ACL entry is involved — see PTT_EVENT in src/lib.rs.
+tauri-plugin-global-shortcut = "2"
+# Desktop-only: e2e-chat:// deep links (4.4), paired with single-instance —
+# the documented combo: a second launch forwards its argv to the first, so a
+# cold-start link lands in the already-running app.
+tauri-plugin-deep-link = "2"
 
 # Windows-only: the WebView2 certificate and permission hooks (src/win_webview.rs).
 # Both versions are the ones tauri/wry already build, so this adds no compilation
@@ -41,6 +51,19 @@ tauri-plugin-single-instance = "2"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
 windows-core = "0.61"
+# WinRT toast for src/toast.rs (F3): tauri-plugin-notification has NO close on
+# desktop, so toasts it posts live in the Windows Action Center database until
+# cleared. The features are the same subset tauri-winrt-notification builds, so
+# this adds no compilation beyond naming the interfaces (windows 0.61 is
+# already in the tree via wry/tauri).
+windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
+
+# Linux-only: the WebKitGTK certificate hook (src/linux_webview.rs). wry already
+# builds webkit2gtk 2.0 with v2_40 for the same target, so naming it here adds no
+# compilation — it only makes `WebView`/`WebContext` reachable, which is the whole
+# point (wry exposes no TLS API and Tauri hands us the raw view).
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_6"] }
 
 [profile.release]
 codegen-units = 1

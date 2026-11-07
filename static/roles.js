@@ -491,107 +491,72 @@
     }
 
     /**
-     * Touch drag for phones — mirrors setupTouchDragItem in chat.js (server
-     * rail).  Long-press picks the row up, a ghost follows the finger, and
-     * drop targets highlight underneath.  Movement > 10 px before the timer
-     * fires cancels the pick-up so normal scrolling still works.
+     * Touch gesture for phones — the same hold-or-drag rule the rest of the app
+     * uses (chat.js's `window.attachHoldGesture`): moving the finger past the
+     * Touch Drag distance picks the row up, a still finger is not a drag. A role
+     * row has no right-click menu, so there is no `onHold` to give it.
      */
     function _wireRoleRowTouchDrag(row, role) {
         if (!('ontouchstart' in window)) return;
-        var LONG_PRESS_MS = 500;
-        var st = {
-            timer: null, active: false, ghost: null,
-            id: '', startX: 0, startY: 0, lastX: 0, lastY: 0,
-        };
+        if (typeof window.attachHoldGesture !== 'function') return;
+        var st = { ghost: null, id: '' };
+        function ghostAt(x, y) {
+            if (!st.ghost) return;
+            st.ghost.style.left = (x - 70) + 'px';
+            st.ghost.style.top = (y - 16) + 'px';
+        }
         function cleanup() {
-            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+            _roleDragEndedAt = Date.now();
             if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-            st.active = false;
             row.classList.remove('dragging');
             endRoleDrag();
         }
-        row.addEventListener('touchstart', function (e) {
-            var t = e.touches[0];
-            if (!t) return;
-            st.id = role.id || '';
-            if (!st.id) return;
-            // Prevent the browser's own long-press drag from hijacking.
-            row.draggable = false;
-            st.startX = st.lastX = t.clientX;
-            st.startY = st.lastY = t.clientY;
-            st.timer = setTimeout(function () {
-                st.timer = null;
-                st.active = true;
+        window.attachHoldGesture(row, {
+            draggableEl: row,
+            admit: function () {
+                st.id = role.id || '';
+                return !!st.id;
+            },
+            onDragStart: function (x, y) {
                 row.classList.add('dragging');
                 _roleDragPayload = { roleId: role.id };
                 beginRoleDrag(row);
                 _setRoleDragging(true);
                 _startRoleAutoScroll(row.closest('.roles-list'));
-                // Ghost at the finger's CURRENT position.
                 st.ghost = row.cloneNode(true);
                 st.ghost.classList.add('role-drag-ghost');
-                st.ghost.style.left = (st.lastX - 70) + 'px';
-                st.ghost.style.top = (st.lastY - 16) + 'px';
                 document.body.appendChild(st.ghost);
-                if (navigator.vibrate) { try { navigator.vibrate(30); } catch (_) {} }
-            }, LONG_PRESS_MS);
-        }, { passive: false });
-        // Suppress browser context menu during long-press.
-        row.addEventListener('contextmenu', function (e) {
-            if (st.timer || st.active) { e.preventDefault(); }
-        });
-        row.addEventListener('touchmove', function (e) {
-            var t = e.touches[0];
-            if (t) { st.lastX = t.clientX; st.lastY = t.clientY; }
-            if (st.timer) {
-                // Any real movement means the user is scrolling — abort.
-                if (t && (Math.abs(t.clientX - st.startX) > 10 || Math.abs(t.clientY - st.startY) > 10)) {
-                    clearTimeout(st.timer);
-                    st.timer = null;
+                ghostAt(x, y);
+                if (window.boxBuzz) window.boxBuzz(30);
+            },
+            onDragMove: function (x, y) {
+                ghostAt(x, y);
+                // Drive the auto-scroll loop.
+                _roleAutoScroll.y = y;
+                // Hit-test: hide ghost, check what's under the finger, show ghost.
+                if (st.ghost) st.ghost.style.display = 'none';
+                var under = document.elementFromPoint(x, y);
+                if (st.ghost) st.ghost.style.display = '';
+                var gap = under && under.closest ? under.closest('.role-drop-gap') : null;
+                var group = under && under.closest ? under.closest('.role-tier-group[data-managed="1"]') : null;
+                _clearRoleDropMarkers();
+                if (gap) _markRoleDrop(gap, 'active');
+                else if (group) _markRoleDrop(group, 'join');
+            },
+            onDragEnd: function (x, y) {
+                if (st.ghost) { st.ghost.remove(); st.ghost = null; }
+                cleanup();
+                var under = document.elementFromPoint(x, y);
+                var gap = under && under.closest ? under.closest('.role-drop-gap') : null;
+                var group = under && under.closest ? under.closest('.role-tier-group[data-managed="1"]') : null;
+                if (gap) {
+                    if (gap.classList.contains('role-drop-gap-tail')) dropRolePayload({ roleId: role.id }, null, 'below');
+                    else dropRolePayload({ roleId: role.id }, parseInt(gap.dataset.tierPos, 10), 'above');
+                } else if (group) {
+                    dropRolePayload({ roleId: role.id }, parseInt(group.dataset.tierPos, 10), 'join');
                 }
-            }
-            if (!st.active) return;
-            e.preventDefault();
-            // Move ghost.
-            if (st.ghost) {
-                st.ghost.style.left = (st.lastX - 70) + 'px';
-                st.ghost.style.top = (st.lastY - 16) + 'px';
-            }
-            // Drive the auto-scroll loop.
-            _roleAutoScroll.y = st.lastY;
-            // Hit-test: hide ghost, check what's under the finger, show ghost.
-            if (st.ghost) st.ghost.style.display = 'none';
-            var under = document.elementFromPoint(st.lastX, st.lastY);
-            if (st.ghost) st.ghost.style.display = '';
-            var gap = under && under.closest ? under.closest('.role-drop-gap') : null;
-            var group = under && under.closest ? under.closest('.role-tier-group[data-managed="1"]') : null;
-            _clearRoleDropMarkers();
-            if (gap) _markRoleDrop(gap, 'active');
-            else if (group) _markRoleDrop(group, 'join');
-        }, { passive: false });
-        row.addEventListener('touchend', function (e) {
-            row.draggable = true;
-            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-            if (!st.active) return;
-            st.active = false;
-            _roleDragEndedAt = Date.now();
-            if (st.ghost) { st.ghost.remove(); st.ghost = null; }
-            var t = e.changedTouches[0];
-            endRoleDrag();
-            if (!t) return;
-            var under = document.elementFromPoint(t.clientX, t.clientY);
-            var gap = under && under.closest ? under.closest('.role-drop-gap') : null;
-            var group = under && under.closest ? under.closest('.role-tier-group[data-managed="1"]') : null;
-            if (gap) {
-                if (gap.classList.contains('role-drop-gap-tail')) dropRolePayload({ roleId: role.id }, null, 'below');
-                else dropRolePayload({ roleId: role.id }, parseInt(gap.dataset.tierPos, 10), 'above');
-            } else if (group) {
-                dropRolePayload({ roleId: role.id }, parseInt(group.dataset.tierPos, 10), 'join');
-            }
-        });
-        row.addEventListener('touchcancel', function () {
-            row.draggable = true;
-            cleanup();
+            },
+            onCancel: cleanup,
         });
     }
 
@@ -602,7 +567,7 @@
         if (!list) return;
         list.innerHTML = '';
         if (state.roles.length === 0) {
-            list.innerHTML = '<div style="color:var(--text-muted);font-size:12px;padding:6px 0">No roles</div>';
+            list.innerHTML = '<div class="u-87bb6d45" >No roles</div>';
             var btn = document.getElementById('create-role-btn');
             if (btn) {
                 var canCreate = (has(bit('CREATE_ROLES')) || has(bit('MANAGE_ROLES'))) && state.myPosition > 0;
@@ -619,10 +584,10 @@
             var owInner = document.createElement('div');
             owInner.className = 'role-row';
             owInner.innerHTML =
-                '<span class="role-tier-badge" style="background:var(--accent);color:#fff">0</span>' +
-                '<span class="role-dot" style="background:var(--accent)"></span>' +
-                '<span class="role-row-name" style="font-weight:600">Owner</span>' +
-                '<span class="role-badge" style="background:var(--accent);color:#fff;border-color:var(--accent)">you</span>';
+                '<span class="role-tier-badge u-9881221c" >0</span>' +
+                '<span class="role-dot u-36d30510" ></span>' +
+                '<span class="role-row-name u-eed0f8fb" >Owner</span>' +
+                '<span class="role-badge u-86ebd977" >you</span>';
             ownerRow.appendChild(owInner);
             list.appendChild(ownerRow);
         }
@@ -772,8 +737,8 @@
             everyoneRow.className = 'role-row role-everyone-row';
             everyoneRow.dataset.roleId = everyoneRole.id;
             everyoneRow.innerHTML =
-                '<span class="role-tier-badge" style="visibility:hidden">-</span>' +
-                '<span class="role-dot" style="background:#99aab5"></span>' +
+                '<span class="role-tier-badge u-e775556b" >-</span>' +
+                '<span class="role-dot u-d90da29c" ></span>' +
                 '<span class="role-row-name">@everyone</span>' +
                 '<span class="role-badge">everyone</span>';
             everyoneRow.addEventListener('click', function () { selectRole(everyoneRole.id); });
@@ -1245,7 +1210,7 @@
         function renderPermBoxes() {
             var roleId = roleSelect.value;
             var role = roleById(roleId);
-            if (!role) { boxes.innerHTML = '<div style="color:var(--text-muted);padding:8px">No role selected</div>'; return; }
+            if (!role) { boxes.innerHTML = '<div class="u-d19057a7" >No role selected</div>'; return; }
             var ow = null;
             if (role.overwrites) {
                 ow = role.overwrites.filter(function (o) {
@@ -1256,7 +1221,7 @@
             TIERS.forEach(function (tier) {
                 var group = document.createElement('div');
                 group.style.marginBottom = '10px';
-                group.innerHTML = '<div style="color:var(--text-muted);font-size:11px;font-weight:600;text-transform:uppercase;margin-bottom:4px;letter-spacing:0.5px">' + escapeHtml(tier.label) + '</div>';
+                group.innerHTML = '<div class="u-16efc4cc" >' + escapeHtml(tier.label) + '</div>';
                 PERMS.filter(function (p) { return p.tier === tier.id; }).forEach(function (p) {
                     var value = 'inherit';
                     if (ow) {
