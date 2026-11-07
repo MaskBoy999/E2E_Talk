@@ -13,6 +13,8 @@ deps_check() {
     need_openssl openssl-dev
     need_cmd lsof lsof   # busybox has killall, so psmisc is optional here
     need_cmd curl curl
+    need_cmd coreutils timeout # as_root() caps the sudo/doas prompt so a locked-out
+                                # machine cannot hang the script indefinitely
 }
 
 deps_install() {

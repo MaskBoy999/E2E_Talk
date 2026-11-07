@@ -1,5 +1,8 @@
 # PROGRESS
 
+> Forward-looking work lives in [`OUTSTANDING_WORK.md`](OUTSTANDING_WORK.md) — binding
+> requirements that must not be dropped. This file is the historical record.
+
 ## Soundboard: resume / stop / disable correctness
 
 Root causes addressed, all in the soundboard playback/tracking path:

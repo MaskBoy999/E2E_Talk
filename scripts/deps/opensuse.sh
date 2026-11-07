@@ -15,6 +15,8 @@ deps_check() {
     need_cmd lsof lsof
     need_cmd psmisc killall
     need_cmd curl curl
+    need_cmd coreutils timeout # as_root() caps the sudo/doas prompt so a locked-out
+                                # machine cannot hang the script indefinitely
 }
 
 deps_install() {

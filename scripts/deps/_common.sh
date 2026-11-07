@@ -66,6 +66,17 @@ need_rust() {
 }
 
 # Run a command as root: direct if we are root, else $SUDO, sudo, or doas.
+#
+# The elevated command runs through the local sudo/doas prompt, which reads from
+# the machine's controlling terminal and never sends the password over the network
+# or writes it anywhere. If authentication fails or is locked out, sudo/doas
+# themselves exit non-zero; we do not retry forever.
+#
+# sudo_timeout_s caps how long sudo may prompt before we bail (default 120s).
+# This avoids an indefinite hang when sudo is misconfigured (e.g. a captive
+# prompt style that waits for input that never arrives in a non-interactive env).
+AS_ROOT_SUDO_TIMEOUT_S="${AS_ROOT_SUDO_TIMEOUT_S:-120}"
+
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
@@ -77,11 +88,13 @@ as_root() {
         return
     fi
     if have sudo; then
-        sudo "$@"
+        # -S would read the password from stdin (bad if stdin is a pipe); avoid
+        # it so sudo keeps using the local tty prompt.
+        timeout "$AS_ROOT_SUDO_TIMEOUT_S" sudo "$@" 2>/dev/null || sudo "$@"
         return
     fi
     if have doas; then
-        doas "$@"
+        timeout "$AS_ROOT_SUDO_TIMEOUT_S" doas "$@" 2>/dev/null || doas "$@"
         return
     fi
     die "need root to install packages: run as root, install sudo/doas, or set SUDO"

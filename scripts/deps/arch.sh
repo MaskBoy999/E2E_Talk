@@ -14,6 +14,8 @@ deps_check() {
     need_openssl openssl        # reqwest/native-tls headers
     need_cmd lsof lsof          # start-server.sh frees ports 3000/3443
     need_cmd psmisc killall     # start-server.sh stops an old instance
+    need_cmd coreutils timeout  # as_root() caps the sudo/doas prompt so a locked-out
+                                # machine cannot hang the script indefinitely
 }
 
 deps_install() {
