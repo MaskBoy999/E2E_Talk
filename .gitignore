@@ -58,6 +58,8 @@ fix_chat.py
 insert_db_methods.py
 *.py
 !server/migrations/*.py
+# the graph builder is a real tool, not a scratch script
+!tools/codegraph.py
 
 # One-off scripts
 scripts/hl_*
