@@ -127,3 +127,6 @@ probe-*.js
 # Users do not need this folder; it is created by `cargo build` / start-server.sh
 # when the machine needs compiled artifacts off the working-disk filesystem.
 .cache/
+
+# codegraph output (graphify skill): a rebuildable dense index of the whole repo
+.codegraph/
