@@ -1,4 +1,5 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PW = 'testpass123';
@@ -61,7 +62,7 @@ test.describe('Mute Soundboard', () => {
         // User 2 joins user 1's server via invite code from localStorage
         const serverId = await page.evaluate(() => (window as any).currentServerId);
         const inviteCode = await page.evaluate((sid: string) => {
-            return localStorage.getItem('e2e_invite_' + sid) || '';
+            return (window as any).fetchInviteCode(sid) || '';
         }, serverId);
 
         if (inviteCode) {
@@ -72,7 +73,7 @@ test.describe('Mute Soundboard', () => {
                         'Content-Type': 'application/json',
                         'Authorization': 'Bearer ' + localStorage.getItem('token'),
                     },
-                    body: JSON.stringify({ invite_code: code }),
+                    body: JSON.stringify({ invite_code_token: E2ECrypto.codeToken(code)}),
                 });
                 return resp.json();
             }, inviteCode);

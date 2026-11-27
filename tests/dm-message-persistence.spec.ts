@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 const BASE = 'https://localhost:3443';
 
 test.describe('DM Message Persistence', () => {
@@ -44,7 +45,6 @@ test.describe('DM Message Persistence', () => {
                 hmacKey = E2ECrypto.arrayBufferToBase64(E2ECrypto.randomBytes(32));
                 localStorage.setItem('e2e_hmac_key', hmacKey);
             }
-            const inviteCodeHash = E2ECrypto.hmacHex(hmacKey, inviteCode);
 
             const token = localStorage.getItem('token');
             const res = await fetch('/api/servers', {
@@ -56,12 +56,11 @@ test.describe('DM Message Persistence', () => {
                     name_nonce: encName.nonce,
                     channel_encrypted_name: encChName.ciphertext,
                     channel_name_nonce: encChName.nonce,
-                    invite_code: inviteCode,
+                    invite_code_token: E2ECrypto.codeToken(inviteCode),
                 })
             });
             if (!res.ok) return { error: await res.text(), status: res.status };
             const serverData = await res.json();
-            localStorage.setItem('e2e_invite_' + serverData.id, inviteCode);
             E2ECrypto.saveServerKey(serverData.id, channelKey);
             return serverData;
         }, ts);

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 const BASE = 'https://localhost:3443';
 
 test('probe: what does the watchdog see', async ({ browser }) => {
@@ -27,7 +28,7 @@ test('probe: what does the watchdog see', async ({ browser }) => {
     const waitWs = (page: any) => page.evaluate(() => new Promise((res) => { let t = 0; const c = () => { t++; if (typeof ws !== 'undefined' && ws && ws.readyState === WebSocket.OPEN) res(true); else if (t >= 60) res(false); else setTimeout(c, 200); }; setTimeout(c, 500); }));
     const friends = async (p1: any, p2: any, b1: any, b2: any) => {
         const fc2 = await p2.evaluate(() => localStorage.getItem('e2e_friend_code'));
-        await p1.request.post(`${BASE}/api/friends/request`, { headers: { Authorization: `Bearer ${b1.token}`, 'Content-Type': 'application/json' }, data: { friend_code: fc2 } });
+        await p1.request.post(`${BASE}/api/friends/request`, { headers: { Authorization: `Bearer ${b1.token}`, 'Content-Type': 'application/json' }, data: { friend_code_token: codeToken(fc2)} });
         const incoming = await (await p2.request.get(`${BASE}/api/friends/requests/incoming`, { headers: { Authorization: `Bearer ${b2.token}` } })).json();
         await p2.request.post(`${BASE}/api/friends/requests/accept`, { headers: { Authorization: `Bearer ${b2.token}`, 'Content-Type': 'application/json' }, data: { request_id: incoming[0].id } });
     };

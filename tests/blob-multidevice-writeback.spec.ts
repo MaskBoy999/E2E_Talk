@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -66,7 +67,7 @@ test('blob survives multi-device write-back: register A â†’ login B (re-saves) â
     const inviteCode = 'code' + ts;
     const createRes = await pageA.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${a.token}`, 'Content-Type': 'application/json' },
-        data: { name: 'BlobSrv_' + ts, invite_code: inviteCode },
+        data: { name: 'BlobSrv_' + ts, invite_code_token: codeToken(inviteCode)},
     });
     expect(createRes.ok()).toBeTruthy();
     const serverData = await createRes.json();

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -45,7 +46,7 @@ async function makeFriendsAndDm(pageA: any, pageB: any, bodyA: any, bodyB: any) 
     const codeB = await pageB.evaluate(() => localStorage.getItem('e2e_friend_code'));
     await pageA.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: codeB },
+        data: { friend_code_token: codeToken(codeB)},
     });
     const incoming = await (await pageB.request.get(`${BASE}/api/friends/requests/incoming`, {
         headers: { Authorization: `Bearer ${bodyB.token}` },
@@ -76,7 +77,7 @@ test('B closes the tab while viewing a DM → A sees B offline, read acks persis
     await waitForWs(pageA);
     await pageA.evaluate(async ({ dmChannelId, otherUserId }) => {
         const kp = E2ECrypto.getIdentityKeyPair();
-        const res = await fetch('/api/identity/' + otherUserId, {
+        const res = await authFetch('/api/identity/' + otherUserId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const data = await res.json();

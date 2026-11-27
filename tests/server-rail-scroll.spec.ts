@@ -1,4 +1,5 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PASSWORD = 'testpass1234';
@@ -65,7 +66,7 @@ async function makeServers(page: Page, count: number): Promise<string[]> {
                     channel_name_nonce: enc.nonce,
                     voice_channel_encrypted_name: enc.ciphertext,
                     voice_channel_name_nonce: enc.nonce,
-                    invite_code: 'RAIL' + Math.random().toString(36).slice(2, 10).toUpperCase(),
+                    invite_code_token: E2ECrypto.codeToken('RAIL' + Math.random().toString(36).slice(2, 10).toUpperCase()),
                 }),
             });
             if (!res.ok) { ids.push('ERR_' + res.status); continue; }
@@ -97,7 +98,7 @@ async function makeServerWithChannels(page: Page, count: number): Promise<string
                 encrypted_name: encName.ciphertext, name_nonce: encName.nonce,
                 channel_encrypted_name: encName.ciphertext, channel_name_nonce: encName.nonce,
                 voice_channel_encrypted_name: encName.ciphertext, voice_channel_name_nonce: encName.nonce,
-                invite_code: 'CHAN' + Math.random().toString(36).slice(2, 10).toUpperCase(),
+                invite_code_token: E2ECrypto.codeToken('CHAN' + Math.random().toString(36).slice(2, 10).toUpperCase()),
             }),
         });
         if (!sr.ok) throw new Error('server create failed: ' + sr.status);

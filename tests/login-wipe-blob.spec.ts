@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -91,7 +92,7 @@ test.describe('Login page wipes ALL client data when not logged in', () => {
 });
 
 test.describe('Key blob includes ALL key types + versioning + recovery', () => {
-    test('blob contains auth_key, invite codes, server keys, file keys, friend code; v=2; no "v" leak on restore', async ({ page }) => {
+    test('blob contains auth_key, server keys, file keys, friend code; invite codes stay server-side; no "v" leak on restore', async ({ page }) => {
         test.setTimeout(120000);
         const ts = Date.now().toString().slice(-6);
         const username = 'blob2_' + ts;
@@ -100,7 +101,6 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         const bundleInfo = await page.evaluate(async () => {
             // Simulate all key kinds that should be recoverable.
             localStorage.setItem('e2e_auth_key', 'auth-key-b64');
-            localStorage.setItem('e2e_invite_server1', 'INVITE123');
             localStorage.setItem('e2e_identity_private_u1', 'priv');
             localStorage.setItem('e2e_identity_public_u1', 'pub');
             localStorage.setItem('e2e_server_srv1', 'srvkey');
@@ -121,7 +121,7 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
                 expectedVersion: (window as any)._BUNDLE_VERSION,
                 keys,
                 hasAuthKey: keys.indexOf('e2e_auth_key') !== -1,
-                hasInvite: keys.indexOf('e2e_invite_server1') !== -1,
+                hasInvite: keys.some(k => k.startsWith('e2e_invite_')),
                 hasServer: keys.indexOf('e2e_server_srv1') !== -1,
                 hasServerHistory: keys.indexOf('e2e_server_history_srv1') !== -1,
                 hasFileKey: keys.indexOf('e2e_file_key_f1') !== -1,
@@ -137,7 +137,9 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
 
         expect(bundleInfo.version).toBe(bundleInfo.expectedVersion);
         expect(bundleInfo.hasAuthKey).toBe(true);
-        expect(bundleInfo.hasInvite).toBe(true);
+        // Invite codes moved to the server-side owner-password blob: they are
+        // not (and must not become again) local bundle state.
+        expect(bundleInfo.hasInvite).toBe(false);
         expect(bundleInfo.hasServer).toBe(true);
         expect(bundleInfo.hasServerHistory).toBe(true);
         expect(bundleInfo.hasFileKey).toBe(true);
@@ -150,10 +152,14 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         expect(bundleInfo.hasSettings).toBe(false);
         expect(bundleInfo.hasTheme).toBe(false);
 
-        // restoreKeyBundle must restore keys but NOT write a stray 'v' key.
+        // restoreKeyBundle must restore keys but NOT write a stray 'v' key, and
+        // it must leave no invite key behind — neither a leftover on this device
+        // nor one an older blob still carries in place of the server-side copy.
         const afterRestore = await page.evaluate(() => {
-            const bundle = { v: 2, 'e2e_auth_key': 'restored-auth', 'e2e_server_srv1': 'restored-srv' };
+            const bundle: any = { v: 2, 'e2e_auth_key': 'restored-auth', 'e2e_server_srv1': 'restored-srv' };
+            bundle['e2e_invite_server999'] = 'BLOB-ONLY-INVITE';
             localStorage.clear();
+            localStorage.setItem('e2e_invite_server123', 'DEVICE-LEFTOVER');
             E2ECrypto.restoreKeyBundle(bundle);
             const keys: string[] = [];
             for (let i = 0; i < localStorage.length; i++) {
@@ -165,11 +171,16 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
                 hasVLeak: keys.indexOf('v') !== -1,
                 auth: localStorage.getItem('e2e_auth_key'),
                 srv: localStorage.getItem('e2e_server_srv1'),
+                inviteKeys: keys.filter(k => k.indexOf('e2e_invite_') === 0),
+                orphan: [localStorage.getItem('e2e_invite_server123'),
+                         localStorage.getItem('e2e_invite_server999')],
             };
         });
         expect(afterRestore.hasVLeak).toBe(false);
         expect(afterRestore.auth).toBe('restored-auth');
         expect(afterRestore.srv).toBe('restored-srv');
+        expect(afterRestore.inviteKeys).toEqual([]);
+        expect(afterRestore.orphan).toEqual([null, null]);
     });
 
     test('full recovery: wipe + login restores identity, server key, auth_key, friend code from blob', async ({ page }) => {
@@ -189,27 +200,24 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
                 hmacKey = E2ECrypto.arrayBufferToBase64(E2ECrypto.randomBytes(32));
                 localStorage.setItem('e2e_hmac_key', hmacKey);
             }
-            const inviteCode = 'ABCDEFGH';
-            const inviteCodeHash = E2ECrypto.hmacHex(hmacKey, inviteCode);
+            const inviteCode = 'ABCD' + ts.toUpperCase();
             const token = localStorage.getItem('token');
             const res = await fetch('/api/servers', {
                 method: 'POST',
                 headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     name: 'x',
-                    invite_code: inviteCode,
+                    invite_code_token: E2ECrypto.codeToken(inviteCode),
                     encrypted_name: encName.ciphertext,
                     name_nonce: encName.nonce,
                     channel_encrypted_name: encChName.ciphertext,
                     channel_name_nonce: encChName.nonce,
-                    invite_code: inviteCode,
                 }),
             });
             if (!res.ok) return { error: await res.text(), status: res.status };
             const data = await res.json();
             if (!data.id) return { error: 'no id in response', body: JSON.stringify(data).substring(0, 300) };
             console.log('SERVER CREATED', data.id);
-            localStorage.setItem('e2e_invite_' + data.id, inviteCode);
             E2ECrypto.saveServerKey(data.id, channelKey);
             localStorage.setItem('e2e_auth_key', 'my-auth-key');
             localStorage.setItem('e2e_friend_code', 'FRIEND' + ts);
@@ -218,9 +226,11 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         console.log('SERVERID', JSON.stringify(serverId));
         expect(serverId).toBeTruthy();
 
-        // Save the blob.
+        // Save the blob, with an invite key added the way an older build used
+        // to store it — the restore must drop it instead of re-creating it.
         const saveOk = await page.evaluate(async (pw: string) => {
-            const bundle = E2ECrypto.buildKeyBundle();
+            const bundle: any = E2ECrypto.buildKeyBundle();
+            bundle['e2e_invite_oldserver'] = 'OLD-BLOB-INVITE';
             const enc = E2ECrypto.encryptKeyBundle(bundle, pw);
             const t = localStorage.getItem('token');
             const res = await fetch('/api/key-blob', {
@@ -240,6 +250,10 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         await page.evaluate(() => localStorage.clear());
         await page.goto(`${BASE}/login.html`);
         await page.waitForSelector('#login-username', { timeout: 15000 });
+        // A device that ran an older build can still hold an invite key the
+        // login page's wipe did not see (it is written after that wipe ran):
+        // completing the login must delete it.
+        await page.evaluate(() => localStorage.setItem('e2e_invite_deviceleft', 'SHOULD-NOT-SURVIVE'));
         await page.fill('#login-username', username);
         await page.fill('#login-password', password);
         await page.click('#login-form button[type="submit"]');
@@ -267,7 +281,6 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
                 serverKey: !!E2ECrypto.getServerKey(sid),
                 authKey: localStorage.getItem('e2e_auth_key'),
                 friendCode: localStorage.getItem('e2e_friend_code'),
-                invite: localStorage.getItem('e2e_invite_' + sid),
                 allKeys: keys,
                 srvKeys: keys.filter(k => k.indexOf('e2e_server') === 0),
                 invKeys: keys.filter(k => k.indexOf('e2e_invite') === 0),
@@ -281,8 +294,9 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         // so they must simply exist.
         expect(restored.authKey).toBeTruthy();
         expect(restored.friendCode).toBeTruthy();
-        // invite code comes from the blob (no server re-fetch) -> exact match.
-        expect(restored.invite).toBe('ABCDEFGH');
+        // Invite codes are server-side state now, so a restored device holds no
+        // local copy of one (it unlocks it through /invite with its password).
+        expect(restored.invKeys.length).toBe(0);
     });
 
     test('stale blob (old version, missing new keys) is AUTO-REBUILT with the complete key set on login', async ({ page }) => {
@@ -294,8 +308,8 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
 
         // Put real keys in localStorage, then REPLACE the server blob with a
         // deliberately stale v1 bundle that lacks the newer key types
-        // (e2e_auth_key, e2e_invite_*) — exactly what an old client would
-        // have saved before those keys were added to the bundle.
+        // (e2e_auth_key) — exactly what an old client would have saved before
+        // that key was added to the bundle.
         // The app keeps the blob fresh as media caches change (debounced 3s),
         // so a delayed PUT could race the stale replacement below. Wait for the
         // blob to STABILIZE (same ciphertext across samples spanning > 3s) so
@@ -323,7 +337,6 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
             // Ensure the current build's keys exist so the rebuilt blob can
             // include them (auth_key is set during registration).
             localStorage.setItem('e2e_auth_key', 'my-auth-key');
-            localStorage.setItem('e2e_invite_stale1', 'STALEINV');
             // Craft the OLD bundle: v=1 and only the identity key.
             const kp = E2ECrypto.getIdentityKeyPair();
             const oldBundle: any = { v: 1 };
@@ -361,8 +374,8 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
 
         // Wipe everything, then log back in. The login flow restores the stale
         // blob, detects the older bundle version, and the unconditional re-save
-        // at the end of login rebuilds it with the COMPLETE key set (v2 +
-        // e2e_auth_key + e2e_invite_* + everything else currently present).
+        // at the end of login rebuilds it with the COMPLETE key set (current
+        // version + e2e_auth_key + everything else currently present).
         await page.evaluate(() => localStorage.clear());
         await page.goto(`${BASE}/login.html`);
         await page.waitForSelector('#login-username', { timeout: 15000 });
@@ -385,8 +398,7 @@ test.describe('Key blob includes ALL key types + versioning + recovery', () => {
         // Fetch + decrypt the NEW blob: the stale v1 blob must be rebuilt to
         // v2 WITH the newer key types it lacked (e2e_auth_key), plus everything
         // else that's recoverable (identity, profile cache — re-derived or
-        // restored during login). e2e_invite_stale1 was never persisted
-        // server-side, so it is correctly NOT expected back after the wipe.
+        // restored during login).
         const rebuilt = await page.evaluate(async (pw: string) => {
             const t = localStorage.getItem('token');
             const res = await fetch('/api/key-blob', { headers: { Authorization: `Bearer ${t}` } });

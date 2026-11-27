@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -33,7 +34,7 @@ test.describe('Bug fixes: DM auto-select & server key decryption', () => {
 
     const frRes = await pageA.request.post(BASE + '/api/friends/request', {
         headers: { Authorization: 'Bearer ' + tokenA, 'Content-Type': 'application/json' },
-        data: { friend_code: friendCodeB },
+        data: { friend_code_token: codeToken(friendCodeB)},
     });
     expect(frRes.ok()).toBeTruthy();
 
@@ -103,10 +104,11 @@ test.describe('Bug fixes: DM auto-select & server key decryption', () => {
     await pageA.waitForTimeout(4000);
 
     // Get invite code from localStorage
-    const inviteCode = await pageA.evaluate(() => {
+    const inviteCode = await pageA.evaluate(async () => {
         const icons = document.querySelectorAll('.server-icon:not(.add-server):not(.dm-strip-btn)');
         const last = icons[icons.length - 1];
-        return last ? localStorage.getItem('e2e_invite_' + last.getAttribute('data-id')) : null;
+        const sid = last ? last.getAttribute('data-id') : null;
+        return sid ? await (window as any).fetchInviteCode(sid) : null;
     });
     expect(inviteCode).toBeTruthy();
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -51,14 +52,14 @@ test.describe('voice_leave_all page-load fallback', () => {
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encCh.ciphertext,
                 channel_name_nonce: encCh.nonce,
-                invite_code: inviteCode,
+                invite_code_token: E2ECrypto.codeToken(inviteCode),
             };
         }, { serverId: 'pending', inviteCode });
 
         const srv = await (await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: inviteCode,
+                invite_code_token: codeToken(inviteCode),
                 encrypted_name: prep.encrypted_name,
                 name_nonce: prep.name_nonce,
                 channel_encrypted_name: prep.channel_encrypted_name,
@@ -71,7 +72,7 @@ test.describe('voice_leave_all page-load fallback', () => {
             E2ECrypto.saveServerKey(serverId, symKey);
             const identity = E2ECrypto.getIdentityKeyPair();
             const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-            const pubRes = await fetch('/api/identity/' + myId, {
+            const pubRes = await authFetch('/api/identity/' + myId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();
@@ -106,9 +107,6 @@ test.describe('voice_leave_all page-load fallback', () => {
                 channel_type: 'voice',
             },
         })).json();
-        await page.evaluate(({ serverId, inviteCode }) => {
-            localStorage.setItem('e2e_invite_' + serverId, inviteCode);
-        }, { serverId, inviteCode });
         return { serverId, voiceChannelId: vc.id, inviteCode };
     }
 
@@ -157,18 +155,18 @@ test.describe('voice_leave_all page-load fallback', () => {
         const { serverId, voiceChannelId } = await createServerWithVoiceChannel(page, body1.token);
 
         // User2 joins via the raw invite code (server salts & hashes it on lookup)
-        const inviteCode = await page.evaluate((sid) => localStorage.getItem('e2e_invite_' + sid), serverId);
+        const inviteCode = await page.evaluate((sid) => (window as any).fetchInviteCode(sid), serverId);
         expect(inviteCode).toBeTruthy();
         const join2 = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(join2.ok()).toBeTruthy();
 
         await page.evaluate(async ({ serverId, user2Id }) => {
             const identity = E2ECrypto.getIdentityKeyPair();
             const symKey = E2ECrypto.getServerKey(serverId);
-            const pubRes = await fetch('/api/identity/' + user2Id, {
+            const pubRes = await authFetch('/api/identity/' + user2Id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();

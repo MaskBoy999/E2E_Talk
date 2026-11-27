@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -21,7 +22,7 @@ test('probe: UI register then API create-server response', async ({ page }) => {
 
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${body1.token}` },
-        data: { name: 'Test Server', invite_code: 'ABCD1234' },
+        data: { name: 'Test Server', invite_code_token: codeToken('ABCD1234')},
     });
     console.log('CREATE-SERVER status:', srv.status());
     console.log('CREATE-SERVER body:', (await srv.text()).slice(0, 300));
@@ -34,7 +35,7 @@ test('probe: UI register then API create-server response', async ({ page }) => {
     });
     const srv2 = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${body1.token}` },
-        data: { encrypted_name: enc.ciphertext, name_nonce: enc.nonce, invite_code: 'WXYZ9876' },
+        data: { encrypted_name: enc.ciphertext, name_nonce: enc.nonce, invite_code_token: codeToken('WXYZ9876')},
     });
     console.log('CREATE-SERVER-ENCRYPTED status:', srv2.status());
     console.log('CREATE-SERVER-ENCRYPTED body:', (await srv2.text()).slice(0, 300));

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -64,11 +65,10 @@ await page.click('#register-form button[type="submit"]');
             for (let i = 0; i < 8; i++) code += chars[Math.floor(Math.random() * chars.length)];
             return code;
         });
-        const inviteCodeHash = await page1.evaluate((code: string) => E2ECrypto.sha256Hex(code), inviteCode);
 
         const createRes = await page1.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { name: 'TestServer_' + ts, invite_code: inviteCode },
+            data: { name: 'TestServer_' + ts, invite_code_token: codeToken(inviteCode)},
         });
         expect(createRes.ok()).toBeTruthy();
         const serverData = await createRes.json();
@@ -206,7 +206,7 @@ await page.click('#register-form button[type="submit"]');
         // Friend request
         const frRes = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user2_friend_code },
+            data: { friend_code_token: codeToken(user2_friend_code)},
         });
         expect(frRes.ok()).toBeTruthy();
 
@@ -316,11 +316,10 @@ await page.click('#register-form button[type="submit"]');
             for (let i = 0; i < 8; i++) code += chars[Math.floor(Math.random() * chars.length)];
             return code;
         });
-        const inviteCodeHash = await page1.evaluate((code: string) => E2ECrypto.sha256Hex(code), inviteCode);
 
         const createRes = await page1.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { name: 'SendServer_' + ts, invite_code: inviteCode },
+            data: { name: 'SendServer_' + ts, invite_code_token: codeToken(inviteCode)},
         });
         expect(createRes.ok()).toBeTruthy();
         const serverData = await createRes.json();
@@ -437,7 +436,7 @@ await page.click('#register-form button[type="submit"]');
         // Friend request + accept
         const frRes = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user2_friend_code },
+            data: { friend_code_token: codeToken(user2_friend_code)},
         });
         expect(frRes.ok()).toBeTruthy();
 

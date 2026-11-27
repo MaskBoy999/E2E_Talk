@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -192,7 +193,7 @@ test.describe('Security Feature Tests', () => {
                 Authorization: `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { friend_code: body.friendCode },
+            data: { friend_code_token: codeToken(body.friendCode)},
         });
         expect(frRes.ok()).toBeTruthy();
 

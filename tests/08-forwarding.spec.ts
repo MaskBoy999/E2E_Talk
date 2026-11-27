@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -264,7 +265,7 @@ test.describe('Step 8: Message Forwarding', () => {
         // Alice sends friend request to Bob via API using Bob's friend code
         const aliceFr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${tokenAlice}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCodeBob },
+            data: { friend_code_token: codeToken(friendCodeBob)},
         });
         expect(aliceFr.ok()).toBeTruthy();
 
@@ -321,7 +322,7 @@ test.describe('Step 8: Message Forwarding', () => {
             if (!ws || ws.readyState !== WebSocket.OPEN) return 'ws_not_open';
             const kp = E2ECrypto.getIdentityKeyPair();
             if (!kp) return 'no_key';
-            const res = await fetch('/api/identity/' + currentDmOtherUser.id, {
+            const res = await authFetch('/api/identity/' + currentDmOtherUser.id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             if (!res.ok) return 'identity_fetch_failed';

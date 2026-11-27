@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -71,7 +72,7 @@ test.describe('Encrypted Profile Data — Server Join', () => {
                 headers: { Authorization: 'Bearer ' + aInfo.token, 'Content-Type': 'application/json' },
                 data: {
                     name: 'EncryptedSrv_' + ts,
-                    invite_code: inviteCode,
+                    invite_code_token: codeToken(inviteCode),
                 },
             });
             expect(srvRes.ok()).toBeTruthy();
@@ -80,7 +81,7 @@ test.describe('Encrypted Profile Data — Server Join', () => {
             // User B joins the server
             const joinRes = await pageB.request.post(`${BASE}/api/invites/join`, {
                 headers: { Authorization: 'Bearer ' + bInfo.token, 'Content-Type': 'application/json' },
-                data: { code: inviteCode },
+                data: { code_token: codeToken(inviteCode) },
             });
             expect(joinRes.ok()).toBeTruthy();
 
@@ -133,7 +134,7 @@ test.describe('Encrypted Profile Data — Friend Connection', () => {
             expect(aInfo.friendCode).toBeTruthy();
             const frRes = await pageB.request.post(`${BASE}/api/friends/request`, {
                 headers: { Authorization: 'Bearer ' + bInfo.token, 'Content-Type': 'application/json' },
-                data: { friend_code: aInfo.friendCode },
+                data: { friend_code_token: codeToken(aInfo.friendCode)},
             });
             expect(frRes.ok()).toBeTruthy();
 

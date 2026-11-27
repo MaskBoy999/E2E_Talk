@@ -372,13 +372,6 @@ impl WsManager {
         }
     }
 
-    pub async fn broadcast_to_server(&self, _server_id: &str, message: &str) {
-        let conns = self.connections.read().await;
-        for (_conn_id, _did, sender) in conns.values() {
-            let _ = sender.try_send(WsMessage::Text(message.to_string()));
-        }
-    }
-
     pub async fn get_online_user_ids(&self) -> Vec<String> {
         let conns = self.connections.read().await;
         let mut seen = std::collections::HashSet::new();
@@ -979,6 +972,16 @@ fn encode_binary_relay_out(from_uid: &str, kind: u8, nonce: &[u8], ciphertext: &
 
 /// Handle an incoming binary WebSocket message. Only relay frames use binary;
 /// everything else falls through to the text handler.
+/// Largest single relay frame the server will fan out to a room.
+///
+/// A 1080p JPEG at the app's default relay quality is a few hundred KiB, and a
+/// 4K screen frame stays well under 2 MiB, so this never touches a real frame.
+/// It exists because the per-connection inbound budget (32 MiB / 10 s) bounds
+/// what ONE member may send, not what every peer receives: without a per-frame
+/// cap, one member could push ~32 MiB into N-1 sockets. Oversized frames are
+/// dropped like any other malformed frame — the sender simply loses that frame.
+const RELAY_FRAME_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 async fn handle_ws_binary(
     data: &[u8],
     state: &Arc<AppState>,
@@ -1036,6 +1039,11 @@ async fn handle_ws_binary(
 
     // ciphertext = remaining bytes
     let ciphertext = &data[pos..];
+    // Per-frame cap: the inbound budget bounds one sender's throughput, not the
+    // fan-out to every peer, so a single oversized frame is refused here.
+    if ciphertext.is_empty() || ciphertext.len() > RELAY_FRAME_MAX_BYTES {
+        return;
+    }
 
     let room_id = voice_room_id(&room_type, &channel_id, &dm_channel_id);
 
@@ -2539,9 +2547,6 @@ async fn handle_ws_message(
         "voice_control" => {
             handle_voice_control(parsed, state, user_id).await;
         }
-        "voice_media_relay" => {
-            handle_voice_media_relay(parsed, state, user_id).await;
-        }
         "dm_call_ring" => {
             handle_dm_call_ring(parsed, state, user_id).await;
         }
@@ -3335,89 +3340,6 @@ async fn handle_voice_signal(
         "dm_channel_id": if dm_channel_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(dm_channel_id) },
     });
     send_to_user(state, &to_user_id, &relay).await;
-}
-
-/// Relay an encrypted video/audio frame from one room member to all others.
-/// The frame is opaque ciphertext — the server never decrypts it.
-async fn handle_voice_media_relay(
-    parsed: serde_json::Value,
-    state: &Arc<AppState>,
-    user_id: &str,
-) {
-    let room_type = parsed.get("room_type").and_then(|t| t.as_str()).unwrap_or("server").to_string();
-    let channel_id = parsed.get("channel_id").and_then(|c| c.as_str()).unwrap_or("").to_string();
-    let dm_channel_id = parsed.get("dm_channel_id").and_then(|c| c.as_str()).unwrap_or("").to_string();
-    let room_id = voice_room_id(&room_type, &channel_id, &dm_channel_id);
-    let kind = parsed.get("kind").and_then(|k| k.as_str()).unwrap_or("video").to_string();
-    let frame = match parsed.get("frame") {
-        Some(f) => f.clone(),
-        None => return,
-    };
-
-    // Rate limit: 60 frames/sec per user (generous for 5 fps video + audio)
-    if !VOICE_SIGNAL_LIMITER.check_and_increment(
-        &format!("voice_media:{}", user_id),
-        3000,
-        Duration::from_secs(10),
-    ) {
-        return;
-    }
-
-    // Sender must be in the room
-    let is_member = {
-        let rooms = match state.voice_rooms.read() {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        match rooms.get(&room_id) {
-            Some(room) => room.members.contains_key(user_id),
-            None => false,
-        }
-    };
-    if !is_member {
-        return;
-    }
-
-    // Drop frames from force-muted users (audio) — video is always relayed
-    // so screen shares / cameras are visible regardless of mute state.
-    if kind == "audio" {
-        let muted = {
-            let rooms = match state.voice_rooms.read() {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            rooms.get(&room_id)
-                .and_then(|room| room.members.get(user_id))
-                .map(|m| m.force_muted || m.muted)
-                .unwrap_or(true)
-        };
-        if muted {
-            return;
-        }
-    }
-
-    let relay = serde_json::json!({
-        "type": "voice_media_relay",
-        "from_user_id": user_id,
-        "kind": kind,
-        "frame": frame,
-        "room_type": room_type,
-        "channel_id": if channel_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(channel_id) },
-        "dm_channel_id": if dm_channel_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(dm_channel_id) },
-    });
-
-    // Collect member IDs (excluding sender) under read lock, then broadcast
-    let ids: Vec<String> = {
-        let rooms = match state.voice_rooms.read() {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        match rooms.get(&room_id) {
-            Some(room) => room.members.keys().filter(|id| id.as_str() != user_id).cloned().collect(),
-            None => return,
-        }
-    };
-    state.ws_manager.broadcast_to_users(&ids, &relay.to_string()).await;
 }
 
 async fn handle_voice_control(

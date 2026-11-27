@@ -11,9 +11,14 @@ CREATE TABLE IF NOT EXISTS servers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     owner_id TEXT NOT NULL REFERENCES users(id),
-    invite_code TEXT UNIQUE NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+-- No plaintext invite_code column: the code lives only as the client's
+-- code_token/code_bucket pair plus the owner-password-encrypted copy. It used
+-- to be declared here as UNIQUE NOT NULL, and SQLite refuses to drop a UNIQUE
+-- column, so every migration that tried to retire it aborted and a fresh
+-- database kept it — after which every INSERT (which no longer names it)
+-- failed with "NOT NULL constraint failed: servers.invite_code".
 
 -- Channels within servers
 CREATE TABLE IF NOT EXISTS channels (

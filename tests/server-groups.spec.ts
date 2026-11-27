@@ -62,8 +62,15 @@ test.describe('Server Groups', () => {
         await createServer(page, 'GroupServer_' + ts);
         await page.waitForTimeout(1000);
 
-        // Get server ID
-        const serverId = await page.evaluate(() => (window as any).currentServerId);
+        // Get server ID. `currentServerId` is a top-level `let`, not a `window`
+        // property — reading it off `window` yielded `undefined`, and the move
+        // request then went to /api/servers/undefined/group and silently
+        // changed nothing (the endpoint used to answer OK for a missing id).
+        const serverId = await page.evaluate(async () => {
+            const list = await (await (window as any).authFetch('/api/servers')).json();
+            return Array.isArray(list) && list.length ? list[0].id : null;
+        });
+        expect(serverId, 'the created server is listed').toBeTruthy();
 
         // Create a group via API
         const groupRes = await page.evaluate(async (sid: string) => {
@@ -102,50 +109,43 @@ test.describe('Server Groups', () => {
         }, { timeout: 15000 });
         await page.waitForTimeout(1000);
 
-        // Verify group exists in DOM — collapsed by default shows a badge
+        // A folder renders EXPANDED by default (`server_groups.collapsed` is
+        // DEFAULT 0): its name and contents are visible straight away, and the
+        // count badge only exists once it is collapsed.
+        const toggle = page.locator('.server-group-toggle');
+        await expect(toggle).toBeVisible({ timeout: 10000 });
+        expect(await toggle.textContent()).toContain('My Group');
+        await expect(page.locator('.group-badge')).toHaveCount(0);
+
+        const groupInner = page.locator('.server-group-inner');
+        await expect(groupInner).toBeVisible({ timeout: 5000 });
+        // Verify outline/border on inner
+        const border = await groupInner.evaluate((el: HTMLElement) => getComputedStyle(el).borderWidth);
+        expect(border).not.toBe('0px');
+
+        // Collapse it: the badge replaces the member list.
+        await toggle.click();
+        await page.waitForTimeout(500);
         const groupBadge = page.locator('.group-badge');
         await expect(groupBadge).toBeVisible({ timeout: 10000 });
-        const badgeText = await groupBadge.textContent();
-        expect(badgeText).toBe('1');
-
-        // Verify group inner is NOT visible (collapsed)
-        const groupInner = page.locator('.server-group-inner');
+        expect(await groupBadge.textContent()).toBe('1');
         await expect(groupInner).toHaveCount(0);
 
-        // Click the collapsed group icon to expand it
-        const groupIcon = page.locator('.server-icon[data-group-id]').first();
-        if (await groupIcon.count() > 0) {
-            await groupIcon.click();
-            await page.waitForTimeout(500);
-            // Now inner should be visible
-            const expandedInner = page.locator('.server-group-inner');
-            await expect(expandedInner).toBeVisible({ timeout: 5000 });
-            // Verify outline/border on inner
-            const border = await expandedInner.evaluate((el: HTMLElement) => getComputedStyle(el).borderWidth);
-            expect(border).not.toBe('0px');
-            // Verify group toggle shows group name
-            const toggle = page.locator('.server-group-toggle');
-            if (await toggle.count() > 0) {
-                const toggleText = await toggle.textContent();
-                expect(toggleText).toContain('My Group');
-            }
-        }
+        // Expand it again from the collapsed folder's own handle.
+        await page.locator('.server-group-collapsed-grid').first().click();
+        await page.waitForTimeout(500);
+        await expect(page.locator('.server-group-inner')).toBeVisible({ timeout: 5000 });
+        await expect(page.locator('.server-group-toggle')).toContainText('My Group');
 
-        // Rename group
+        // Rename group: a double-click opens the folder's context menu (it is
+        // not a prompt by itself — the menu's own Rename item is).
         const header = page.locator('.server-group-header').first();
-        if (await header.count() > 0) {
-            // Double-click to rename (in-page prompt, auto-answered under automation)
-            await queuePromptAnswer(page, 'Renamed');
-            await header.dblclick();
-            await page.waitForTimeout(1000);
-
-            // Verify rename persisted
-            const updatedToggle = page.locator('.server-group-toggle');
-            if (await updatedToggle.count() > 0) {
-                const text = await updatedToggle.textContent();
-                expect(text).toContain('Renamed');
-            }
-        }
+        await header.dblclick();
+        const renameItem = page.locator('#group-context-menu .ctx-item[data-action="rename"]');
+        await expect(renameItem).toBeVisible({ timeout: 5000 });
+        await queuePromptAnswer(page, 'Renamed');
+        await renameItem.click();
+        await expect(page.locator('.server-group-toggle')).toContainText('Renamed', { timeout: 10000 });
     });
 
     test('Drag indicators show top/bottom, not left/right', async ({ page }) => {

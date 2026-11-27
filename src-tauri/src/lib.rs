@@ -191,6 +191,8 @@ const PTT_SHORTCUT_EVENT: &str = "box:ptt-shortcut";
 #[cfg(desktop)]
 const DEFAULT_PTT_SHORTCUT: &str = "Ctrl+Shift+Space";
 
+
+
 /// Settings → Display → Hardware Acceleration. The page raises
 /// [`SET_HW_ACCEL_EVENT`] with `{enabled}`; the shell persists it for the next
 /// launch (an already-running WebView cannot be switched to software

@@ -63,6 +63,20 @@ var E2ECrypto = (() => {
         return hex;
     }
 
+    // ---- Code tokens (friend / invite codes) ----
+    // A code is never sent to the server. The client derives this deterministic
+    // token over the code and a public domain separator; the server stores it
+    // with its first 8 chars as the indexed bucket, so a lookup is one row
+    // compare instead of a scan. The prefix is not a secret — possession of the
+    // code is what grants access — and the token cannot be turned back into it.
+    const CODE_TOKEN_PREFIX = 'E2Ecodev1|';
+    function codeToken(code) {
+        return sha256Hex(CODE_TOKEN_PREFIX + String(code || '').trim().toUpperCase());
+    }
+    function codeBucket(token) {
+        return String(token || '').slice(0, 8);
+    }
+
     // ---- HMAC-SHA256 (via libsodium) ----
     // libsodium's crypto_auth_hmacsha256 requires a 32-byte key.
     // If the key is shorter or longer, hash it down to 32 bytes first.
@@ -70,6 +84,9 @@ var E2ECrypto = (() => {
         let k = new Uint8Array(keyBytes);
         // Normalize key to 32 bytes (libsodium's one-shot API requires exactly 32 bytes)
         if (k.length !== 32) {
+            if (window.__DEV_LOGS) {
+                console.warn('hmacSHA256: non-32-byte key rehashed; new code should use hmacSHA256Strict');
+            }
             k = sha256(k);
         }
         const m = new Uint8Array(msgBytes);
@@ -96,6 +113,58 @@ var E2ECrypto = (() => {
         }
         _secureZero(prk);
         return result.slice(0, lenNum);
+    }
+
+    // RFC 5869 HKDF-SHA256, for NEW derivations only.
+    //
+    // The legacy `hkdf` above computes prk = HMAC(key = IKM, msg = salt), which
+    // is not what RFC 5869 specifies (prk = HMAC(key = salt, msg = IKM)). It
+    // cannot be corrected in place: every DM key, envelope, PQ identity seed and
+    // the legacy escrow key are a function of its output, so changing it would
+    // re-key every account and make all stored history unreadable. New labels
+    // use this one instead, so a future derivation is standard from day one.
+    //
+    // HMAC with an arbitrary-length key: libsodium's one-shot
+    // crypto_auth_hmacsha256 requires exactly 32 bytes, and re-hashing a short
+    // key is not HMAC. The streaming API takes any key length.
+    function hmacAnyKey(keyBytes, msgBytes) {
+        var st = sodium.crypto_auth_hmacsha256_init(new Uint8Array(keyBytes));
+        sodium.crypto_auth_hmacsha256_update(st, new Uint8Array(msgBytes));
+        return sodium.crypto_auth_hmacsha256_final(st);
+    }
+
+    function hkdf2(ikm, salt, info, len) {
+        var ikmBytes = new Uint8Array(ikm);
+        var saltBytes = salt == null ? new Uint8Array(32) : new Uint8Array(salt);
+        var infoBytes = info instanceof Uint8Array ? info : new TextEncoder().encode(info || '');
+        var prk = hmacAnyKey(saltBytes, ikmBytes);
+        var lenNum = len || 32;
+        var result = new Uint8Array(lenNum);
+        var t = new Uint8Array(0);
+        var offset = 0;
+        for (var i = 1; offset < lenNum; i++) {
+            var input = new Uint8Array(t.length + infoBytes.length + 1);
+            input.set(t);
+            input.set(infoBytes, t.length);
+            input[input.length - 1] = i;
+            t = hmacSHA256Strict(prk, input);
+            var toCopy = Math.min(t.length, lenNum - offset);
+            result.set(t.slice(0, toCopy), offset);
+            offset += toCopy;
+        }
+        _secureZero(prk);
+        return result.slice(0, lenNum);
+    }
+
+    // Same primitive as hmacSHA256, but refuses anything that is not a 32-byte
+    // key instead of silently hashing it down. Use it in new call sites; the
+    // legacy function stays lenient because invite/friend codes depend on it.
+    function hmacSHA256Strict(key32, msgBytes) {
+        var k = new Uint8Array(key32);
+        if (k.length !== 32) {
+            throw new Error('hmacSHA256Strict requires a 32-byte key (got ' + k.length + ')');
+        }
+        return sodium.crypto_auth_hmacsha256(new Uint8Array(msgBytes), k);
     }
 
     // ---- X25519 Key Generation ----
@@ -160,7 +229,7 @@ var E2ECrypto = (() => {
     }
 
     // NEW: Authenticated envelope (static ECDH)
-    function envelopeEncrypt(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey) {
+    function envelopeEncrypt(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose) {
         // Envelope v2 (hybrid X25519 + ML-KEM-768) when the caller knows the
         // recipient's PQ public key — or when we are encrypting to ourselves
         // (recipient == sender): the PQ identity is derived deterministically
@@ -187,7 +256,7 @@ var E2ECrypto = (() => {
         }
         if (recipientPqPublicKey) {
             if (!pqAvailable()) throw pqNotReadyError();
-            return envelopeEncryptV2(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey);
+            return envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose);
         }
         // Legacy recipient: the only account shape that legitimately reaches the
         // v1 path below. Such conversations are marked in the UI by pqPeerState().
@@ -205,6 +274,12 @@ var E2ECrypto = (() => {
         // the packed ciphertext starts with the PQ magic. Everything else is
         // the v1 path below, so recorded v1 envelopes keep decrypting.
         var packed = new Uint8Array(base64ToArrayBuffer(ciphertextB64));
+        if (isPqEnvelopeV3(packed)) {
+            if (!recipientPqSecretKey) {
+                recipientPqSecretKey = getIdentityPqSecretKey(recipientPrivateKey);
+            }
+            return envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey);
+        }
         if (isPqEnvelope(packed)) {
             // The recipient PQ secret is derived from the same identity private
             // key the caller already passes, so no decrypt call site needs to
@@ -227,12 +302,48 @@ var E2ECrypto = (() => {
 
     // ================= Post-quantum hybrid layer (FIPS 203 ML-KEM-768) =================
     // The vendored @noble/post-quantum modules are ES modules, so they are
-    // loaded with a dynamic import() (allowed in classic scripts) and cached
-    // on window.NoblePQ. They are served from this origin (static/libs/*), so
-    // the page CSP applies and no third-party origin ever sees a key
-    // operation. The import is kicked off at load time and re-tried on use.
+    // loaded by pq-preload.js — as a preloaded module script on the app document,
+    // or through the dynamic import() in pqReady() below — and cached on
+    // window.NoblePQ. They are served from this origin (static/libs/*), so the
+    // page CSP applies and no third-party origin ever sees a key operation. The
+    // import is kicked off at load time and re-tried on use.
     var PQ_IDENTITY_LABEL = 'e2e:pq-identity-seed:v1';
+    // v2 is decode-only in production (envelopeEncrypt writes v3), but the
+    // encoder is kept intact and exported for the backward-compatibility test:
+    // every key wrapped before the v3 rollout is a v2 envelope and must keep
+    // opening. Removing this is what would silently break recorded history.
     var PQ_ENVELOPE_MAGIC = new Uint8Array([0x45, 0x32, 0x45, 0x50, 0x51, 0x76, 0x32, 0x7c]); // "E2EPQv2|"
+    // v3 (audit A4) adds a purpose label *inside* the header, so the key that
+    // wraps a server key cannot open the same bytes replayed as, say, a file key
+    // or a DM key. Embedding the label means no decrypt call site has to know
+    // what it is opening: the envelope tells it. v2 envelopes keep decoding.
+    var PQ_ENVELOPE_MAGIC_V3 = new Uint8Array([0x45, 0x32, 0x45, 0x50, 0x51, 0x76, 0x33, 0x7c]); // "E2EPQv3|"
+    var PQ_ENVELOPE_PURPOSE_BYTES = 16;
+
+    function hasMagic(packed, magic) {
+        if (!packed || packed.length < magic.length) return false;
+        for (var i = 0; i < magic.length; i++) {
+            if (packed[i] !== magic[i]) return false;
+        }
+        return true;
+    }
+
+    // ASCII, lower-case, bounded: the purpose is authenticated data, not a
+    // command, so anything that sanitizes to nothing collapses to a safe 'key'.
+    //
+    // The field is 16 bytes and is authenticated by the envelope tag, so the
+    // value must never be truncated: two future labels sharing the first 16
+    // bytes would become interchangeable (the same key could open one as the
+    // other). Today's labels are all much shorter, so rejecting the over-long
+    // case only catches a mistake at development time.
+    function normalizeEnvelopePurpose(purpose) {
+        var s = String(purpose || 'key').toLowerCase().replace(/[^a-z0-9-]/g, '');
+        if (!s) return 'key';
+        if (s.length > PQ_ENVELOPE_PURPOSE_BYTES) {
+            throw new Error('envelope purpose longer than ' + PQ_ENVELOPE_PURPOSE_BYTES + ' bytes: ' + s);
+        }
+        return s;
+    }
     var PQ_MLKEM768_CT_BYTES = 1088;
     var _pqImportPromise = null;
     var _pqIdentityCacheKey = null;
@@ -240,12 +351,17 @@ var E2ECrypto = (() => {
 
     function pqReady() {
         if (window.NoblePQ && window.NoblePQ.ml_kem768) return Promise.resolve(window.NoblePQ);
+        // pq-preload.js is the one place that knows which vendored modules make up
+        // the layer and what shape it is exposed under. index.html loads it as a
+        // deferred module script so it has already run before the app does; every
+        // other page (login, pairing) reaches the same file through this import.
+        // One loader means a page that preloads and a page that does not cannot
+        // end up with different modules or a different object shape.
         if (!_pqImportPromise) {
-            _pqImportPromise = Promise.all([
-                import('./libs/noble-post-quantum-0.7.1-ml-kem.js'),
-                import('./libs/noble-post-quantum-0.7.1-ml-dsa.js')
-            ]).then(function (mods) {
-                window.NoblePQ = { ml_kem768: mods[0].ml_kem768, ml_dsa65: mods[1].ml_dsa65 };
+            _pqImportPromise = import('./pq-preload.js').then(function () {
+                if (!window.NoblePQ || !window.NoblePQ.ml_kem768) {
+                    throw new Error('pq-preload.js did not install window.NoblePQ');
+                }
                 return window.NoblePQ;
             }).catch(function (e) {
                 _pqImportPromise = null;
@@ -291,10 +407,12 @@ var E2ECrypto = (() => {
 
     function isPqEnvelope(packed) {
         if (!packed || packed.length < PQ_ENVELOPE_MAGIC.length + PQ_MLKEM768_CT_BYTES + 24 + 16) return false;
-        for (var i = 0; i < PQ_ENVELOPE_MAGIC.length; i++) {
-            if (packed[i] !== PQ_ENVELOPE_MAGIC[i]) return false;
-        }
-        return true;
+        return hasMagic(packed, PQ_ENVELOPE_MAGIC);
+    }
+
+    function isPqEnvelopeV3(packed) {
+        if (!packed || packed.length < PQ_ENVELOPE_MAGIC_V3.length + PQ_ENVELOPE_PURPOSE_BYTES + PQ_MLKEM768_CT_BYTES + 24 + 16) return false;
+        return hasMagic(packed, PQ_ENVELOPE_MAGIC_V3);
     }
 
     // Hybrid envelope key. Both sides compute:
@@ -312,6 +430,22 @@ var E2ECrypto = (() => {
         var key = hkdf(ikm, salt, 'e2e-envelope-v2', 32);
         _secureZero(ikm);
         return key;
+    }
+
+    function _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPub, purpose) {
+        var ikm = concatBuffers(dh, ss, kemCt, senderPub, recipientPub);
+        var label = 'e2e-envelope-v3|' + purpose;
+        var salt = new TextEncoder().encode(label);
+        var key = hkdf(ikm, salt, label, 32);
+        _secureZero(ikm);
+        return key;
+    }
+
+    function _purposeHeaderBytes(purpose) {
+        var out = new Uint8Array(PQ_ENVELOPE_PURPOSE_BYTES);
+        var enc = new TextEncoder().encode(purpose);
+        out.set(enc.slice(0, PQ_ENVELOPE_PURPOSE_BYTES));
+        return out;
     }
 
     // v2 wire format (all inside the existing ciphertext field, so no schema
@@ -338,6 +472,58 @@ var E2ECrypto = (() => {
             nonce: arrayBufferToBase64(nonce),
             pq: true
         };
+    }
+
+    // v3 wire format:
+    //   magic(8) || purpose(16, NUL-padded ASCII) || ML-KEM ct(1088) || nonce(24) || AEAD ct
+    // The purpose is inside the authenticated key derivation, not merely parsed:
+    // an envelope replayed into another field derives a different key and fails
+    // the AEAD tag.
+    function envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose) {
+        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
+        var normalized = normalizeEnvelopePurpose(purpose);
+        var senderPub = x25519DerivePublicKey(senderPrivateKey);
+        var dh = x25519SharedSecret(senderPrivateKey, recipientPublicKey);
+        var enc = window.NoblePQ.ml_kem768.encapsulate(recipientPqPublicKey);
+        var kemCt = new Uint8Array(enc.cipherText);
+        var ss = new Uint8Array(enc.sharedSecret);
+        if (kemCt.length !== PQ_MLKEM768_CT_BYTES) throw new Error('Unexpected ML-KEM ciphertext size');
+        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPublicKey, normalized);
+        _secureZero(dh);
+        _secureZero(ss);
+        var pt = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : new Uint8Array(plaintext);
+        var nonce = randomBytes(24);
+        var aead = _aeadEncryptRaw(pt, key, null, nonce);
+        _secureZero(key);
+        var packed = concatBuffers(PQ_ENVELOPE_MAGIC_V3, _purposeHeaderBytes(normalized), kemCt, nonce, aead.ciphertext);
+        return {
+            ciphertext: arrayBufferToBase64(packed),
+            nonce: arrayBufferToBase64(nonce),
+            pq: true,
+            purpose: normalized
+        };
+    }
+
+    function envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey) {
+        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
+        var off = PQ_ENVELOPE_MAGIC_V3.length;
+        var purposeBytes = packed.slice(off, off + PQ_ENVELOPE_PURPOSE_BYTES);
+        off += PQ_ENVELOPE_PURPOSE_BYTES;
+        var purpose = new TextDecoder().decode(purposeBytes).replace(/\u0000+$/, '');
+        var kemCt = packed.slice(off, off + PQ_MLKEM768_CT_BYTES);
+        off += PQ_MLKEM768_CT_BYTES;
+        var nonce = packed.slice(off, off + 24);
+        off += 24;
+        var ct = packed.slice(off);
+        var dh = x25519SharedSecret(recipientPrivateKey, senderPublicKey);
+        var ss = new Uint8Array(window.NoblePQ.ml_kem768.decapsulate(kemCt, recipientPqSecretKey));
+        var recipientPub = x25519DerivePublicKey(recipientPrivateKey);
+        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPublicKey, recipientPub, purpose);
+        _secureZero(dh);
+        _secureZero(ss);
+        var pt = _aeadDecryptRaw(ct, key, null, nonce);
+        _secureZero(key);
+        return pt;
     }
 
     function envelopeDecryptV2(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey) {
@@ -485,6 +671,17 @@ var E2ECrypto = (() => {
 
     // ---- Key Generation ----
     function generateIdentityKeyPair() { return x25519GenerateKeyPair(); }
+    // Human-typable code alphabet: no 0/O/1/I, so a code can be read aloud.
+    // Codes are random draws, never user choices, which is why a draw that is
+    // already taken is silently redrawn instead of reported.
+    var CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    function randomCode(len) {
+        var rnd = randomBytes(len);
+        var out = '';
+        for (var i = 0; i < len; i++) out += CODE_ALPHABET[rnd[i] % CODE_ALPHABET.length];
+        return out;
+    }
+
     function generateSymmetricKey() { return randomBytes(32); }
 
     // ---- Media Frame Encryption (WebRTC Insertable Streams) ----
@@ -507,13 +704,25 @@ var E2ECrypto = (() => {
     }
 
     // ---- Encrypt with Password (Argon2id + AEAD) ----
-    function encryptWithPassword(plaintext, password) {
+    // The Argon2id cost is a parameter, not a hardcoded constant, because the
+    // key blob carries it (see encryptKeyBundle). Everything else — hash key,
+    // friend code, vault ticket, appearance payload, admin backup — keeps the
+    // MODERATE cost and the same on-disk shape, so those formats are untouched.
+    // libsodium fixes Argon2's parallelism at 1, so there is no `p` to store.
+    // Getters, not values: libsodium-wrappers fills its constants in only after
+    // `sodium.ready`, so reading them at script load yields undefined.
+    const PW_KDF_MODERATE = {
+        get m() { return sodium.crypto_pwhash_MEMLIMIT_MODERATE; },
+        get t() { return sodium.crypto_pwhash_OPSLIMIT_MODERATE; }
+    };
+
+    function _encryptWithPwhash(plaintext, password, kdf) {
         const salt = randomBytes(16);
         const pwdBytes = new TextEncoder().encode(password);
         const key = sodium.crypto_pwhash(
             32, pwdBytes, salt,
-            sodium.crypto_pwhash_OPSLIMIT_MODERATE,
-            sodium.crypto_pwhash_MEMLIMIT_MODERATE,
+            kdf.t,
+            kdf.m,
             sodium.crypto_pwhash_ALG_ARGON2ID13
         );
         _secureZero(pwdBytes);
@@ -528,15 +737,15 @@ var E2ECrypto = (() => {
         };
     }
 
-    function decryptWithPassword(encryptedB64, password, saltB64, nonceB64) {
+    function _decryptWithPwhash(encryptedB64, password, saltB64, nonceB64, kdf) {
         const ct = new Uint8Array(base64ToArrayBuffer(encryptedB64));
         const n = new Uint8Array(base64ToArrayBuffer(nonceB64));
         const salt = new Uint8Array(base64ToArrayBuffer(saltB64));
         const pwdBytes = new TextEncoder().encode(password);
         const key = sodium.crypto_pwhash(
             32, pwdBytes, salt,
-            sodium.crypto_pwhash_OPSLIMIT_MODERATE,
-            sodium.crypto_pwhash_MEMLIMIT_MODERATE,
+            kdf.t,
+            kdf.m,
             sodium.crypto_pwhash_ALG_ARGON2ID13
         );
         _secureZero(pwdBytes);
@@ -548,6 +757,14 @@ var E2ECrypto = (() => {
             _secureZero(n);
             return new TextDecoder().decode(new Uint8Array(base64ToArrayBuffer(new TextDecoder().decode(ptBytes))));
         } catch (_) { _secureZero(key); _secureZero(ct); _secureZero(n); return null; }
+    }
+
+    function encryptWithPassword(plaintext, password) {
+        return _encryptWithPwhash(plaintext, password, PW_KDF_MODERATE);
+    }
+
+    function decryptWithPassword(encryptedB64, password, saltB64, nonceB64) {
+        return _decryptWithPwhash(encryptedB64, password, saltB64, nonceB64, PW_KDF_MODERATE);
     }
 
     // ---- Profile Data Key (for sharing encrypted profile data) ----
@@ -654,10 +871,9 @@ var E2ECrypto = (() => {
         };
     }
 
-    // The v2 `login_public_key` wire shape: a JSON blob with both halves.
-    // Legacy clients stored a bare base64 Ed25519 key; the server accepts both
-    // on login (legacy accounts keep working) but requires v2 on registration
-    // and password change.
+    // The `login_public_key` wire shape: a JSON blob with both halves. It is
+    // the only accepted form — registration, password change and the server's
+    // login verifier all require it.
     function deriveLoginPublicKeyBundle(hashKeyBytes, password) {
         var pq = deriveLoginPqKeypair(hashKeyBytes, password);
         if (pq.publicKey.length !== LOGIN_PQ_PUBLIC_KEY_BYTES) {
@@ -680,6 +896,24 @@ var E2ECrypto = (() => {
         var kp = deriveLoginKeypair(hashKeyBytes, password);
         var sig = sodium.crypto_sign_detached(
             new TextEncoder().encode(loginChallengeMessage(username, nonce)),
+            kp.privateKey
+        );
+        _secureZero(kp.privateKey);
+        return arrayBufferToBase64(sig);
+    }
+
+    // Audit A6 — prove we hold the secret half of the ML-KEM-768 key we are
+    // publishing. Signed with the same login (Ed25519) key the server already
+    // verifies on every login, so a stolen session token cannot swap our PQ key
+    // and black-hole the hybrid envelopes other people send us.
+    function pqKeyPossessionMessage(userId, pqPublicKeyB64) {
+        return 'e2e-pq-key-v1|' + userId + '|' + pqPublicKeyB64;
+    }
+
+    function signPqKeyPossession(hashKeyBytes, password, userId, pqPublicKeyB64) {
+        var kp = deriveLoginKeypair(hashKeyBytes, password);
+        var sig = sodium.crypto_sign_detached(
+            new TextEncoder().encode(pqKeyPossessionMessage(userId, pqPublicKeyB64)),
             kp.privateKey
         );
         _secureZero(kp.privateKey);
@@ -732,26 +966,11 @@ var E2ECrypto = (() => {
             if (params.login_public_key && params.login_nonce) {
                 body.login_nonce = params.login_nonce;
                 body.login_signature = signLoginChallenge(hashKeyBytes, password, username, params.login_nonce);
-                // Hybrid (v2) account: the ML-DSA-65 signature over the same
+                // Hybrid account: the ML-DSA-65 signature over the same
                 // message is required too. Failing to produce it fails the
                 // login — never a silent downgrade to Ed25519-only.
-                if (String(params.login_public_key).charAt(0) === '{') {
-                    await pqReady();
-                    body.login_pq_signature = signLoginChallengePq(hashKeyBytes, password, username, params.login_nonce);
-                } else {
-                    // Legacy (v1) account: the server holds a bare Ed25519 key for
-                    // it and `login` only ever verified, so it could never
-                    // upgrade. Send the hybrid bundle derived from the same
-                    // (hash_key, password) and the server re-keys the account
-                    // after this request's Ed25519 proof verifies. Without this
-                    // every login a legacy account records stays forgeable by a
-                    // quantum computer. A missing PQ library leaves the account
-                    // as it was — it never blocks the login.
-                    try {
-                        await pqReady();
-                        body.login_public_key = deriveLoginPublicKeyBundle(hashKeyBytes, password);
-                    } catch (_) {}
-                }
+                await pqReady();
+                body.login_pq_signature = signLoginChallengePq(hashKeyBytes, password, username, params.login_nonce);
             }
             _secureZero(hashKeyBytes);
             return body;
@@ -915,26 +1134,53 @@ var E2ECrypto = (() => {
 
     // ---- File Encryption (XChaCha20-Poly1305 chunked) ----
     function generateFileKey() { return randomBytes(32); }
-    function encryptFileChunk(fileKey, plaintextChunk, chunkIndex) {
-        const aad = chunkIndex != null ? new TextEncoder().encode('chunk:' + chunkIndex) : null;
-        const enc = _aeadEncryptRaw(plaintextChunk, fileKey, aad, null);
+
+    // F10 — bind each chunk to the file it belongs to and to that file's total
+    // chunk count. With only `chunk:<i>` as AAD, every chunk still verified after
+    // a truncation (any whole number of chunks) or a middle-chunk drop, because
+    // nothing said how many chunks the file was supposed to have or which file
+    // they came from. Both values are known before the upload loop starts:
+    // /api/files/init returns the file id, and the caller computes the chunk
+    // count from the plaintext size.
+    var FILE_CHUNK_AAD_LABEL = 'E2Efilev2|';
+    // The AAD of a file chunk binds, in order: the file id, the file's total
+    // chunk count and the chunk index. There is exactly one form — no
+    // compatibility path for ciphertext written before the binding existed
+    // (the app is in development; see AGENTS.md). A chunk therefore cannot be
+    // moved to another file, and a file cannot be truncated to a whole number
+    // of surviving chunks, without the tag failing.
+    function fileChunkAad(chunkIndex, fileId, totalChunks) {
+        if (chunkIndex == null || !fileId || !totalChunks) {
+            throw new Error('file chunk AAD requires a chunk index, a file id and the total chunk count');
+        }
+        return new TextEncoder().encode(
+            FILE_CHUNK_AAD_LABEL + fileId + '|' + totalChunks + '|' + chunkIndex
+        );
+    }
+
+    function encryptFileChunk(fileKey, plaintextChunk, chunkIndex, fileId, totalChunks) {
+        // The file id must exist before the file is encrypted: either the id the
+        // upload init handed out, or one the caller generates first (the vault).
+        const enc = _aeadEncryptRaw(plaintextChunk, fileKey, fileChunkAad(chunkIndex, fileId, totalChunks), null);
         return concatBuffers(enc.nonce, enc.ciphertext);
     }
-    function decryptFileChunk(fileKey, encryptedChunk, chunkIndex) {
+    function decryptFileChunk(fileKey, encryptedChunk, chunkIndex, fileId, totalChunks) {
         if (encryptedChunk.length < 40) throw new Error('Encrypted chunk too short');
         const nonce = encryptedChunk.slice(0, 24);
         const ct = encryptedChunk.slice(24);
-        const aad = chunkIndex != null ? new TextEncoder().encode('chunk:' + chunkIndex) : null;
-        return _aeadDecryptRaw(ct, fileKey, aad, nonce);
+        return _aeadDecryptRaw(ct, fileKey, fileChunkAad(chunkIndex, fileId, totalChunks), nonce);
     }
 
     // Decrypt a complete file (all chunks concatenated) with the given file key.
     // Each encrypted chunk is [24-byte nonce] + [ciphertext + 16-byte tag].
     // Plaintext chunk = 64KB. Encrypted full chunk = 65536 + 16 + 24 = 65576 bytes.
-    function decryptFile(fileKey, encryptedData) {
+    function decryptFile(fileKey, encryptedData, fileId) {
         const CHUNK_PLAINTEXT = 65536;
         const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
+        if (!fileId) throw new Error('decryptFile requires the file id the chunks are bound to');
         const encBytes = encryptedData instanceof Uint8Array ? encryptedData : new Uint8Array(encryptedData);
+        // Same count the encryptor used (every chunk is full except the last), so
+        // the decrypt is bound to the file and to its length.
         const totalChunks = Math.ceil(encBytes.length / CHUNK_ENCRYPTED_FULL);
         // Decrypt into one output buffer rather than holding every decrypted
         // chunk in an array and then copying them into a second allocation —
@@ -947,7 +1193,7 @@ var E2ECrypto = (() => {
                 ? encBytes.subarray(start, start + CHUNK_ENCRYPTED_FULL)
                 : encBytes.subarray(start);
             if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
-            const decrypted = decryptFileChunk(fileKey, chunkData, i);
+            const decrypted = decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
             result.set(decrypted, offset);
             offset += decrypted.length;
         }
@@ -1045,10 +1291,20 @@ var E2ECrypto = (() => {
     }
 
     // ---- Key Escrow ----
+    // Argon2id, same work factor as the key blob. This used to be a bare HKDF
+    // password derivation, i.e. brute-forceable at HKDF speed if an escrow blob
+    // ever existed. Nothing in the app calls these any more (the password-wrapped
+    // key blob is the live recovery path), but an exported API must not stay a
+    // footgun.
     function deriveEscrowKey(password, salt) {
         const pwdBytes = new TextEncoder().encode(password);
         const saltBytes = salt instanceof Uint8Array ? salt : new Uint8Array(base64ToArrayBuffer(salt));
-        const key = hkdf(pwdBytes, saltBytes, 'e2e-key-escrow-v1', 32);
+        const key = sodium.crypto_pwhash(
+            32, pwdBytes, saltBytes,
+            sodium.crypto_pwhash_OPSLIMIT_MODERATE,
+            sodium.crypto_pwhash_MEMLIMIT_MODERATE,
+            sodium.crypto_pwhash_ALG_ARGON2ID13
+        );
         _secureZero(pwdBytes);
         return key;
     }
@@ -1062,7 +1318,8 @@ var E2ECrypto = (() => {
         return {
             encrypted_private_key: arrayBufferToBase64(enc.ciphertext),
             salt: arrayBufferToBase64(salt),
-            nonce: arrayBufferToBase64(enc.nonce)
+            nonce: arrayBufferToBase64(enc.nonce),
+            kdf: 'argon2id13'
         };
     }
     function decryptKeyFromEscrow(encryptedKeyB64, password, saltB64, nonceB64) {
@@ -1088,7 +1345,11 @@ var E2ECrypto = (() => {
     // v4: + the shared local app state (server folders + assignments, mutes,
     // per-user volumes, soundboard prefs, themes and other settings), so every
     // device of one account converges instead of each keeping its own copy.
-    const BUNDLE_VERSION = 4;
+    // v5: invite codes moved to the server-side, owner-password-encrypted blob
+    // (they are no longer local state at all), and empty values are no longer
+    // written into the bundle. The format follows the app instead of reserving
+    // slots for keys the app does not produce.
+    const BUNDLE_VERSION = 5;
 
     // All encryption/identity key types that must be recoverable. Kept as a
     // single source of truth so every key kind added in the future is simply
@@ -1099,7 +1360,6 @@ var E2ECrypto = (() => {
         'e2e_server_',
         'e2e_server_history_',
         'e2e_file_key_',
-        'e2e_invite_',
         'fkc_',
         // Shared local app state (per account, mirrored by the blob).
         'e2e_server_groups_',            // server folders: name, color, order, nesting
@@ -1117,8 +1377,6 @@ var E2ECrypto = (() => {
         'e2e_hmac_key',
         'e2e_auth_key',
         'e2e_friend_code',
-        // Legacy unscoped folder-assignment key.
-        'e2e_server_group_assignments',
         // Mutes (servers / channels / DMs / folders) and soundboard prefs.
         'muted_servers', 'muted_channels', 'muted_dms', 'muted_folders',
         'sb_muted', 'sb_disabled_global', 'sb_loop',
@@ -1145,23 +1403,84 @@ var E2ECrypto = (() => {
         return false;
     }
 
+    // Keys an earlier build wrote that this one no longer produces. The app is
+    // pre-release, so they are not migrated and never read: they are deleted
+    // wherever they turn up — on this device, or inside a blob that build saved.
+    // v5 dropped invite codes (`e2e_invite_<server>`) in favour of the
+    // server-side, owner-password-encrypted copy.
+    const DROPPED_KEY_PREFIXES = ['e2e_invite_'];
+
+    /** Delete keys this build no longer produces; returns the removed names. */
+    function purgeDroppedKeys() {
+        const removed = [];
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+            const k = localStorage.key(i);
+            if (!k) continue;
+            for (let j = 0; j < DROPPED_KEY_PREFIXES.length; j++) {
+                if (k.indexOf(DROPPED_KEY_PREFIXES[j]) === 0) {
+                    localStorage.removeItem(k);
+                    removed.push(k);
+                    break;
+                }
+            }
+        }
+        return removed;
+    }
+
     function buildKeyBundle() {
         const bundle = { v: BUNDLE_VERSION };
         for (let i = 0; i < localStorage.length; i++) {
             const k = localStorage.key(i);
-            if (isBundleKey(k)) {
-                bundle[k] = localStorage.getItem(k);
-            }
+            if (!isBundleKey(k)) continue;
+            const val = localStorage.getItem(k);
+            // No empty slots: a key with no value has nothing to restore, and
+            // padding the blob with it only makes every save bigger.
+            if (val === null || val === '') continue;
+            bundle[k] = val;
         }
         return bundle;
     }
 
+    // F13: the key blob states its own Argon2id cost, so the work factor can be
+    // raised later without a flag day — decrypt reads the number instead of
+    // trusting a constant this build happens to have. The header is mandatory:
+    // a blob without it was not written by this build, and treating "no header"
+    // as "use the default cost" is exactly the downgrade a stored parameter is
+    // meant to prevent. The bounds are clamp rails, not policy: a blob asking
+    // for more than 512 MiB (or more than 8 passes) would turn a login into a
+    // memory bomb, and one asking for less than 64 MiB / 2 passes is a weaker
+    // blob than this build ever writes.
+    const KEY_BLOB_KDF = PW_KDF_MODERATE;
+    const KEY_BLOB_KDF_MIN = { m: 64 * 1024 * 1024, t: 2 };
+    const KEY_BLOB_KDF_MAX = { m: 512 * 1024 * 1024, t: 8 };
+    const KEY_BLOB_HEADER_RE = /^kdf2\|m=([0-9]{1,10}),t=([0-9]{1,2})\|/;
+
+    function keyBlobHeader(kdf) {
+        return 'kdf2|m=' + kdf.m + ',t=' + kdf.t + '|';
+    }
+
+    /** Split a stored key blob into {kdf, body}, or null when it is not this form. */
+    function parseKeyBlob(encryptedBlob) {
+        if (typeof encryptedBlob !== 'string') return null;
+        const match = KEY_BLOB_HEADER_RE.exec(encryptedBlob);
+        if (!match) return null;
+        const kdf = { m: Number(match[1]), t: Number(match[2]) };
+        if (kdf.m < KEY_BLOB_KDF_MIN.m || kdf.m > KEY_BLOB_KDF_MAX.m) return null;
+        if (kdf.t < KEY_BLOB_KDF_MIN.t || kdf.t > KEY_BLOB_KDF_MAX.t) return null;
+        const body = encryptedBlob.slice(match[0].length);
+        return body ? { kdf: kdf, body: body } : null;
+    }
+
     function encryptKeyBundle(bundle, password) {
-        return encryptWithPassword(JSON.stringify(bundle), password);
+        const enc = _encryptWithPwhash(JSON.stringify(bundle), password, KEY_BLOB_KDF);
+        enc.encrypted_private_key = keyBlobHeader(KEY_BLOB_KDF) + enc.encrypted_private_key;
+        return enc;
     }
 
     function decryptKeyBundle(encryptedBlob, password, saltB64, nonceB64) {
-        const json = decryptWithPassword(encryptedBlob, password, saltB64, nonceB64);
+        const parsed = parseKeyBlob(encryptedBlob);
+        if (!parsed) return null;
+        const json = _decryptWithPwhash(parsed.body, password, saltB64, nonceB64, parsed.kdf);
         if (!json) return null;
         try { return JSON.parse(json); } catch (_) { return null; }
     }
@@ -1174,9 +1493,17 @@ var E2ECrypto = (() => {
         const prevSuppressed = window._localMirrorSuppressed;
         window._localMirrorSuppressed = true;
         try {
+            // Leftovers from a build that kept keys this one dropped (invite
+            // codes) are deleted first, so a restore can never leave the device
+            // holding state the app no longer has.
+            purgeDroppedKeys();
             for (const k in bundle) {
                 // Skip metadata keys (bundle version) — only restore real keys.
                 if (k === 'v') continue;
+                // The bundle is exactly this build's key set: a blob written by
+                // an older build can still carry an e2e_invite_* entry, and
+                // writing it back is the leftover this purge exists to prevent.
+                if (!isBundleKey(k)) continue;
                 if (bundle.hasOwnProperty(k) && bundle[k] != null) {
                     localStorage.setItem(k, bundle[k]);
                 }
@@ -1260,15 +1587,24 @@ var E2ECrypto = (() => {
         // Core primitives (Step 1)
         generateIdentityKeyPair: generateIdentityKeyPair,
         generateSymmetricKey: generateSymmetricKey,
+        randomCode: randomCode,
         aeadEncrypt: aeadEncrypt,
         aeadDecrypt: aeadDecrypt,
         envelopeEncrypt: envelopeEncrypt,
         envelopeDecrypt: envelopeDecrypt,
+        // Exposed for the envelope-purpose regression test (pure function).
+        normalizeEnvelopePurpose: normalizeEnvelopePurpose,
+        // Legacy encoder, exposed ONLY so the compatibility suite can build a
+        // real v2 envelope and prove recorded history still decrypts through
+        // envelopeDecrypt. Production always calls envelopeEncrypt (v3).
+        envelopeEncryptV2: envelopeEncryptV2,
         // Post-quantum layer (envelope v2 + deterministic PQ identity)
         pqReady: pqReady,
         pqAvailable: pqAvailable,
         getIdentityPqKeyPair: getIdentityPqKeyPair,
         pqPublicKeyFromB64: pqPublicKeyFromB64,
+        signPqKeyPossession: signPqKeyPossession,
+        pqKeyPossessionMessage: pqKeyPossessionMessage,
         pqPeerState: pqPeerState,
         identityPqPublicKeyOrNull: identityPqPublicKeyOrNull,
         identityPqSecretKeyOrNull: identityPqSecretKeyOrNull,
@@ -1282,7 +1618,12 @@ var E2ECrypto = (() => {
         encryptWithPassword: encryptWithPassword,
         decryptWithPassword: decryptWithPassword,
         hmacHex: hmacHex,
+        hmacSHA256Strict: hmacSHA256Strict,
+        hkdf2: hkdf2,
         sha256Hex: sha256Hex,
+        CODE_TOKEN_PREFIX: CODE_TOKEN_PREFIX,
+        codeToken: codeToken,
+        codeBucket: codeBucket,
         // F3 — replay-resistant login signing + /api/login body builder
         deriveLoginKeypair: deriveLoginKeypair,
         deriveLoginPublicKey: deriveLoginPublicKey,
@@ -1300,7 +1641,10 @@ var E2ECrypto = (() => {
         isBundleKey: isBundleKey,
         encryptKeyBundle: encryptKeyBundle,
         decryptKeyBundle: decryptKeyBundle,
+        parseKeyBlob: parseKeyBlob,
+        keyBlobHeader: keyBlobHeader,
         restoreKeyBundle: restoreKeyBundle,
+        purgeDroppedKeys: purgeDroppedKeys,
 
         // Helper utilities
         arrayBufferToBase64: arrayBufferToBase64,

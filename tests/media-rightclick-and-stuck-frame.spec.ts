@@ -103,10 +103,22 @@ test.describe('closing a camera/screen never leaves a stuck frame', () => {
             // A late in-flight relay frame for the closed feed arrives after the
             // state flip — it must be dropped, never painted.
             try {
+                // The live relay path: a server→client binary frame
+                // [0x01][uid_len][uid][kind:u8][nonce:24][ciphertext].
                 const keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
                 const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
                 const enc = E2ECrypto.aeadEncrypt(E2ECrypto.arrayBufferToBase64(jpeg.buffer), keyBytes);
-                VM.onWsMessage({ type: 'voice_media_relay', from_user_id: uid, kind: 'camera', frame: { e: enc.ciphertext, n: enc.nonce } });
+                const ct = new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.ciphertext));
+                const nonce = new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.nonce));
+                const uidBytes = new TextEncoder().encode(uid);
+                const frame = new Uint8Array(1 + 1 + uidBytes.length + 1 + 24 + ct.length);
+                frame[0] = 1; // server→client marker
+                frame[1] = uidBytes.length;
+                frame.set(uidBytes, 2);
+                frame[2 + uidBytes.length] = 0; // 0 = camera
+                frame.set(nonce, 3 + uidBytes.length);
+                frame.set(ct, 3 + uidBytes.length + 24);
+                VM.handleBinaryRelay(frame.buffer);
             } catch (e: any) { errors.push('late_relay: ' + e.message); }
 
             return {

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -55,7 +56,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {
@@ -111,7 +112,7 @@ async function becomeFriendsViaApi(page1: any, page2: any, token1: string, token
     expect(fc2).toBeTruthy();
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -134,7 +135,7 @@ async function sendDmMessageViaWs(page: any, dmChannelId: string, otherUserId: s
     return await page.evaluate(async ({ dmChannelId, otherUserId, text }) => {
         const kp = E2ECrypto.getIdentityKeyPair();
         if (!kp) return 'no_identity';
-        const res = await fetch('/api/identity/' + otherUserId, {
+        const res = await authFetch('/api/identity/' + otherUserId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
         });
         const data = await res.json();

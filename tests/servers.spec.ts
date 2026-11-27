@@ -76,9 +76,8 @@ test.describe('Step 4: Server, Channel & Invite Code Encryption', () => {
         expect(typeof ourServer.encrypted_name).toBe('string');
         expect(ourServer.encrypted_name.length).toBeGreaterThan(20);
 
-        // Verify invite code hash exists (not stored in plaintext)
-        // We can check that the server has invite_code_hash via the admin endpoint
-        // or just verify that invite_code_hash column has data
+        // The invite endpoint serves the owner-password-encrypted copy, never
+        // the code itself.
         const inviteRes = await request.get(`${BASE}/api/servers/${ourServer.id}/invite`, {
             headers: { 'Authorization': `Bearer ${token}` }
         });
@@ -198,7 +197,7 @@ test.describe('Step 4: Server, Channel & Invite Code Encryption', () => {
 
         // Verify invite code is stored for the owner
         const inviteCode = await page.evaluate((sid: string) => {
-            return localStorage.getItem('e2e_invite_' + sid);
+            return (window as any).fetchInviteCode(sid);
         }, serverIds[0]);
         expect(inviteCode).toBeTruthy();
         expect(inviteCode!.length).toBe(16);
@@ -222,7 +221,7 @@ test.describe('Step 4: Server, Channel & Invite Code Encryption', () => {
 
         const token = await page.evaluate(() => localStorage.getItem('token'));
 
-        // Get servers to find our server's invite_code_hash
+        // Get servers to find our server
         const serversRes = await request.get(`${BASE}/api/servers`, {
             headers: { 'Authorization': `Bearer ${token}` }
         });
@@ -239,8 +238,7 @@ test.describe('Step 4: Server, Channel & Invite Code Encryption', () => {
         const inviteData = await inviteRes.json();
         expect(inviteData.server_id).toBe(ourServer.id);
 
-        // The invite_code_hash should exist (but we can't see it directly via REST)
-        // At least verify we can interact with the server as owner
+        // The code itself is never returned; only its encrypted copy.
         expect(ourServer.is_owner).toBeTruthy();
     });
 

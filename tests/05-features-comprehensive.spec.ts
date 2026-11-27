@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -50,7 +51,7 @@ test.describe('5 Features — DM Search, Channel Search, Infinite Scroll, Notifi
         expect(fc2).toBeTruthy();
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -101,7 +102,7 @@ test.describe('5 Features — DM Search, Channel Search, Infinite Scroll, Notifi
         const res = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: code,
+                invite_code_token: codeToken(code),
                 encrypted_name: encName.ciphertext,
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encChName.ciphertext,
@@ -163,7 +164,7 @@ test.describe('5 Features — DM Search, Channel Search, Infinite Scroll, Notifi
             }
             const kp = E2ECrypto.getIdentityKeyPair();
             if (!kp) return 'no_identity';
-            const res = await fetch('/api/identity/' + otherUserId, {
+            const res = await authFetch('/api/identity/' + otherUserId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             const data = await res.json();

@@ -409,7 +409,7 @@ them as a regression, not an improvement.
 | **No macOS / iOS** | Too hard for the value delivered. Apple users use the web app in a browser — it is fully supported there. |
 | **No APNs** | Follows from dropping iOS. |
 | **LiveKit SFU (7.3) deferred** | Its own future session: needs the key-derivation ⟷ FrameCryptor check and the fail-closed signalling guarantee. |
-| **No legacy fallbacks at all** | The app is in development and there are no real users, so nothing needs a compatibility path. Any legacy acceptance path is a bug. |
+| **No legacy fallbacks at all** | The app is in development and there are no real users (every account, message, file, vault item and backup is test data), so nothing needs a compatibility path. Any legacy acceptance path is a bug. If one can only be removed by also changing the producer or consumer it talks to, change both — but only when both changes are upgrades; never pay for one side's upgrade with the other side's downgrade. If both cannot be changed, keep exactly one implementation (the working legacy one) and delete the parallel branch, rather than keeping two versions of the same logic side by side. External formats the app does not control (Word 97-2003 `.doc`/OLE2/RTF, `.tar`, Office previews) are format support, not legacy compatibility. |
 | **Voice features use the existing relay/mesh** | `VOICE_CALLS_SPEC.md` describes a mediasoup SFU that was never adopted; the spec is reference material, not a plan. Do not "fix" the code to match it. |
 
 ---

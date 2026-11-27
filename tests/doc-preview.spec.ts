@@ -76,7 +76,7 @@ async function uploadFileViaAPI(page: Page, fileContent: string, filename: strin
 
         // Upload chunk
         const chunkData = new Uint8Array(await blob.arrayBuffer());
-        const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData);
+        const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, 0, file_id, 1);
         await authFetch(`/api/files/${file_id}/chunk/0`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },

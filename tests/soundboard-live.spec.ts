@@ -20,6 +20,7 @@
  *       LIVE to a clip that is already playing (measured RMS through the gain).
  */
 import { test, expect, Page, BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PW = 'testpass123';
@@ -111,7 +112,7 @@ async function inviteUser(page1: Page, page2: Page, serverId: string) {
     const t2 = await page2.evaluate(() => localStorage.getItem('token'));
     await page1.request.post(`${BASE}/api/servers/${serverId}/invite`, {
         headers: { Authorization: `Bearer ${t1}`, 'Content-Type': 'application/json' },
-        data: { invite_code: code },
+        data: { invite_code_token: codeToken(code)},
     });
     const joined = await page2.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${t2}`, 'Content-Type': 'application/json' },
@@ -549,7 +550,7 @@ test('L5: playing indicator shows on the DM call tile of the player', async ({ p
     const fcB = await b.page.evaluate(() => localStorage.getItem('e2e_friend_code'));
     await page.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${a.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcB },
+        data: { friend_code_token: codeToken(fcB)},
     });
     const incoming = await (await b.page.request.get(`${BASE}/api/friends/requests/incoming`, {
         headers: { Authorization: `Bearer ${b.body.token}` },

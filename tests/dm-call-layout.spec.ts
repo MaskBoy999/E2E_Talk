@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -37,7 +38,7 @@ async function becomeFriends(page1: any, page2: any, token1: string, token2: str
     const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: friendCode2 },
+        data: { friend_code_token: codeToken(friendCode2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -95,7 +96,7 @@ test.describe('DM call panel layout (visual)', () => {
         const code = Array.from({ length: 16 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
         await page.request.post(`${BASE}/api/servers/${serverId}/invite`, {
             headers: { Authorization: `Bearer ${u1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: code },
+            data: { invite_code_token: codeToken(code)},
         });
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },

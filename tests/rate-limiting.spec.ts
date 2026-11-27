@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as https from 'https';
 import { serverBinaryPath } from './_server-binary';
+import { codeToken } from './code-helpers';
 
 // Rate limits are raised or disabled for the main server by
 // playwright.config.ts (dozens of users register from one IP), so the budget
@@ -66,7 +67,7 @@ async function createBasicServer(page: any, token: string, userId: string, name:
     for (let i = 0; i < 8; i++) inviteCode += ALPHABET[Math.floor(Math.random() * ALPHABET.length)];
     const srv = await page.request.post(`${ALT}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name, invite_code: inviteCode },
+        data: { name, invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
 
@@ -164,7 +165,7 @@ test.describe('Rate Limiting & Friend-Code Validation — isolated server + temp
         for (const friendCode of cases) {
             const res = await page.request.post(`${ALT}/api/friends/request`, {
                 headers: { Authorization: `Bearer ${user.token}`, 'Content-Type': 'application/json' },
-                data: { friend_code: friendCode },
+                data: { friend_code_token: codeToken(friendCode)},
             });
             expect(res.status(), `status for ${friendCode.slice(0, 12)}…`).toBe(400);
             const body = await res.json();
@@ -196,7 +197,7 @@ test.describe('Rate Limiting & Friend-Code Validation — isolated server + temp
             const badCode = 'FAKECODE_' + i;
             const res = await page2.request.post(`${ALT}/api/invites/join`, {
                 headers: { Authorization: `Bearer ${intruder.token}`, 'Content-Type': 'application/json' },
-                data: { code: badCode },
+                data: { code_token: codeToken(badCode) },
             });
             lastStatus = res.status();
             lastBody = await res.json();
@@ -227,7 +228,7 @@ test.describe('Rate Limiting & Friend-Code Validation — isolated server + temp
             const fakeCode = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' + String(i % 10) + String(Math.floor(i / 10));
             const res = await page.request.post(`${ALT}/api/friends/request`, {
                 headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-                data: { friend_code: fakeCode },
+                data: { friend_code_token: codeToken(fakeCode)},
             });
             lastStatus = res.status();
             lastBody = await res.json();

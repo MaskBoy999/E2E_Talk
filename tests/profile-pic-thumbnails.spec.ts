@@ -1,4 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -29,7 +30,7 @@ async function becomeFriends(page1: Page, page2: Page, token1: string, token2: s
     const code2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: code2 },
+        data: { friend_code_token: codeToken(code2)},
     });
     expect(fr.ok()).toBeTruthy();
     await page2.waitForTimeout(800);
@@ -77,9 +78,9 @@ async function uploadEncrypted(page: Page, pngBase64: string): Promise<{ id: str
         const rawBytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
         const keyB64 = E2ECrypto.arrayBufferToBase64(fileKey);
-        // The chunk index is mandatory: the two-argument form does not produce a
-        // chunk that decryptFileChunk(…, …, 0) can read back.
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0);
+        // The file id and chunk count are mandatory: the app decrypts with the
+        // id init returned, so the fixture has to bind the same id.
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream', Authorization: 'Bearer ' + localStorage.getItem('token') },
@@ -104,7 +105,9 @@ async function decryptDims(page: Page, fileId: string) {
         });
         if (!res.ok) return { error: 'HTTP ' + res.status };
         const data = new Uint8Array(await res.arrayBuffer());
-        const dec = await decryptProfilePicData(new Uint8Array(E2ECrypto.base64ToArrayBuffer(keyB64!)), data);
+        // Pass the file id: chunks uploaded by the current client bind it (plus the
+        // chunk count) into the AAD, and old files still fall back inside.
+        const dec = await decryptProfilePicData(new Uint8Array(E2ECrypto.base64ToArrayBuffer(keyB64!)), data, id);
         if (!dec) return { error: 'decrypt failed' };
         const bmp = await createImageBitmap(new Blob([dec], { type: 'image/png' }));
         const out = { w: bmp.width, h: bmp.height, bytes: dec.length };

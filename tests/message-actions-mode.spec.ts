@@ -3,6 +3,7 @@
 // that did not exist in its scope (so Edit/Delete never appeared), and
 // blockUser() let a rejected self-block mark you as blocked anyway.
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = process.env.E2E_TEST_BASE_URL || 'https://localhost:3443';
 
@@ -45,7 +46,7 @@ async function createServerAndKey(page: Page, token: string, userId: string) {
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: keys.encName.ciphertext,
             name_nonce: keys.encName.nonce,
             channel_encrypted_name: keys.encChName.ciphertext,

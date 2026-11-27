@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -84,7 +85,7 @@ async function setupFriends(page: any, page2: any, body1: any, body2: any) {
     const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -119,7 +120,7 @@ async function uploadProfilePic(page: any, token: string, pngBytes: Buffer): Pro
     const fileKeyB64: string = await page.evaluate(async ({ fileId, pngBase64 }) => {
         const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         const blob = new Blob([encrypted], { type: 'application/octet-stream' });
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',

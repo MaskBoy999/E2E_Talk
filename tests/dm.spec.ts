@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -26,7 +27,7 @@ await page.click('#register-form button[type="submit"]');
         // User1 sends friend request
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: me2_code },
+            data: { friend_code_token: codeToken(me2_code)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -153,7 +154,7 @@ await page.click('#register-form button[type="submit"]');
             try {
                 const kp = E2ECrypto.getIdentityKeyPair();
                 if (!kp) return 'NO_IDENTITY_KEY';
-                const res = await fetch('/api/identity/' + currentDmOtherUser.id, {
+                const res = await authFetch('/api/identity/' + currentDmOtherUser.id, {
                     headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
                 });
                 if (!res.ok) return 'IDENTITY_FETCH_FAILED: ' + res.status;
@@ -244,7 +245,7 @@ await page.click('#register-form button[type="submit"]');
                 await selectDmChannel(dmChannelId, userId2, user2, null);
             }
             const kp = E2ECrypto.getIdentityKeyPair();
-            const res = await fetch('/api/identity/' + currentDmOtherUser.id, {
+            const res = await authFetch('/api/identity/' + currentDmOtherUser.id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             const data = await res.json();
@@ -353,7 +354,7 @@ await page.click('#register-form button[type="submit"]');
 
         const first = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(first.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -367,7 +368,7 @@ await page.click('#register-form button[type="submit"]');
 
         const resent = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(resent.ok()).toBeTruthy();
         const retriedIncoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

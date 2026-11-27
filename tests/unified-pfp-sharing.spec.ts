@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import type { Page, BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -106,7 +107,7 @@ test.describe('Unified PFP Sharing', () => {
             const srvCrypto = await encryptServerName(pageA, 'PFPSrv_' + ts);
             const srvRes = await pageA.request.post(`${BASE}/api/servers`, {
                 headers: { Authorization: 'Bearer ' + aInfo.token, 'Content-Type': 'application/json' },
-                data: { invite_code: inviteCode, encrypted_name: srvCrypto.encrypted_name, name_nonce: srvCrypto.name_nonce },
+                data: { invite_code_token: codeToken(inviteCode), encrypted_name: srvCrypto.encrypted_name, name_nonce: srvCrypto.name_nonce },
             });
             expect(srvRes.ok()).toBeTruthy();
             const serverId = (await srvRes.json()).id;
@@ -120,7 +121,7 @@ test.describe('Unified PFP Sharing', () => {
             // User B joins
             const joinRes = await pageB.request.post(`${BASE}/api/invites/join`, {
                 headers: { Authorization: 'Bearer ' + bInfo.token, 'Content-Type': 'application/json' },
-                data: { code: inviteCode },
+                data: { code_token: codeToken(inviteCode) },
             });
             expect(joinRes.ok()).toBeTruthy();
 

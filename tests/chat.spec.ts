@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
 import { dialogMessages, resetDialogs } from './_ui-dialogs';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -228,7 +229,7 @@ await page2reg.click('#register-form button[type="submit"]');
         const inviteCode1 = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'Test Server', invite_code: inviteCode1 },
+            data: { name: 'Test Server', invite_code_token: codeToken(inviteCode1)},
         });
         const server = await srv.json();
         expect(server.id).toBeTruthy();
@@ -257,7 +258,7 @@ await page2reg.click('#register-form button[type="submit"]');
         // Get invite code
         const invRes = await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode1 },
+            data: { invite_code_token: codeToken(inviteCode1)},
         });
         const invite = await invRes.json();
         expect(invite.ok).toBeTruthy();
@@ -265,7 +266,7 @@ await page2reg.click('#register-form button[type="submit"]');
         // User2 joins
         const joinRes = await page.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode1 },
+            data: { code_token: codeToken(inviteCode1) },
         });
         const joined = await joinRes.json();
         expect(joined.id).toBe(server.id);
@@ -411,7 +412,7 @@ await page2reg.click('#register-form button[type="submit"]');
 
         // The UI test creates server via UI which generates invite code client-side.
         // We need to get the invite code from localStorage.
-        const inviteCode = await page.evaluate((sid) => localStorage.getItem('e2e_invite_' + sid), serverId);
+        const inviteCode = await page.evaluate((sid) => (window as any).fetchInviteCode(sid), serverId);
         console.log('Invite code:', inviteCode);
         expect(inviteCode).toBeTruthy();
 
@@ -512,7 +513,7 @@ await page.click('#register-form button[type="submit"]');
         // Create server
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}` },
-            data: { name: 'Reload Server', invite_code: generateCode(8) },
+            data: { name: 'Reload Server', invite_code_token: codeToken(generateCode(8))},
         });
         const server = await srv.json();
 
@@ -584,7 +585,7 @@ await page.click('#register-form button[type="submit"]');
         // Create server
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}` },
-            data: { name: 'CT Server', invite_code: generateCode(8) },
+            data: { name: 'CT Server', invite_code_token: codeToken(generateCode(8))},
         });
         const server = await srv.json();
 
@@ -669,7 +670,7 @@ await page.click('#register-form button[type="submit"]');
         // Create a server with this user
         await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}` },
-            data: { name: 'Admin Test Server ' + ts, invite_code: generateCode(8) },
+            data: { name: 'Admin Test Server ' + ts, invite_code_token: codeToken(generateCode(8))},
         });
 
         // Go to admin panel — the shared test DB may have any of the passwords
@@ -792,7 +793,7 @@ await page2.click('#register-form button[type="submit"]');
         const inviteCode2 = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'Kick Test', invite_code: inviteCode2 },
+            data: { name: 'Kick Test', invite_code_token: codeToken(inviteCode2)},
         });
         const server = await srv.json();
 
@@ -812,13 +813,13 @@ await page2.click('#register-form button[type="submit"]');
         // User2 joins
         const invRes = await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode2 },
+            data: { invite_code_token: codeToken(inviteCode2)},
         });
         const invite = await invRes.json();
         expect(invite.ok).toBeTruthy();
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode2 },
+            data: { code_token: codeToken(inviteCode2) },
         });
 
         // Upload key for user2
@@ -915,7 +916,7 @@ await page2.click('#register-form button[type="submit"]');
         const inviteCode3 = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'Leave Test', invite_code: inviteCode3 },
+            data: { name: 'Leave Test', invite_code_token: codeToken(inviteCode3)},
         });
         const server = await srv.json();
         await page.evaluate(async ({ serverId, userId }) => {
@@ -933,13 +934,13 @@ await page2.click('#register-form button[type="submit"]');
         // User2 joins, gets key
         const invRes = await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode3 },
+            data: { invite_code_token: codeToken(inviteCode3)},
         });
         const invite = await invRes.json();
         expect(invite.ok).toBeTruthy();
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode3 },
+            data: { code_token: codeToken(inviteCode3) },
         });
         const user2PubKey = await page2.evaluate(() => E2ECrypto.arrayBufferToBase64(E2ECrypto.getIdentityKeyPair().publicKey));
         await page.evaluate(async ({ serverId, user2Id, user2PubKey }) => {

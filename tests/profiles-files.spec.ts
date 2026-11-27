@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -34,7 +35,7 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name: serverName, invite_code: inviteCode },
+        data: { name: serverName, invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {

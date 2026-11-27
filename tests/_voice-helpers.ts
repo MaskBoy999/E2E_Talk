@@ -4,6 +4,7 @@
  */
 import { Page, BrowserContext, expect } from '@playwright/test';
 import { contentBox, gridOf, frameOfViewport, quadrants, describe } from './_vision';
+import { codeToken } from './code-helpers';
 
 export const BASE = 'https://localhost:3443';
 
@@ -106,7 +107,7 @@ export async function inviteAndJoin(page1: Page, page2: Page, srv: any, u2: any)
     const code = Array.from({ length: 16 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
     await page1.request.post(`${BASE}/api/servers/${srv.serverId}/invite`, {
         headers: { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: code },
+        data: { invite_code_token: codeToken(code)},
     });
     await page2.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },

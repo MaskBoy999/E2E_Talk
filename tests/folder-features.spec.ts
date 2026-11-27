@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PASS = 'testpass123';
@@ -78,8 +79,8 @@ test.describe('Folder Features', () => {
         await page.evaluate(async () => {
             const token = localStorage.getItem('token');
             const h: any = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
-            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'S1', invite_code: 'fcol-inv-' + Date.now() }) });
-            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'S2', invite_code: 'fcol-inv2-' + Date.now() }) });
+            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'S1', invite_code_token: E2ECrypto.codeToken('fcol-inv-' + Date.now())}) });
+            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'S2', invite_code_token: E2ECrypto.codeToken('fcol-inv2-' + Date.now())}) });
             const d1 = await r1.json(); const d2 = await r2.json();
             (window as any).__s1 = d1.id; (window as any).__s2 = d2.id;
         });
@@ -143,8 +144,8 @@ test.describe('Folder Features', () => {
         await page.evaluate(async () => {
             const token = localStorage.getItem('token');
             const h: any = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
-            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MS1', invite_code: 'fmute-inv-' + Date.now() }) });
-            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MS2', invite_code: 'fmute-inv2-' + Date.now() }) });
+            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MS1', invite_code_token: E2ECrypto.codeToken('fmute-inv-' + Date.now())}) });
+            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MS2', invite_code_token: E2ECrypto.codeToken('fmute-inv2-' + Date.now())}) });
             const d1 = await r1.json(); const d2 = await r2.json();
             const rg = await fetch('/api/server-groups', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MuteGroup' }) });
             const gd = await rg.json();
@@ -206,8 +207,8 @@ test.describe('Folder Features', () => {
         await page.evaluate(async () => {
             const token = localStorage.getItem('token');
             const h: any = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
-            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MR1', invite_code: 'fmr-inv-' + Date.now() }) });
-            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MR2', invite_code: 'fmr-inv2-' + Date.now() }) });
+            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MR1', invite_code_token: E2ECrypto.codeToken('fmr-inv-' + Date.now())}) });
+            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MR2', invite_code_token: E2ECrypto.codeToken('fmr-inv2-' + Date.now())}) });
             const d1 = await r1.json(); const d2 = await r2.json();
             const rg = await fetch('/api/server-groups', { method: 'POST', headers: h, body: JSON.stringify({ name: 'MRGroup' }) });
             const gd = await rg.json();
@@ -243,8 +244,8 @@ test.describe('Folder Features', () => {
         await page.evaluate(async () => {
             const token = localStorage.getItem('token');
             const h: any = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
-            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'CTX1', invite_code: 'fctx-inv-' + Date.now() }) });
-            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'CTX2', invite_code: 'fctx-inv2-' + Date.now() }) });
+            const r1 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'CTX1', invite_code_token: E2ECrypto.codeToken('fctx-inv-' + Date.now())}) });
+            const r2 = await fetch('/api/servers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'CTX2', invite_code_token: E2ECrypto.codeToken('fctx-inv2-' + Date.now())}) });
             const d1 = await r1.json(); const d2 = await r2.json();
             const rg = await fetch('/api/server-groups', { method: 'POST', headers: h, body: JSON.stringify({ name: 'CTXGroup' }) });
             const gd = await rg.json();

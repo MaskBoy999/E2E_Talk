@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 // E2E_TEST_BASE_URL lets the suite run against a second, isolated server
 // instance (its own DB and raised rate limits) without disturbing a dev server.
@@ -69,7 +70,7 @@ async function setupFriends(pageA: any, pageB: any, bodyA: any, bodyB: any) {
     const fcB = await pageB.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await pageA.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcB },
+        data: { friend_code_token: codeToken(fcB)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await pageB.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -139,14 +140,14 @@ async function createServerWithVoiceChannel(page: any, token: string): Promise<{
             name_nonce: encName.nonce,
             channel_encrypted_name: encCh.ciphertext,
             channel_name_nonce: encCh.nonce,
-            invite_code: inviteCode,
+            invite_code_token: E2ECrypto.codeToken(inviteCode),
         };
     }, { inviteCode });
 
     const srv = await (await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: prep.encrypted_name,
             name_nonce: prep.name_nonce,
             channel_encrypted_name: prep.channel_encrypted_name,
@@ -159,7 +160,7 @@ async function createServerWithVoiceChannel(page: any, token: string): Promise<{
         E2ECrypto.saveServerKey(serverId, symKey);
         const identity = E2ECrypto.getIdentityKeyPair();
         const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-        const pubRes = await fetch('/api/identity/' + myId, {
+        const pubRes = await authFetch('/api/identity/' + myId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const pubData = await pubRes.json();
@@ -379,7 +380,7 @@ test.describe('call indicators (DM list, DM strip, server list)', () => {
         const bodyB = await registerUser(pageB, userB);
         const join = await pageB.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${bodyB.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(join.ok()).toBeTruthy();
         await waitForWs(page);

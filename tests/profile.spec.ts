@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -43,7 +44,7 @@ async function uploadPfpViaSaveProfile(page: any, token: string, pngBytes: Buffe
     const fileKeyB64: string = await page.evaluate(async ({ fileId, pngBase64 }) => {
         const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         const blob = new Blob([encrypted], { type: 'application/octet-stream' });
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',
@@ -160,7 +161,7 @@ await page2.click('#register-form button[type="submit"]');
         // User2 sends friend request to user1 using user1's friend code
         await page2.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user1FriendCode },
+            data: { friend_code_token: codeToken(user1FriendCode)},
         });
 
         // Get the friend request for user1
@@ -322,7 +323,7 @@ await page2.click('#register-form button[type="submit"]');
         const inviteCode = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'Profile Test Server', invite_code: inviteCode },
+            data: { name: 'Profile Test Server', invite_code_token: codeToken(inviteCode)},
         });
         const server = await srv.json();
 
@@ -353,7 +354,7 @@ await page2.click('#register-form button[type="submit"]');
         // User2 joins
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
 
         // Upload key for user2
@@ -506,7 +507,7 @@ await page2.click('#register-form button[type="submit"]');
         // Make them friends via API
         await page2.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user1FriendCode },
+            data: { friend_code_token: codeToken(user1FriendCode)},
         });
 
         const requestsRes = await page.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -624,7 +625,7 @@ await page2.click('#register-form button[type="submit"]');
         // Make them friends
         await page2.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user1FriendCode },
+            data: { friend_code_token: codeToken(user1FriendCode)},
         });
 
         const requestsRes = await page.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -817,7 +818,7 @@ await page2.click('#register-form button[type="submit"]');
         const fileKeyB64 = await page.evaluate(async ({ fileId: fid }) => {
             const fileKey = E2ECrypto.generateFileKey();
             const rawBytes = new TextEncoder().encode('x');
-            const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+            const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fid, 1);
             const blob = new Blob([encrypted], { type: 'application/octet-stream' });
             await fetch(`/api/files/${fid}/chunk/0`, {
                 method: 'POST',
@@ -848,8 +849,9 @@ await page2.click('#register-form button[type="submit"]');
 
         // === TEST 2: UserC (stranger) is DENIED the conversation profile (the
         // only endpoint that returns usable, conversation-key-encrypted profile
-        // data). The /api/profile/{id} endpoint returns identity-key-wrapped
-        // keys to everyone — they are useless without the owner's identity key.
+        // data). On /api/profile/{id} a stranger gets public fields only: the
+        // wrapped file keys and the encrypted profile blob are withheld unless
+        // the caller is the owner, a friend or a server-mate.
         const strangerConvRes = await pageC.request.get(
             `${BASE}/api/profile/${bodyA.user.id}/conversation/dm/nonexistent-dm`, {
             headers: { Authorization: `Bearer ${bodyC.token}` },
@@ -865,16 +867,23 @@ await page2.click('#register-form button[type="submit"]');
         expect(strangerProfileRes.ok()).toBeTruthy();
         const strangerProfile = await strangerProfileRes.json();
         expect(strangerProfile.profile_picture_file_id).toBe(fileId);
-        // Username is public; profile fields now live encrypted inside
-        // encrypted_profile_data (E2EE) — the raw encrypted blob is present.
+        // Username and the picture id are public; the wrapped keys and the
+        // encrypted profile blob are not.
         expect(strangerProfile.username).toBeDefined();
-        expect(strangerProfile.encrypted_profile_data).toBeDefined();
+        expect(strangerProfile.encrypted_profile_data).toBeNull();
+        expect(strangerProfile.encrypted_profile_salt).toBeNull();
+        expect(strangerProfile.encrypted_profile_nonce).toBeNull();
+        expect(strangerProfile.encrypted_pic_key).toBeNull();
+        expect(strangerProfile.pic_key_nonce).toBeNull();
+        expect(strangerProfile.encrypted_pic_thumb_key).toBeNull();
+        expect(strangerProfile.encrypted_banner_key).toBeNull();
+        expect(strangerProfile.encrypted_profile_data_key).toBeNull();
 
         // === TEST 3: After becoming friends, userB can see file keys ===
         // UserB sends friend request to userA
         await pageB.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${bodyB.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: bodyA.friendCode },
+            data: { friend_code_token: codeToken(bodyA.friendCode)},
         });
 
         // UserA accepts

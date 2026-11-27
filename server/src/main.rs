@@ -431,7 +431,7 @@ impl AppState {
 
 
 /// F3 — derivation label for the Ed25519 login signing key the client derives
-/// from the same secret as the legacy login credential. Both sides must agree
+/// from the same secret as the login credential. Both sides must agree
 /// on the exact message the signature covers (see `verify_login_signature`).
 pub const LOGIN_SIGNING_CONTEXT: &str = "e2e-login-v1";
 
@@ -452,38 +452,31 @@ pub fn decode_login_public_key(public_key_b64: &str) -> Option<[u8; 32]> {
 /// client signs with.
 pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 
-/// A decoded `login_public_key` column value.
-///
-/// v2 (hybrid, stored as JSON): `{"v":2,"ed25519":"<b64>","ml_dsa_65":"<b64>"}`
-/// v1 (legacy, bare base64): the Ed25519 half only. Accounts registered
-/// before the hybrid rollout keep signing in with Ed25519 alone; every
-/// registration and password change from a current client writes v2.
+/// A decoded `login_public_key` column value: the hybrid set, stored as JSON
+/// `{"v":2,"ed25519":"<b64>","ml_dsa_65":"<b64>"}`. This is the only accepted
+/// shape; a bare Ed25519 key does not parse and therefore cannot sign in.
 pub struct LoginKeySet {
     pub ed25519: [u8; 32],
-    pub ml_dsa_65: Option<Vec<u8>>,
+    pub ml_dsa_65: Vec<u8>,
 }
 
-/// Parse the stored login key: a v2 JSON blob or a legacy bare Ed25519 key.
-/// Malformed blobs, wrong-size keys and unknown versions are all `None` — an
-/// account with an unparseable key can never authenticate.
+/// Parse the stored login key. Malformed blobs, wrong-size keys and unknown
+/// versions are all `None` — an account with an unparseable key can never
+/// authenticate.
 pub fn decode_login_key_set(stored: &str) -> Option<LoginKeySet> {
     use base64::Engine as _;
-    let trimmed = stored.trim();
-    if trimmed.starts_with('{') {
-        let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-        if v.get("v").and_then(|x| x.as_u64()) != Some(2) {
-            return None;
-        }
-        let ed_b64 = v.get("ed25519")?.as_str()?;
-        let ed25519 = decode_login_public_key(ed_b64)?;
-        let pq_b64 = v.get("ml_dsa_65")?.as_str()?;
-        let pq = base64::engine::general_purpose::STANDARD.decode(pq_b64.trim()).ok()?;
-        if pq.len() != ML_DSA_65_PUBLIC_KEY_BYTES {
-            return None;
-        }
-        return Some(LoginKeySet { ed25519, ml_dsa_65: Some(pq) });
+    let v: serde_json::Value = serde_json::from_str(stored.trim()).ok()?;
+    if v.get("v").and_then(|x| x.as_u64()) != Some(2) {
+        return None;
     }
-    Some(LoginKeySet { ed25519: decode_login_public_key(trimmed)?, ml_dsa_65: None })
+    let ed_b64 = v.get("ed25519")?.as_str()?;
+    let ed25519 = decode_login_public_key(ed_b64)?;
+    let pq_b64 = v.get("ml_dsa_65")?.as_str()?;
+    let pq = base64::engine::general_purpose::STANDARD.decode(pq_b64.trim()).ok()?;
+    if pq.len() != ML_DSA_65_PUBLIC_KEY_BYTES {
+        return None;
+    }
+    Some(LoginKeySet { ed25519, ml_dsa_65: pq })
 }
 
 /// Verify an ML-DSA-65 signature produced by the vendored @noble library.
@@ -499,11 +492,10 @@ fn verify_ml_dsa_65(public_key: &[u8], message: &[u8], signature_b64: &str) -> b
     vk.verify(message, &sig).is_ok()
 }
 
-/// F3/PQ — verify the nonce-bound login signature. For a v2 (hybrid) account
-/// BOTH halves are required: the Ed25519 signature and the ML-DSA-65
-/// signature over the same message. A legacy Ed25519-only account verifies
-/// with its single signature. Failure (bad length, bad point, missing or bad
-/// signature) is a plain `false`, never a server error.
+/// F3/PQ — verify the nonce-bound login signature. BOTH halves are required:
+/// the Ed25519 signature and the ML-DSA-65 signature over the same message.
+/// Failure (bad length, bad point, missing or bad signature) is a plain
+/// `false`, never a server error.
 pub fn verify_login_signature(
     stored_key: &str,
     username: &str,
@@ -522,17 +514,45 @@ pub fn verify_login_signature(
     if vk.verify_strict(message.as_bytes(), &sig).is_err() {
         return false;
     }
-    match key_set.ml_dsa_65.as_deref() {
-        // v2: the PQ half must be present and verify over the same message.
-        // Missing it is a hard refusal, not a fallback — otherwise a
-        // recorded login request could be replayed after Ed25519 falls.
-        Some(pq_public) => {
-            let Some(pq_signature) = pq_signature_b64 else { return false };
-            verify_ml_dsa_65(pq_public, message.as_bytes(), pq_signature)
-        }
-        // Legacy account (registered before hybrids): Ed25519 alone.
-        None => true,
-    }
+    // The PQ half must be present and verify over the same message. Missing it
+    // is a hard refusal, not a fallback — otherwise a recorded login request
+    // could be replayed after Ed25519 falls.
+    let Some(pq_signature) = pq_signature_b64 else { return false };
+    verify_ml_dsa_65(&key_set.ml_dsa_65, message.as_bytes(), pq_signature)
+}
+
+/// Audit A6 — the canonical message a client signs to prove it holds the
+/// secret half of the ML-KEM-768 key it is publishing. Bound to the user id so a
+/// proof recorded for one account cannot be replayed onto another.
+pub fn pq_key_possession_message(user_id: &str, pq_public_key_b64: &str) -> String {
+    format!("e2e-pq-key-v1|{}|{}", user_id, pq_public_key_b64)
+}
+
+/// Verify a published PQ key's possession proof against the account's login
+/// (Ed25519) key. Returns `false` on any malformed input — never an error — so
+/// the handler can treat it as a plain refusal.
+pub fn verify_pq_key_possession(
+    login_public_key: &str,
+    user_id: &str,
+    pq_public_key_b64: &str,
+    signature_b64: &str,
+) -> bool {
+    use base64::Engine as _;
+    let Some(key_set) = decode_login_key_set(login_public_key) else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&key_set.ed25519) else {
+        return false;
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(signature_b64.trim())
+    else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig_bytes) else {
+        return false;
+    };
+    let message = pq_key_possession_message(user_id, pq_public_key_b64);
+    vk.verify_strict(message.as_bytes(), &sig).is_ok()
 }
 
 /// Runtime-tunable limits, editable live from the admin panel (the
@@ -608,6 +628,11 @@ pub struct RuntimeTuning {
     pub client_config_ip_max: u32,
     /// /api/search requests per IP per minute (default 300).
     pub search_ip_max: u32,
+    /// Public key lookups (`/api/identity/{id}`) per IP per minute (default
+    /// 6000). Deliberately loose: the client calls this while rendering
+    /// messages, member lists, DM rows and voice tiles, so the budget exists to
+    /// stop bulk key harvesting, not normal fan-out. 0 disables it.
+    pub identity_ip_max: u32,
     /// Friend requests per IP per 10 min (default 10).
     pub friend_request_ip_max: u32,
     /// Friend requests per account per 10 min (default 10).
@@ -655,6 +680,8 @@ pub struct RuntimeTuning {
     pub client_config_window_secs: u64,
     /// /api/search window in seconds (default 60).
     pub search_window_secs: u64,
+    /// `/api/identity/{id}` window in seconds (default 60).
+    pub identity_window_secs: u64,
     /// WebSocket auth window in seconds (default 60).
     pub ws_auth_window_secs: u64,
     /// Voice media budget window in seconds (default 10).
@@ -763,6 +790,7 @@ impl RuntimeTuning {
         let client_config_ip_max =
             tuned!("client_config_ip_max", "CLIENT_CONFIG_IP_MAX", 60) as u32;
         let search_ip_max = tuned!("search_ip_max", "SEARCH_IP_MAX", 300) as u32;
+        let identity_ip_max = tuned!("identity_ip_max", "IDENTITY_IP_MAX", 6000) as u32;
         let friend_request_ip_max =
             tuned!("friend_request_ip_max", "FRIEND_REQUEST_IP_MAX", 10) as u32;
         let friend_request_user_max =
@@ -805,6 +833,8 @@ impl RuntimeTuning {
         let client_config_window_secs =
             tuned!("client_config_window_secs", "CLIENT_CONFIG_WINDOW_SECS", 60);
         let search_window_secs = tuned!("search_window_secs", "SEARCH_WINDOW_SECS", 60);
+        let identity_window_secs =
+            tuned!("identity_window_secs", "IDENTITY_WINDOW_SECS", 60);
         let ws_auth_window_secs = tuned!("ws_auth_window_secs", "WS_AUTH_WINDOW_SECS", 60);
         let voice_media_window_secs =
             tuned!("voice_media_window_secs", "VOICE_MEDIA_WINDOW_SECS", 10);
@@ -853,6 +883,7 @@ impl RuntimeTuning {
             hmac_key_ip_max,
             client_config_ip_max,
             search_ip_max,
+            identity_ip_max,
             friend_request_ip_max,
             friend_request_user_max,
             register_user_max,
@@ -872,6 +903,7 @@ impl RuntimeTuning {
             hmac_key_window_secs,
             client_config_window_secs,
             search_window_secs,
+            identity_window_secs,
             ws_auth_window_secs,
             voice_media_window_secs,
             voice_signal_window_secs,
@@ -1684,6 +1716,9 @@ async fn main() {
         .route("/api/servers/{server_id}/bans", get(handlers::list_server_bans))
         .route("/api/servers/{server_id}/leave", post(handlers::leave_server))
         .route("/api/servers/{server_id}/invite", get(handlers::get_invite).post(handlers::regenerate_invite))
+        .route("/api/servers/{server_id}/invite/store-encrypted", post(handlers::store_encrypted_invite_code))
+        .route("/api/servers/{server_id}/invite-handoff", get(handlers::get_invite_handoff))
+        .route("/api/servers/{server_id}/transfer-ownership", post(handlers::transfer_server_ownership))
         .route("/api/servers/{server_id}/keys", get(handlers::get_server_keys).post(handlers::upload_server_key))
         .route("/api/servers/{server_id}/keys/rotate", post(handlers::rotate_server_keys))
         .route("/api/servers/{server_id}/settings", patch(handlers::set_joins_disabled))
@@ -1829,6 +1864,8 @@ async fn main() {
         .route("/api/friends/requests/outgoing", get(handlers::list_outgoing_friend_requests))
         .route("/api/friends/requests/accept", post(handlers::accept_friend_request))
         .route("/api/friends/requests/decline", post(handlers::decline_friend_request))
+        // Take the wheel: a screen-share owner hands control of their machine
+        // to one friend. Permission state only — input events stay peer-to-peer.
         .route("/api/dm/conversations", get(handlers::list_dm_conversations))
         .route("/api/dm/{friend_user_id}", post(handlers::get_or_create_dm))
         .route("/api/dm/{dm_channel_id}/messages", get(handlers::list_dm_messages))
@@ -2201,7 +2238,7 @@ mod static_path_tests {
     }
 
     #[test]
-    fn hybrid_login_key_set_selects_the_right_verification_path() {
+    fn hybrid_login_key_set_is_the_only_accepted_form() {
         use base64::Engine as _;
         use ed25519_dalek::{Signer, SigningKey};
 
@@ -2211,16 +2248,16 @@ mod static_path_tests {
         let message = crate::login_signing_message("alice", "fixture-nonce");
         let ed_sig_b64 = b64.encode(signing.sign(message.as_bytes()).to_bytes());
 
-        // Legacy account: bare base64 Ed25519 key, single signature accepted.
-        assert!(crate::verify_login_signature(
+        // A bare base64 Ed25519 key is not a login key any more: it does not
+        // parse, and the single-signature form is refused.
+        assert!(crate::decode_login_key_set(&ed_pub_b64).is_none());
+        assert!(!crate::verify_login_signature(
             &ed_pub_b64,
             "alice",
             "fixture-nonce",
             &ed_sig_b64,
             None
         ));
-        let legacy = crate::decode_login_key_set(&ed_pub_b64).expect("legacy key decodes");
-        assert!(legacy.ml_dsa_65.is_none());
 
         // v2 blob carrying the fixture ML-DSA-65 half. The fixture message is
         // byte-identical to what verify_login_signature builds.
@@ -2235,7 +2272,10 @@ mod static_path_tests {
             "ml_dsa_65": pq_pub_b64,
         })
         .to_string();
-        assert!(crate::decode_login_key_set(&v2).unwrap().ml_dsa_65.is_some());
+        assert_eq!(
+            crate::decode_login_key_set(&v2).unwrap().ml_dsa_65.len(),
+            crate::ML_DSA_65_PUBLIC_KEY_BYTES
+        );
 
         // Both halves valid → accepted.
         assert!(crate::verify_login_signature(

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -32,7 +33,7 @@ async function registerUser(page: any, username: string) {
 async function createServerWithKey(page: any, token: string, ownerId: string, inviteCode: string) {
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}` },
-        data: { name: 'OfflineTest', invite_code: inviteCode },
+        data: { name: 'OfflineTest', invite_code_token: codeToken(inviteCode)},
     });
     const server = await res.json();
 
@@ -123,7 +124,7 @@ test.describe('Offline Key Provisioning Scenarios', () => {
         // Join via API
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${kickedBody.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 
@@ -219,7 +220,7 @@ test.describe('Offline Key Provisioning Scenarios', () => {
         const newMemberBody = await registerUser(page2, newMemberName);
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${newMemberBody.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

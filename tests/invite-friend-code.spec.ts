@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -44,7 +45,7 @@ test.describe('Invite & Friend Code Integration', () => {
                 'Authorization': `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { friend_code: body1.friendCode },
+            data: { friend_code_token: codeToken(body1.friendCode)},
         });
         expect(frRes.ok()).toBeTruthy();
         const frData = await frRes.json();
@@ -132,7 +133,7 @@ test.describe('Invite & Friend Code Integration', () => {
             },
             data: {
                 name: 'TestServer',
-                invite_code: inviteCode,
+                invite_code_token: codeToken(inviteCode),
             },
         });
         expect(createRes.ok()).toBeTruthy();
@@ -146,7 +147,7 @@ test.describe('Invite & Friend Code Integration', () => {
                 'Authorization': `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
 
         // If this fails, log the error for debugging
@@ -187,7 +188,7 @@ test.describe('Invite & Friend Code Integration', () => {
             },
             data: {
                 name: 'SecureServer',
-                invite_code: 'REALCODE999',
+                invite_code_token: codeToken('REALCODE' + ts.toString(36).toUpperCase()),
             },
         });
         expect(createRes.ok()).toBeTruthy();
@@ -198,7 +199,7 @@ test.describe('Invite & Friend Code Integration', () => {
                 'Authorization': `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { code: 'WRONGCODE123' },
+            data: { code_token: codeToken('WRONGCODE' + ts.toString(36).toUpperCase()) },
         });
         expect(joinRes.ok()).toBeFalsy();
 
@@ -208,7 +209,7 @@ test.describe('Invite & Friend Code Integration', () => {
                 'Authorization': `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { code: 'REALCODE999' },
+            data: { code_token: codeToken('REALCODE' + ts.toString(36).toUpperCase()) },
         });
         expect(joinOk.ok()).toBeTruthy();
 
@@ -231,7 +232,7 @@ test.describe('Invite & Friend Code Integration', () => {
                 'Authorization': `Bearer ${body2.token}`,
                 'Content-Type': 'application/json',
             },
-            data: { friend_code: 'NONEXISTENT12345' },
+            data: { friend_code_token: codeToken('NONEXISTENT12345')},
         });
 
         // Should be rejected
@@ -261,7 +262,7 @@ test.describe('Invite & Friend Code Integration', () => {
         // 1) Friend connection: send and accept
         const frRes = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: body2.friendCode },
+            data: { friend_code_token: codeToken(body2.friendCode)},
         });
         expect(frRes.ok()).toBeTruthy();
 
@@ -280,14 +281,14 @@ test.describe('Invite & Friend Code Integration', () => {
         const inviteCode = 'E2ETEST' + ts;
         const createRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { name: 'E2EServer', invite_code: inviteCode },
+            data: { name: 'E2EServer', invite_code_token: codeToken(inviteCode)},
         });
         expect(createRes.ok()).toBeTruthy();
         const serverData = await createRes.json();
 
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
         const joinData = await joinRes.json();
@@ -302,5 +303,112 @@ test.describe('Invite & Friend Code Integration', () => {
 
         await page2.close();
         await ctx2.close();
+    });
+
+    // The test above proves the API pair; this one proves the thing a user
+    // actually does. Two accounts are registered through the form, the friend
+    // request is typed in from the code the page displays, and the server is
+    // shared by reading the invite code off the invite dialog — no request()
+    // calls, no direct database access.
+    test('ui: two accounts register, become friends and share a server', async ({ browser }) => {
+        test.setTimeout(180000);
+        const ts = Date.now();
+        const alice = 'uialice_' + ts;
+        const bob = 'uibob_' + ts;
+        const serverName = 'UI server ' + ts;
+
+        // A page-level dialog (alert/confirm) means something failed: the app
+        // reports exactly the errors this test exists to rule out that way.
+        const dialogs: string[] = [];
+
+        async function registerThroughForm(username: string) {
+            const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'block' });
+            const page = await context.newPage();
+            page.on('dialog', (d) => { dialogs.push(d.message()); d.dismiss().catch(() => {}); });
+            await page.goto(`${BASE}/login.html`);
+            await page.waitForSelector('#show-register');
+            await page.click('#show-register');
+            await page.fill('#register-username', username);
+            await page.fill('#register-password', 'password123');
+            await page.fill('#register-confirm-password', 'password123');
+            await page.click('#register-form button[type="submit"]');
+            await page.waitForURL('**/index.html', { timeout: 30000 });
+            // Boot shows the create-or-join choice for an account with no
+            // servers, and that dialog covers the rail.
+            await page.waitForSelector('#dm-strip-btn', { state: 'visible', timeout: 30000 });
+            await page.waitForTimeout(2000);
+            const choiceCancel = page.locator('#cancel-server-choice');
+            if (await choiceCancel.isVisible().catch(() => false)) await choiceCancel.click();
+            // The DM sidebar owns the friend-code panel and the Add Friend button.
+            await page.click('#dm-strip-btn');
+            await page.waitForSelector('#add-friend-btn', { state: 'visible', timeout: 30000 });
+            await page.waitForTimeout(1000);
+            return { context, page };
+        }
+
+        const a = await registerThroughForm(alice);
+        const b = await registerThroughForm(bob);
+
+        // --- Alice's friend code, read off the page -------------------------
+        await a.page.click('#dm-strip-btn');
+        await a.page.waitForFunction(() => {
+            const el = document.getElementById('my-friend-code');
+            return !!(el && el.dataset.value);
+        }, undefined, { timeout: 20000 });
+        await a.page.click('#toggle-friend-code-btn');
+        const aliceCode = (await a.page.locator('#my-friend-code').textContent() || '').trim();
+        expect(aliceCode).toMatch(/^[A-Z0-9]{16}$/);
+
+        // --- Bob sends a friend request by typing that code -----------------
+        await b.page.click('#dm-strip-btn');
+        await b.page.click('#add-friend-btn');
+        await b.page.waitForSelector('#add-friend-modal', { state: 'visible' });
+        await b.page.fill('#friend-code-input', aliceCode);
+        await b.page.click('#confirm-add-friend');
+        await expect(b.page.locator('#add-friend-modal')).toBeHidden({ timeout: 20000 });
+        await expect(b.page.locator('#add-friend-error')).toBeHidden();
+
+        // --- Alice sees the request and accepts it --------------------------
+        await a.page.click('#friend-requests-btn');
+        const requestRow = a.page.locator('#friend-requests-list .friend-request-item', { hasText: bob });
+        await expect(requestRow).toBeVisible({ timeout: 20000 });
+        await requestRow.locator('.btn-accept').click();
+        await expect(a.page.locator('#friend-requests-list')).toContainText('No incoming friend requests', { timeout: 20000 });
+        await a.page.click('#close-friend-requests');
+
+        // The friendship exists on Bob's side too.
+        await b.page.click('#dm-strip-btn');
+        await expect(b.page.locator('#channel-list')).toContainText(alice, { timeout: 20000 });
+
+        // --- Alice creates a server and reads its invite code ---------------
+        await a.page.click('#add-server-btn');
+        await a.page.click('#choice-create-server');
+        await a.page.waitForSelector('#create-server-modal', { state: 'visible' });
+        await a.page.fill('#new-server-name', serverName);
+        await a.page.click('#confirm-create-server');
+        const serverIcon = a.page.locator(`#server-list .server-icon[title="${serverName}"]`);
+        await expect(serverIcon).toBeVisible({ timeout: 30000 });
+        await serverIcon.click();
+        await a.page.waitForSelector('#invite-btn', { state: 'visible', timeout: 20000 });
+        await a.page.click('#invite-btn');
+        await a.page.waitForSelector('#invite-code-display', { state: 'visible', timeout: 20000 });
+        await a.page.click('#toggle-invite-btn');
+        const inviteCode = (await a.page.locator('#invite-code-display').textContent() || '').trim();
+        expect(inviteCode).toMatch(/^[A-Z0-9]{16}$/);
+
+        // --- Bob joins with that code ---------------------------------------
+        await b.page.click('#add-server-btn');
+        await b.page.click('#choice-join-server');
+        await b.page.waitForSelector('#join-server-modal', { state: 'visible' });
+        await b.page.fill('#invite-code-input', inviteCode);
+        await b.page.click('#confirm-join-server');
+        // The name only renders once the owner's key arrives, so this waits for
+        // the whole join path, not just the rail entry.
+        await expect(b.page.locator(`#server-list .server-icon[title="${serverName}"]`)).toBeVisible({ timeout: 40000 });
+
+        expect(dialogs).toEqual([]);
+
+        await a.context.close();
+        await b.context.close();
     });
 });

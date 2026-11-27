@@ -105,6 +105,17 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
             const body = await r.json();
             expect(Array.isArray(body.columns), `columns for ${t}`).toBe(true);
         }
+        // The users list still builds after the plaintext
+        // friend_requests_disabled column was dropped: the flag is derived from
+        // the HMAC hash, and every row reports a boolean.
+        const usersList = await request.get(`${ALT}/api/admin/users`, {
+            headers: { Authorization: 'Bearer ' + token },
+        });
+        expect(usersList.status(), 'admin users list').toBe(200);
+        const users = await usersList.json();
+        expect(Array.isArray(users)).toBe(true);
+        for (const u of users) expect(typeof u.friend_requests_disabled).toBe('boolean');
+
         // Unknown table → 400.
         const bad = await request.get(`${ALT}/api/admin/table/nope_missing_table`, {
             headers: { Authorization: 'Bearer ' + token },
@@ -342,7 +353,7 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
         expect((afterBad.find((t: any) => t.name === 'users') || {}).count || 0, 'still intact after bad dry run').toBe(usersBefore);
     });
 
-    test('legacy v1 (SHA-256 + AES-GCM) encrypted backups still import', async ({ page }) => {
+    test('a v1 (SHA-256 + AES-GCM) encrypted backup is refused', async ({ page }) => {
         test.setTimeout(180000);
         // Popups are in-page now (static/ui-dialog.js) and auto-accept under
         // automation; their text is read back from the dialog log instead of
@@ -350,8 +361,7 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
 
         await loginAdminPage(page);
 
-        // The no-password checkbox is the explicit way to export unencrypted:
-        // it hides the password fields and updates the hint.
+        // Export an unencrypted backup to re-wrap with the removed v1 scheme.
         const plainPath = path.join(__dirname, '..', 'test-results', 'admin-plain.dbpack');
         fs.mkdirSync(path.dirname(plainPath), { recursive: true });
         await page.click('#export-db-btn');
@@ -368,21 +378,7 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
         const plain = fs.readFileSync(plainPath);
         expect(plain[0], 'unencrypted export magic 0x00').toBe(0x00);
 
-        // Importing a 0x00 file goes straight through with no password prompt.
-        const [plainChooser] = await Promise.all([
-            page.waitForEvent('filechooser'),
-            page.click('#import-db-btn'),
-        ]);
-        await plainChooser.setFiles(plainPath);
-        await page.waitForSelector('#import-confirm-modal', { state: 'visible', timeout: 10000 });
-        await page.click('#continue-import-confirm');
-        await expect(page.locator('#import-db-password-modal')).toBeHidden({ timeout: 5000 });
-        await expect.poll(async () => (await dialogMessages(page)).join('|'), { timeout: 20000 }).toContain('imported successfully');
-
-        // The import reloaded the page and cleared the session — log back in.
-        await loginAdminPage(page);
-
-        // Re-wrap with the legacy v1 scheme (SHA-256-derived AES-GCM).
+        // Re-wrap with the removed v1 scheme (SHA-256-derived AES-GCM).
         const v1B64 = await page.evaluate(async (dbB64) => {
             const db = Uint8Array.from(atob(dbB64), (c) => c.charCodeAt(0)).slice(1);
             const saltBytes = crypto.getRandomValues(new Uint8Array(16));
@@ -408,7 +404,9 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
         fs.writeFileSync(v1Path, Buffer.from(v1B64, 'base64'));
         expect(fs.readFileSync(v1Path)[0]).toBe(0x01);
 
-        // Import it with the legacy password → success.
+        // A 0x01 file (or any unknown magic) is not a backup this build reads:
+        // the import stops at the picker, asks for no password and leaves the
+        // admin session and the DB untouched.
         const [chooser] = await Promise.all([
             page.waitForEvent('filechooser'),
             page.click('#import-db-btn'),
@@ -416,10 +414,11 @@ test.describe('Admin backup encryption + raw tables (isolated server)', () => {
         await chooser.setFiles(v1Path);
         await page.waitForSelector('#import-confirm-modal', { state: 'visible', timeout: 10000 });
         await page.click('#continue-import-confirm');
-        await page.waitForSelector('#import-db-password-modal', { state: 'visible', timeout: 10000 });
-        await page.fill('#import-password-input', 'legacy-pass');
-        await page.click('#confirm-import-db');
-        await expect.poll(async () => (await dialogMessages(page)).join('|'), { timeout: 30000 }).toContain('imported successfully');
+        await expect.poll(async () => (await dialogMessages(page)).join('|'), { timeout: 10000 })
+            .toContain('Unsupported or corrupted backup file');
+        await expect(page.locator('#import-db-password-modal')).toBeHidden({ timeout: 5000 });
+        await expect(page.locator('#import-confirm-modal')).toBeHidden({ timeout: 5000 });
+        expect(await page.evaluate(() => sessionStorage.getItem('admin_auth'))).toBe('true');
     });
 
     test('“Validate before importing” dry-runs then imports the same backup in one flow', async ({ page, request }) => {

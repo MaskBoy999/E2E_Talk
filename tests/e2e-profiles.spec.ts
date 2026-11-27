@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -146,7 +147,7 @@ test('friend DM shows display name and profile updates', async ({ browser }) => 
     // Friend them via API
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${user1.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: await page2.evaluate(() => localStorage.getItem('e2e_friend_code')) },
+        data: { friend_code_token: codeToken(await page2.evaluate(() => localStorage.getItem('e2e_friend_code')))},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -199,13 +200,9 @@ test('server channel shows display name and profile updates', async ({ browser }
 
     // User1 creates server
     const inviteCode = generateCode(8);
-    const inviteCodeHash = await page1.evaluate((code: string) => {
-        const hmacKey = localStorage.getItem('e2e_hmac_key');
-        return hmacKey ? E2ECrypto.hmacHex(hmacKey, code) : E2ECrypto.sha256Hex(code);
-    }, inviteCode);
     const srv = await page1.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${user1.token}`, 'Content-Type': 'application/json' },
-        data: { name: 'TestSrv', invite_code: inviteCode },
+        data: { name: 'TestSrv', invite_code_token: codeToken(inviteCode)},
     });
     expect(srv.ok()).toBeTruthy();
     const server = await srv.json();
@@ -234,7 +231,7 @@ test('server channel shows display name and profile updates', async ({ browser }
     // User2 joins server
     await page2.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${user2.token}`, 'Content-Type': 'application/json' },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
 
     // Wait for owner (page1) to rotate the server key after member_joined

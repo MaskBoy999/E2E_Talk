@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -98,7 +99,7 @@ test.describe('Profile Modal Features', () => {
         const inviteCode = generateCode(8);
         const srvRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: `ProfileSrv_${ts}`, invite_code: inviteCode },
+            data: { name: `ProfileSrv_${ts}`, invite_code_token: codeToken(inviteCode)},
         });
         const server = await srvRes.json();
 
@@ -126,7 +127,7 @@ test.describe('Profile Modal Features', () => {
         // User2 joins
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
 
         // Upload key for user2

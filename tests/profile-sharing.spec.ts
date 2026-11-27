@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -26,7 +27,7 @@ test.describe('Profile Sharing', () => {
         expect(code2).toBeTruthy();
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: code2 },
+            data: { friend_code_token: codeToken(code2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -137,7 +138,7 @@ test.describe('Profile Sharing', () => {
         const code = 'SRV' + uid.slice(-8).toUpperCase();
         const res = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: code, encrypted_name: crypto.encName, name_nonce: crypto.nameNonce,
+            data: { invite_code_token: codeToken(code), encrypted_name: crypto.encName, name_nonce: crypto.nameNonce,
                 channel_encrypted_name: crypto.encCh, channel_name_nonce: crypto.chNonce },
         });
         expect(res.ok()).toBeTruthy();
@@ -385,7 +386,7 @@ test.describe('Profile Sharing', () => {
         console.log('SV1: trying to join with code=' + srv.inviteCode);
         const joinRes = await p2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${b2.token}`, 'Content-Type': 'application/json' },
-            data: { code: srv.inviteCode },
+            data: { code_token: codeToken(srv.inviteCode) },
         });
         console.log('SV1 join status:', joinRes.status(), joinRes.statusText());
         if (!joinRes.ok()) {
@@ -424,7 +425,7 @@ test.describe('Profile Sharing', () => {
 
         const joinRes = await p2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${b2.token}`, 'Content-Type': 'application/json' },
-            data: { code: srv.inviteCode },
+            data: { code_token: codeToken(srv.inviteCode) },
         });
         if (!joinRes.ok()) {
             console.log('SV2 join failed:', await joinRes.text());
@@ -473,7 +474,7 @@ test.describe('Profile Sharing', () => {
 
         const joinRes = await p2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${b2.token}`, 'Content-Type': 'application/json' },
-            data: { code: srv.inviteCode },
+            data: { code_token: codeToken(srv.inviteCode) },
         });
         if (!joinRes.ok()) {
             console.log('SV3 join failed:', await joinRes.text());

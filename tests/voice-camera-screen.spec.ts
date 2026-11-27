@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -95,7 +96,7 @@ test.describe('voice camera + screen share (side-by-side tiles, fullscreen wirin
         const code = Array.from({ length: 16 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
         await page.request.post(`${BASE}/api/servers/${srv.serverId}/invite`, {
             headers: { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: code },
+            data: { invite_code_token: codeToken(code)},
         });
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },

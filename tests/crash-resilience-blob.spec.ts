@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import type { Page, BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -61,8 +62,9 @@ test.describe('Crash-resilient blob saves', () => {
         });
         expect(hasServerKey).toBe(true);
 
-        // Verify invite code exists
-        const hasInvite = await page1.evaluate(() => {
+        // The invite code is server-side state (owner-password encrypted), not
+        // a local key: it must NOT be on the device any more.
+        const hasLocalInvite = await page1.evaluate(() => {
             const keys: string[] = [];
             for (let i = 0; i < localStorage.length; i++) {
                 const k = localStorage.key(i);
@@ -70,7 +72,7 @@ test.describe('Crash-resilient blob saves', () => {
             }
             return keys.length > 0;
         });
-        expect(hasInvite).toBe(true);
+        expect(hasLocalInvite).toBe(false);
 
         // CRASH: destroy the context (no beforeunload/pagehide fires)
         await ctx1.close();
@@ -91,16 +93,14 @@ test.describe('Crash-resilient blob saves', () => {
         });
         expect(restoredServerKey).toBe(true);
 
-        // Verify invite code is restored
-        const restoredInvite = await page2.evaluate(() => {
-            const keys: string[] = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith('e2e_invite_')) keys.push(k);
-            }
-            return keys.length > 0;
+        // The restored device can still unlock the invite code with its own
+        // password — read from the server, never from a local copy.
+        const restoredInvite = await page2.evaluate(async () => {
+            const sid = document.querySelector('.server-icon[data-id]:not(.add-server)')?.getAttribute('data-id') || '';
+            if (!sid) return null;
+            return await (window as any).fetchInviteCode(sid);
         });
-        expect(restoredInvite).toBe(true);
+        expect(restoredInvite).toBeTruthy();
 
         // Verify identity keys are restored
         const hasIdentity = await page2.evaluate(() => {
@@ -131,7 +131,7 @@ test.describe('Crash-resilient blob saves', () => {
         expect(fc2).toBeTruthy();
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

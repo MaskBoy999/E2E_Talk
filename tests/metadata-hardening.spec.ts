@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -34,7 +35,7 @@ async function createServerWithKey(page: any, token: string, userId: string, ser
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name: serverName, invite_code: inviteCode },
+        data: { name: serverName, invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
 
@@ -74,7 +75,7 @@ test.describe('Metadata Hardening', () => {
         const inviteCode = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}`, 'Content-Type': 'application/json' },
-            data: { name: 'OrderTest_' + ts, invite_code: inviteCode },
+            data: { name: 'OrderTest_' + ts, invite_code_token: codeToken(inviteCode)},
         });
         const server = await srv.json();
 
@@ -257,7 +258,7 @@ test.describe('Metadata Hardening', () => {
         const friendCodeB = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCodeB },
+            data: { friend_code_token: E2ECrypto.codeToken(friendCodeB)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -360,7 +361,7 @@ test.describe('Metadata Hardening', () => {
         const friendCodeB = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCodeB },
+            data: { friend_code_token: E2ECrypto.codeToken(friendCodeB)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

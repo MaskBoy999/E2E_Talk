@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execSync } from 'child_process';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const DB = 'server/e2e_chat.db';
@@ -52,7 +53,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: encName.encName.ciphertext,
             name_nonce: encName.encName.nonce,
             channel_encrypted_name: encName.encChName.ciphertext,
@@ -80,7 +81,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
 async function joinServerAndLoadKey(ownerPage: any, userPage: any, ownerToken: string, serverId: string, inviteCode: string, otherUserId: string) {
     const joinRes = await userPage.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${userPage.token}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     expect(joinRes.ok()).toBe(true);
     const otherPub = await userPage.evaluate(() => E2ECrypto.arrayBufferToBase64(E2ECrypto.getIdentityKeyPair().publicKey));

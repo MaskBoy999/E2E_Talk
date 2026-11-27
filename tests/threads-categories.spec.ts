@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 function unique(base: string): string {
@@ -145,15 +146,12 @@ test.describe('F4 · Channel Categories', () => {
         await registerAndSetup(page, ownerName);
         const { serverId } = await registerAndSetup(page, ownerName + '2');
 
-        // Get invite code from API
+        // Unlock the owner's invite code with the owner's password — the server
+        // keeps only the encrypted copy, so there is no plaintext to fetch.
         const inviteCode = await page.evaluate(async (sid) => {
-            const token = localStorage.getItem('auth_token');
-            const res = await fetch(`/api/servers/${sid}/invite`, {
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            const data = await res.json();
-            return data.invite_code || data.code || '';
+            return await (window as any).fetchInviteCode(sid);
         }, serverId);
+        expect(inviteCode).toBeTruthy();
 
         const memberPage = await page.context().newPage();
         await registerAndSetup(memberPage, memberName);
@@ -165,7 +163,7 @@ test.describe('F4 · Channel Categories', () => {
             await fetch('/api/invites/join', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ invite_code: code })
+                body: JSON.stringify({ invite_code_token: E2ECrypto.codeToken(code)})
             });
             // Try to create category
             const res = await fetch(`/api/servers/${sid}/categories`, {

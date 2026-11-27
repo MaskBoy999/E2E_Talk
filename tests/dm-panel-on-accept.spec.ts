@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -34,7 +35,7 @@ async function setupFriends(page: any, page2: any, body1: any, body2: any) {
     const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -84,14 +85,14 @@ async function createServerForView(page: any, token: string): Promise<{ serverId
         return {
             encrypted_name: encName.ciphertext,
             name_nonce: encName.nonce,
-            invite_code: inviteCode,
+            invite_code_token: E2ECrypto.codeToken(inviteCode),
             key: E2ECrypto.arrayBufferToBase64(symKey),
         };
     }, { inviteCode });
     const srv = await (await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: prep.encrypted_name,
             name_nonce: prep.name_nonce,
             channel_encrypted_name: prep.encrypted_name,
@@ -104,7 +105,7 @@ async function createServerForView(page: any, token: string): Promise<{ serverId
         E2ECrypto.saveServerKey(serverId, symKey);
         const identity = E2ECrypto.getIdentityKeyPair();
         const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-        const pubRes = await fetch('/api/identity/' + myId, {
+        const pubRes = await authFetch('/api/identity/' + myId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const pubData = await pubRes.json();

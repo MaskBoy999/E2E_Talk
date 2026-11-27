@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -53,14 +54,14 @@ test.describe('Voice channels & DM calls', () => {
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encCh.ciphertext,
                 channel_name_nonce: encCh.nonce,
-                invite_code: inviteCode,
+                invite_code_token: E2ECrypto.codeToken(inviteCode),
             };
         }, { serverId: 'pending', inviteCode });
 
         const srv = await (await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: inviteCode,
+                invite_code_token: codeToken(inviteCode),
                 encrypted_name: prep.encrypted_name,
                 name_nonce: prep.name_nonce,
                 channel_encrypted_name: prep.channel_encrypted_name,
@@ -74,7 +75,7 @@ test.describe('Voice channels & DM calls', () => {
             E2ECrypto.saveServerKey(serverId, symKey);
             const identity = E2ECrypto.getIdentityKeyPair();
             const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-            const pubRes = await fetch('/api/identity/' + myId, {
+            const pubRes = await authFetch('/api/identity/' + myId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();
@@ -115,7 +116,6 @@ test.describe('Voice channels & DM calls', () => {
         expect(ch.channel_type).toBe('voice');
         // Save the raw invite code for the owner (mirrors chat.js createServer)
         await page.evaluate(({ serverId, inviteCode }) => {
-            localStorage.setItem('e2e_invite_' + serverId, inviteCode);
         }, { serverId, inviteCode });
         return { serverId, voiceChannelId: ch.id, inviteCode };
     }
@@ -124,7 +124,7 @@ test.describe('Voice channels & DM calls', () => {
         // The server salts & hashes the raw code itself (mirrors chat.js's joinServer)
         const join = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${token2}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(join.ok()).toBeTruthy();
     }
@@ -184,7 +184,7 @@ test.describe('Voice channels & DM calls', () => {
         await page.evaluate(async ({ serverId, user2Id }) => {
             const identity = E2ECrypto.getIdentityKeyPair();
             const symKey = E2ECrypto.getServerKey(serverId);
-            const pubRes = await fetch('/api/identity/' + user2Id, {
+            const pubRes = await authFetch('/api/identity/' + user2Id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();
@@ -283,7 +283,7 @@ test.describe('Voice channels & DM calls', () => {
         await page.evaluate(async ({ serverId, user2Id }) => {
             const identity = E2ECrypto.getIdentityKeyPair();
             const symKey = E2ECrypto.getServerKey(serverId);
-            const pubRes = await fetch('/api/identity/' + user2Id, {
+            const pubRes = await authFetch('/api/identity/' + user2Id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();
@@ -357,7 +357,7 @@ test.describe('Voice channels & DM calls', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -464,7 +464,7 @@ test.describe('Voice channels & DM calls', () => {
         await page.evaluate(async ({ serverId, user2Id }) => {
             const identity = E2ECrypto.getIdentityKeyPair();
             const symKey = E2ECrypto.getServerKey(serverId);
-            const pubRes = await fetch('/api/identity/' + user2Id, {
+            const pubRes = await authFetch('/api/identity/' + user2Id, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const pubData = await pubRes.json();

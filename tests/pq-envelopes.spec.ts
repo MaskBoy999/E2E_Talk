@@ -245,7 +245,7 @@ test.describe('post-quantum hybrid envelopes', () => {
             const identity = E.getIdentityKeyPair();
             const myPq = E.getIdentityPqPublicKeyB64(identity.privateKey);
             const me = JSON.parse(localStorage.getItem('user') || '{}');
-            const res = await fetch('/api/identity/' + me.id);
+            const res = await authFetch('/api/identity/' + me.id);
             const data = await res.json();
             return { id: me.id, myPq, serverPq: data.identity_pq_public_key };
         });
@@ -371,7 +371,7 @@ test.describe('post-quantum hybrid envelopes', () => {
                 const E = (window as any).E2ECrypto;
                 await E.pqReady();
                 const identity = E.getIdentityKeyPair();
-                const res = await fetch('/api/identity/' + bobId);
+                const res = await authFetch('/api/identity/' + bobId);
                 const data = await res.json();
                 const recipientPub = new Uint8Array(E.base64ToArrayBuffer(data.identity_public_key));
                 const recipientPq = E.pqPublicKeyFromB64(data.identity_pq_public_key);
@@ -472,94 +472,29 @@ test.describe('hybrid login signatures (PQ Phase 2)', () => {
     });
 });
 
-// PQ Phase 3 — the migration sweep. Envelopes re-key themselves on the
-// heartbeat (publishIdentityPqKeyIfNeeded), but the login key had no such path:
-// `login` verified and never wrote, while the client only sent the ML-DSA
-// signature for accounts that were already hybrid. A v1 account therefore kept
-// recording Ed25519-only logins forever — the harvest-now-decrypt-later hole the
-// whole phase exists to close.
-test.describe('lazy login re-keying (PQ Phase 3)', () => {
-    test('a legacy Ed25519-only account upgrades to hybrid on its next login', async ({ page }) => {
-        const uname = 'pqrekey_' + Date.now();
+// PQ Phase 3 used to upgrade a bare Ed25519 account on its next login. That
+// acceptance path is gone: a bare key is not a login key any more, so the
+// account is refused until it is re-keyed out of band (pre-release, so no such
+// account exists outside this fixture).
+test.describe('bare Ed25519 login keys are refused (PQ Phase 3 removed)', () => {
+    test('a downgraded account cannot log in and the client offers no bundle', async ({ page }) => {
+        const uname = 'pqbare_' + Date.now();
         await registerUser(page, uname);
         const bare = await downgradeToBareLoginKey(page, uname);
 
-        expect(
-            (await storedLoginKey(page, uname)).charAt(0),
-            'the account starts out on a bare Ed25519 key',
-        ).not.toBe('{');
-
-        // A legacy key makes the client offer the derived v2 bundle.
         const built = await page.evaluate(async (u) => {
             const b = await (window as any).E2ECrypto.loginRequestBody(u, 'password123');
             return { body: b, offered: typeof b.login_public_key === 'string' };
         }, uname);
-        expect(
-            built.offered,
-            'the client must offer the hybrid bundle on a legacy login',
-        ).toBe(true);
+        expect(built.offered, 'the client never sends a login-time key bundle').toBe(false);
 
         const res = await page.request.post(BASE + '/api/login', {
             headers: { 'Content-Type': 'application/json' },
             data: built.body,
         });
-        expect(res.status(), 'the legacy login still succeeds').toBe(200);
+        expect(res.status(), 'a bare Ed25519 key cannot authenticate').toBe(401);
 
-        // …and it is re-keyed: v2 with the same Ed25519 half and a real PQ half.
-        const after = JSON.parse(await storedLoginKey(page, uname));
-        expect(after.v).toBe(2);
-        expect(after.ed25519, 'the Ed25519 half is unchanged').toBe(bare);
-        expect(after.ml_dsa_65, 'the ML-DSA-65 half is now present').toBeTruthy();
-
-        // From here on the account is held to the hybrid rule: an Ed25519-only
-        // login is refused, exactly like an account registered after Phase 2.
-        const edOnly = await page.evaluate(async (u) => {
-            const E = (window as any).E2ECrypto;
-            const p = await (await fetch('/api/auth-params/' + encodeURIComponent(u))).json();
-            const hk = E.decryptWithPassword(
-                p.encrypted_hash_key, 'password123', p.hash_key_salt, p.hash_key_nonce,
-            );
-            const bytes = new Uint8Array(E.base64ToArrayBuffer(hk));
-            return {
-                username: u,
-                login_nonce: p.login_nonce,
-                login_signature: E.signLoginChallenge(bytes, 'password123', u, p.login_nonce),
-            };
-        }, uname);
-        const refused = await page.request.post(BASE + '/api/login', {
-            headers: { 'Content-Type': 'application/json' },
-            data: edOnly,
-        });
-        expect(refused.status(), 'the re-keyed account refuses Ed25519-only').toBe(401);
-    });
-
-    // The sweep must not double as a key-swap primitive: an attacker who captures
-    // a login request cannot attach a bundle of their own and steal the account.
-    test('a bundle with a different Ed25519 half is ignored', async ({ page }) => {
-        const uname = 'pqswap_' + Date.now();
-        await registerUser(page, uname);
-        const bare = await downgradeToBareLoginKey(page, uname);
-
-        const forgedEd25519 = Buffer.alloc(32, 9).toString('base64');
-        const built = await page.evaluate(async ({ u, forgedEd25519 }) => {
-            const E = (window as any).E2ECrypto;
-            const b = await E.loginRequestBody(u, 'password123');
-            b.login_public_key = JSON.stringify({
-                v: 2,
-                ed25519: forgedEd25519,
-                ml_dsa_65: E.arrayBufferToBase64(new Uint8Array(1952)),
-            });
-            return b;
-        }, { u: uname, forgedEd25519 });
-
-        const res = await page.request.post(BASE + '/api/login', {
-            headers: { 'Content-Type': 'application/json' },
-            data: built,
-        });
-        expect(res.status(), 'the real signature still logs in').toBe(200);
-        expect(
-            await storedLoginKey(page, uname),
-            'the stored key must stay on the verified Ed25519 half',
-        ).toBe(bare);
+        // The refused login did not rewrite the stored key either.
+        expect(await storedLoginKey(page, uname)).toBe(bare);
     });
 });

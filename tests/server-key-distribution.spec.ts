@@ -48,7 +48,7 @@ async function createServer(page: Page, name: string): Promise<{ serverId: strin
     await page.waitForTimeout(2000);
     const serverId = await page.evaluate(() =>
         document.querySelector('.server-icon[data-id]:not(.add-server)')?.getAttribute('data-id') || '');
-    const invite = await page.evaluate((sid) => localStorage.getItem('e2e_invite_' + sid) || '', serverId);
+    const invite = await page.evaluate((sid) => (window as any).fetchInviteCode(sid) || '', serverId);
     expect(serverId).toBeTruthy();
     expect(invite).toBeTruthy();
     return { serverId, invite };

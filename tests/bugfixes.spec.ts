@@ -376,7 +376,7 @@ test.describe('Bug Fixes', () => {
 
         // Get the invite code from localStorage (stored during server creation)
         const inviteCode = await page.evaluate((sid: string) => {
-            return localStorage.getItem('e2e_invite_' + sid) || '';
+            return (window as any).fetchInviteCode(sid) || '';
         }, serverId);
         expect(inviteCode).toBeTruthy();
 

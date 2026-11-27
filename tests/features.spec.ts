@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -78,7 +79,7 @@ async function becomeFriends(page1: any, page2: any, token1: string, token2: str
     expect(friendCode2).toBeTruthy();
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: friendCode2 },
+        data: { friend_code_token: codeToken(friendCode2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -98,7 +99,7 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name: serverName, invite_code: inviteCode },
+        data: { name: serverName, invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }) => {
@@ -125,7 +126,7 @@ async function joinServerAndGetKey(pageOwner: any, pageJoiner: any, serverId: st
     const joinerToken = await pageJoiner.evaluate(() => localStorage.getItem('token'));
     await pageJoiner.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${joinerToken}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     await pageOwner.evaluate(async ({ serverId, joinerPubKey, joinerUserId }) => {
         const serverKey = E2ECrypto.getServerKey(serverId);

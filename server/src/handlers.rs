@@ -255,6 +255,14 @@ static SEARCH_IP_RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimi
     attempts: Mutex::new(HashMap::new()),
 });
 
+/// Per-IP throttle for the public identity-key lookup. Loose on purpose (the
+/// client resolves keys while rendering), but it removes the "unlimited bulk
+/// harvesting and account enumeration" property from an unauthenticated
+/// endpoint. Env-overridable for test suites: set IDENTITY_IP_MAX=0 to disable.
+static IDENTITY_IP_RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter {
+    attempts: Mutex::new(HashMap::new()),
+});
+
 static FRIEND_REQUEST_IP_RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter {
     attempts: Mutex::new(HashMap::new()),
 });
@@ -433,69 +441,54 @@ fn remove_admin_token(token: &str) {
     }
 }
 
-pub(crate) fn extract_user(headers: &HeaderMap, state: &AppState) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    // Prefer the Authorization: Bearer header over the HttpOnly cookie.
-    // A stale/expired HttpOnly cookie from a previous login session can
-    // persist even after logout (JS can't clear HttpOnly cookies). By
-    // preferring the Bearer header (which is bound to the current user
-    // session), we avoid accidentally authenticating as the old user.
-    let token = headers
+pub(crate) fn extract_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    extract_claims(headers, state).map(|claims| claims.sub)
+}
+
+/// `Authorization: Bearer <token>`, when the request carries one. Sign-out
+/// revokes only this form: the login page's housekeeping call has no header and
+/// must never kill a live session that merely left a cookie behind.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()))
-        .or_else(|| {
-            // Fall back to HttpOnly cookie (legacy support)
+}
+
+/// The one way a session token is read off a request: the `Authorization:
+/// Bearer` header first (it is bound to the session the page is currently
+/// using), then the HttpOnly `__Host-e2e_token` cookie the browser attaches by
+/// itself. A stale cookie can outlive logout, which is why the header wins.
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    bearer_token(headers).or_else(|| {
             headers
                 .get("cookie")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|cookie_str| {
-                    cookie_str.split(';')
-                        .find_map(|part| {
-                            let trimmed = part.trim();
-                            trimmed
-                                .strip_prefix("__Host-e2e_token=")
-                                .or_else(|| trimmed.strip_prefix("token="))
-                                .map(|v| v.to_string())
-                        })
+                    cookie_str.split(';').find_map(|part| {
+                        part.trim()
+                            .strip_prefix("__Host-e2e_token=")
+                            .map(|v| v.to_string())
+                    })
                 })
         })
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Missing authorization"})),
-            )
-        })?;
+}
 
-    let claims = auth::validate_token(&token, &state.config.jwt_secret).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Invalid token"})),
-        )
-    })?;
-
-    // Server-side session check: a force-kicked (revoked) session is rejected
-    // on the very next authenticated request, even though its JWT is still
-    // cryptographically valid. Tokens without a sid (pre-migration) are also
-    // rejected so the user re-logs in through the new flow exactly once.
-    if claims.sid.is_empty()
-        || state
-            .db
-            .auth_session_valid(&claims.sid)
-            .map_err(|_| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({"error": "Session check failed"})),
-                )
-            })?
-            != true
-    {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Session revoked — please sign in again"})),
-        ));
-    }
-
-    Ok(claims.sub)
+/// Evict the session cookie. `__Host-e2e_token` is the only cookie this server
+/// ever sets; the `__Host-` prefix is only honoured with `Secure; Path=/`, so
+/// the deletion must carry exactly those attributes or the cookie survives.
+fn clear_session_cookie_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_static(
+            "__Host-e2e_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+        ),
+    );
+    headers
 }
 
 pub async fn logout(
@@ -512,16 +505,9 @@ pub async fn logout(
     // static/auth.js.
     let cookie_only = params.get("cookie_only").map(|v| v == "1").unwrap_or(false);
 
-    // Validate the token if present (optional)
-    let _ = extract_user(&headers, &state);
-
     // Revoke this device's server-side session so a stolen token can't be
     // replayed after sign-out (and the Devices panel stops listing it).
-    let auth_token: Option<String> = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()));
-    if let Some(token) = auth_token {
+    if let Some(token) = bearer_token(&headers) {
         if let Ok(claims) = auth::validate_token(&token, &state.config.jwt_secret) {
             if !claims.sid.is_empty() {
                 let _ = state.db.revoke_auth_session(&claims.sid, &claims.sub);
@@ -529,18 +515,7 @@ pub async fn logout(
         }
     }
 
-    // Clear all known cookies by overwriting with blank expired values
-    let mut resp_headers = HeaderMap::new();
-    // Includes both the current `__Host-` cookie and the legacy `token` name so
-    // a pre-rename cookie can never survive a sign-out.
-    for cookie_name in &["__Host-e2e_token", "token", "session", "connect.sid", "xsrf-token"] {
-        resp_headers.append(
-            "set-cookie",
-            HeaderValue::from_str(
-                &format!("{}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
-            ).unwrap(),
-        );
-    }
+    let mut resp_headers = clear_session_cookie_headers();
     // Belt-and-braces for the client's own wipe: a sign-out evicts cookies,
     // cached responses and origin storage even if the page's JS never got to
     // run its cleanup (closed tab, crashed renderer). The client stores the
@@ -560,15 +535,7 @@ pub async fn logout(
 pub async fn logout_get(
     State(_state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let mut resp_headers = HeaderMap::new();
-    for cookie_name in &["__Host-e2e_token", "token", "session", "connect.sid", "xsrf-token"] {
-        resp_headers.append(
-            "set-cookie",
-            HeaderValue::from_str(
-                &format!("{}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
-            ).unwrap(),
-        );
-    }
+    let mut resp_headers = clear_session_cookie_headers();
     resp_headers.insert(
         "clear-site-data",
         HeaderValue::from_static("\"cache\", \"cookies\", \"storage\""),
@@ -803,28 +770,13 @@ async fn live_kick_other_devices(state: &Arc<AppState>, user_id: &str, keep_sid:
     }
 }
 
-/// Validate the Bearer token and return its claims (sid included). Reuses the
-/// same session-revocation enforcement as extract_user.
+/// Validate the request's session token and return its claims (sid included).
+/// The single token check every authenticated handler goes through.
 fn extract_claims(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<auth::Claims, (StatusCode, Json<serde_json::Value>)> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()))
-        .or_else(|| {
-            headers
-                .get("cookie")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|cookie_str| {
-                    cookie_str.split(';').find_map(|part| {
-                        let trimmed = part.trim();
-                        trimmed.strip_prefix("token=").map(|v| v.to_string())
-                    })
-                })
-        })
-        .ok_or_else(|| {
+    let token = session_token(headers).ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({"error": "Missing authorization"})),
@@ -839,7 +791,7 @@ fn extract_claims(
     })?;
 
     if claims.sid.is_empty()
-        || state
+        || !state
             .db
             .auth_session_valid(&claims.sid)
             .map_err(|_| {
@@ -848,7 +800,6 @@ fn extract_claims(
                     Json(serde_json::json!({"error": "Session check failed"})),
                 )
             })?
-            != true
     {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -923,7 +874,10 @@ pub struct RegisterRequest {
     /// can publish later via POST /api/identity/pq-key.
     #[serde(default)]
     pub identity_pq_public_key: Option<String>,
-    pub friend_code: Option<String>,
+    /// Deterministic lookup token for the client's friend code (the plaintext
+    /// code never travels). 64 hex chars.
+    #[serde(default)]
+    pub friend_code_token: Option<String>,
     pub encrypted_friend_code: Option<String>,
     pub friend_code_salt: Option<String>,
     pub friend_code_nonce: Option<String>,
@@ -961,17 +915,9 @@ pub struct LoginRequest {
     #[serde(default)]
     pub login_signature: Option<String>,
     // PQ Phase 2 — ML-DSA-65 signature over the same nonce-bound message.
-    // Required when the stored key set is hybrid (v2); ignored for legacy
-    // Ed25519-only accounts.
+    // Required for every account: the stored login key set is hybrid only.
     #[serde(default)]
     pub login_pq_signature: Option<String>,
-    // PQ Phase 3 — lazy re-key. A pre-hybrid account's client sends the v2
-    // bundle it derives from the same (hash_key, password) alongside its
-    // Ed25519 proof, so a legacy account upgrades on its next login instead of
-    // recording Ed25519-only logins forever. Stored only after that proof is
-    // verified against the OLD key; carrying it grants nothing by itself.
-    #[serde(default)]
-    pub login_public_key: Option<String>,
     // Optional custom session lifetime in seconds (Settings → Security, max 30 days).
     #[serde(default)]
     pub duration_seconds: Option<u64>,
@@ -1102,16 +1048,11 @@ pub async fn register(
 
     // F3/PQ — the replay-resistant login key is required, and since the hybrid
     // rollout a NEW registration must carry both halves (Ed25519 + ML-DSA-65).
-    // There is no credential fallback, so an account without one could never
-    // sign in; a malformed or Ed25519-only key would leave a new account on the
-    // weaker path forever.
+    // There is no credential fallback, so a malformed key would leave the new
+    // account unable to sign in at all; refuse it up front.
     let login_public_key = match req.login_public_key.as_deref().map(str::trim) {
-        Some(pk)
-            if !pk.is_empty()
-                && crate::decode_login_key_set(pk).map_or(false, |s| s.ml_dsa_65.is_some()) =>
-        {
-            pk.to_string()
-        }
+        // `decode_login_key_set` already rejects empty and non-hybrid values.
+        Some(pk) if crate::decode_login_key_set(pk).is_some() => pk.to_string(),
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1180,24 +1121,35 @@ pub async fn register(
         }
     }
 
-    // Compute salted friend code hash if raw friend code provided
-    let (friend_code_hash, friend_code_hash_salt) = if let Some(fc) = &req.friend_code {
-        use rand::Rng;
-        let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-        let code_upper = fc.trim().to_uppercase();
-        // Friend-code hashing stays on the master key (never published).
-        let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
-        (Some(hash), Some(salt))
-    } else {
-        (None, None)
+    // The client sends only the friend-code token. Storing the token is the
+    // whole index; the password-encrypted code itself is the recoverable copy.
+    let (friend_bucket, friend_token) = match req.friend_code_token.as_deref() {
+        Some(raw) => match code_token_parts(raw) {
+            Some(pair) => (Some(pair.0), Some(pair.1)),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "friend_code_token must be 64 hex characters"})),
+                )
+                    .into_response();
+            }
+        },
+        None => (None, None),
     };
 
-    let user = match state.db.create_user(&req.username, &password_hash, identity_key_bytes.as_deref(), identity_pq_bytes.as_deref(), friend_code_hash.as_deref(), friend_code_hash_salt.as_deref(), req.encrypted_friend_code.as_deref(), req.friend_code_salt.as_deref(), req.friend_code_nonce.as_deref(), req.encrypted_hash_key.as_deref(), req.hash_key_salt.as_deref(), req.hash_key_nonce.as_deref(), Some(login_public_key.as_str())) {
+    let user = match state.db.create_user(&req.username, &password_hash, identity_key_bytes.as_deref(), identity_pq_bytes.as_deref(), friend_token.as_deref(), friend_bucket.as_deref(), req.encrypted_friend_code.as_deref(), req.friend_code_salt.as_deref(), req.friend_code_nonce.as_deref(), req.encrypted_hash_key.as_deref(), req.hash_key_salt.as_deref(), req.hash_key_nonce.as_deref(), Some(login_public_key.as_str())) {
         Ok(u) => u,
         Err(e) => {
+            // A code is an index key, so a freshly drawn one can land on an
+            // existing account. Say so with a tag (and nothing else) and let
+            // the client redraw silently instead of surfacing it.
+            let taken = e.contains("Friend code already taken");
             return (
                 StatusCode::CONFLICT,
-                Json(serde_json::json!({"error": e})),
+                Json(serde_json::json!({
+                    "error": if taken { "That friend code is already in use".to_string() } else { e },
+                    "code": if taken { "code_taken" } else { "" }
+                })),
             )
                 .into_response();
         }
@@ -1518,32 +1470,6 @@ pub async fn login(
                 .into_response();
         }
     };
-
-    // PQ Phase 3 — lazy re-keying. Accounts registered before hybrid logins hold
-    // a bare Ed25519 key, and this handler used to verify without ever writing,
-    // so they could never upgrade: every login they recorded stayed forgeable by
-    // a quantum computer. Only reached once the signature above verified against
-    // the OLD key, so presenting a bundle grants nothing on its own. The bundle
-    // must repeat the very Ed25519 half that just verified — otherwise a captured
-    // login request could be turned into a key swap.
-    if let Some(offered) = req.login_public_key.as_deref() {
-        let already_hybrid = stored_login_key
-            .as_deref()
-            .map(|k| k.trim_start().starts_with('{'))
-            .unwrap_or(false);
-        if !already_hybrid {
-            if let (Some(stored), Some(new_set)) =
-                (stored_login_key.as_deref(), crate::decode_login_key_set(offered))
-            {
-                let same_ed25519 = crate::decode_login_public_key(stored)
-                    .map(|k| k == new_set.ed25519)
-                    .unwrap_or(false);
-                if same_ed25519 && new_set.ml_dsa_65.is_some() {
-                    let _ = state.db.set_login_public_key(&user.id, offered.trim());
-                }
-            }
-        }
-    }
 
     // 2FA (TOTP): the password stage only earns a short-lived pending token;
     // the real session is minted by /api/login/2fa after a valid code.
@@ -2265,12 +2191,10 @@ pub async fn change_password(
 
     // F3/PQ — rotate the signed-login public key together with the password
     // (the signing key is derived from hash_key + password, so it changes). The
-    // key is required and must be hybrid (v2): a change is how an Ed25519-only
-    // account upgrades, and leaving a changed account on the weaker path is
-    // not allowed. There is no credential fallback, so an account whose key
-    // didn't rotate could not sign in again.
+    // key is required and must be hybrid (v2): there is no credential fallback,
+    // so an account whose key didn't rotate could not sign in again.
     let new_login_key = req.login_public_key.trim();
-    if crate::decode_login_key_set(new_login_key).map_or(true, |s| s.ml_dsa_65.is_none()) {
+    if crate::decode_login_key_set(new_login_key).is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Invalid login public key"})),
@@ -3008,7 +2932,18 @@ pub async fn get_user_key_blob(
 
 #[derive(Deserialize)]
 pub struct CreateServerRequest {
-    pub invite_code: String,
+    /// Deterministic token for the client-generated invite code (64 hex).
+    pub invite_code_token: String,
+    /// Invite code encrypted with the owner's password (Argon2id). All three
+    /// are sent together by the client; an API client that has no password on
+    /// hand may omit them, in which case the code has no plaintext copy the
+    /// owner can reveal (the token still works for joins).
+    #[serde(default)]
+    pub encrypted_invite_code: Option<String>,
+    #[serde(default)]
+    pub invite_code_salt: Option<String>,
+    #[serde(default)]
+    pub invite_code_nonce: Option<String>,
     pub encrypted_name: Option<String>,
     pub name_nonce: Option<String>,
     pub channel_encrypted_name: Option<String>,
@@ -3044,12 +2979,29 @@ pub async fn create_server(
             .into_response();
     }
 
-    // Generate random salt and compute salted invite code hash
-    use rand::Rng;
-    let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-    let code_upper = req.invite_code.trim().to_uppercase();
-    // Invite-code hashing stays on the master key (never published).
-    let invite_code_hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
+    // The client sends only the invite-code token plus the code encrypted with
+    // the owner's password. The plaintext code never reaches the server.
+    let (code_bucket, code_token) = match code_token_parts(&req.invite_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invite_code_token must be 64 hex characters"})),
+            )
+                .into_response();
+        }
+    };
+    let invite_enc = match (req.encrypted_invite_code.as_deref(), req.invite_code_salt.as_deref(), req.invite_code_nonce.as_deref()) {
+        (Some(a), Some(b), Some(c)) if !a.is_empty() && !b.is_empty() && !c.is_empty() => Some((a, b, c)),
+        (None, None, None) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "encrypted_invite_code, invite_code_salt and invite_code_nonce must be sent together"})),
+            )
+                .into_response();
+        }
+    };
 
     let encrypted_name_bytes = req.encrypted_name.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
     let name_nonce_bytes = req.name_nonce.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
@@ -3058,12 +3010,16 @@ pub async fn create_server(
     let voice_ch_enc_name_bytes = req.voice_channel_encrypted_name.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
     let voice_ch_name_nonce_bytes = req.voice_channel_name_nonce.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
 
-    let server = match state.db.create_server(&user_id, &invite_code_hash, &salt, encrypted_name_bytes.as_deref(), name_nonce_bytes.as_deref(), ch_enc_name_bytes.as_deref(), ch_name_nonce_bytes.as_deref(), voice_ch_enc_name_bytes.as_deref(), voice_ch_name_nonce_bytes.as_deref()) {
+    let server = match state.db.create_server(&user_id, &code_token, &code_bucket, invite_enc, encrypted_name_bytes.as_deref(), name_nonce_bytes.as_deref(), ch_enc_name_bytes.as_deref(), ch_name_nonce_bytes.as_deref(), voice_ch_enc_name_bytes.as_deref(), voice_ch_name_nonce_bytes.as_deref()) {
         Ok(s) => s,
         Err(e) => {
+            let conflict = e.contains("UNIQUE constraint failed");
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e})),
+                if conflict { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR },
+                Json(serde_json::json!({
+                    "error": if conflict { "That invite code is already in use".to_string() } else { e },
+                    "code": if conflict { "code_taken" } else { "" }
+                })),
             )
                 .into_response();
         }
@@ -3252,40 +3208,44 @@ pub async fn get_invite(
         return denied;
     }
 
-    let servers = match state.db.list_user_servers(&user_id) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
-        }
-    };
+    if !state.db.is_member_of_server(&user_id, &server_id).unwrap_or(false) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Server not found"})),
+        )
+            .into_response();
+    }
 
-    let server = match servers.iter().find(|s| s.id == server_id) {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "Server not found"})),
-            )
-                .into_response();
-        }
-    };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "server_id": server.id,
-        })),
-    )
-        .into_response()
+    // The code itself is stored encrypted with the owner's password; this
+    // returns the ciphertext, never a plaintext code.
+    match state.db.get_encrypted_invite_code(&server_id) {
+        Ok((encrypted, salt, nonce)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "server_id": server_id,
+                "encrypted_invite_code": encrypted,
+                "salt": salt,
+                "nonce": nonce,
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "No encrypted invite code set"})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
 pub struct RegenerateInviteRequest {
-    pub invite_code: String,
+    pub invite_code_token: String,
+    #[serde(default)]
+    pub encrypted_invite_code: Option<String>,
+    #[serde(default)]
+    pub invite_code_salt: Option<String>,
+    #[serde(default)]
+    pub invite_code_nonce: Option<String>,
 }
 
 pub async fn regenerate_invite(
@@ -3299,17 +3259,40 @@ pub async fn regenerate_invite(
         Err(e) => return e.into_response(),
     };
 
-    if let Some(denied) = perm_denied(&state, &server_id, &user_id, crate::db::PERM_INVITE_MEMBERS, None) {
-        return denied;
+    // Owner-only by design: the stored code is encrypted with the owner's
+    // password, so only the owner can produce a replacement ciphertext. Roles
+    // may view/copy the code (PERM_INVITE_MEMBERS) but never rotate it.
+    if !state.db.is_server_owner(&user_id, &server_id).unwrap_or(false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only the server owner can regenerate the invite code"})),
+        )
+            .into_response();
     }
 
-    use rand::Rng;
-    let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-    let code_upper = req.invite_code.trim().to_uppercase();
-    // Invite-code hashing stays on the master key (never published).
-    let invite_code_hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code_upper));
+    let (code_bucket, code_token) = match code_token_parts(&req.invite_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invite_code_token must be 64 hex characters"})),
+            )
+                .into_response();
+        }
+    };
+    let invite_enc = match (req.encrypted_invite_code.as_deref(), req.invite_code_salt.as_deref(), req.invite_code_nonce.as_deref()) {
+        (Some(a), Some(b), Some(c)) if !a.is_empty() && !b.is_empty() && !c.is_empty() => Some((a, b, c)),
+        (None, None, None) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "encrypted_invite_code, invite_code_salt and invite_code_nonce must be sent together"})),
+            )
+                .into_response();
+        }
+    };
 
-    match state.db.regenerate_invite(&server_id, &user_id, &invite_code_hash, &salt) {
+    match state.db.regenerate_invite(&server_id, &code_token, &code_bucket, invite_enc) {
         Ok(()) => {
             (
                 StatusCode::OK,
@@ -3321,8 +3304,18 @@ pub async fn regenerate_invite(
                 .into_response()
         }
         Err(e) => {
+            if e.contains("UNIQUE constraint failed") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "That invite code is already in use",
+                        "code": "code_taken"
+                    })),
+                )
+                    .into_response();
+            }
             (
-                StatusCode::FORBIDDEN,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": e})),
             )
                 .into_response()
@@ -3330,9 +3323,158 @@ pub async fn regenerate_invite(
     }
 }
 
+/// Validate a client-supplied code token and derive its (bucket, token).
+fn code_token_parts(token: &str) -> Option<(String, String)> {
+    let t = token.trim().to_lowercase();
+    if crate::db::is_code_token(&t) {
+        Some((crate::db::code_bucket(&t), t))
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+pub struct StoreInviteCodeRequest {
+    pub invite_code_token: String,
+    pub encrypted_invite_code: String,
+    pub invite_code_salt: String,
+    pub invite_code_nonce: String,
+}
+
+/// POST /api/servers/{id}/invite-code — replace the stored ciphertext for the
+/// CURRENT code (owner only). Not a rotation: the token must already match this
+/// server, so a new owner can adopt the handed-off code and a password change
+/// can re-wrap it.
+pub async fn store_encrypted_invite_code(
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StoreInviteCodeRequest>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if !state.db.is_server_owner(&user_id, &server_id).unwrap_or(false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only the server owner can store the invite code"})),
+        )
+            .into_response();
+    }
+    let (bucket, token) = match code_token_parts(&req.invite_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invite_code_token must be 64 hex characters"}))).into_response();
+        }
+    };
+    if req.encrypted_invite_code.is_empty() || req.invite_code_salt.is_empty() || req.invite_code_nonce.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Missing encrypted invite code data"}))).into_response();
+    }
+    match state.db.get_invite_code_token(&server_id) {
+        Ok(current) if current.as_deref() == Some(token.as_str()) => {}
+        _ => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "This code is not the server's current invite code"}))).into_response();
+        }
+    }
+    match state.db.regenerate_invite(&server_id, &token, &bucket, Some((req.encrypted_invite_code.as_str(), req.invite_code_salt.as_str(), req.invite_code_nonce.as_str()))) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+/// GET /api/servers/{id}/invite-handoff — the invite code the previous owner
+/// wrapped to this owner's identity key during an ownership transfer.
+pub async fn get_invite_handoff(
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    match state.db.get_invite_handoff(&server_id, &user_id) {
+        Ok((ciphertext, nonce, sender_public_key)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ciphertext": ciphertext,
+                "nonce": nonce,
+                "sender_public_key": sender_public_key,
+            })),
+        )
+            .into_response(),
+        Err(e) if e == "Only the server owner can take the invite code" => {
+            (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": e}))).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "No pending invite-code handoff"}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TransferOwnershipRequest {
+    pub new_owner_id: String,
+    /// Invite code wrapped to the new owner's identity key by the outgoing
+    /// owner (envelope v3, purpose "invite-handoff"). The server never sees
+    /// the plaintext and cannot open or forge the handoff.
+    pub handoff_ciphertext: String,
+    pub handoff_nonce: String,
+    /// The outgoing owner's static X25519 identity public key, needed by the
+    /// new owner to authenticate the handoff envelope.
+    pub handoff_sender_public_key: String,
+}
+
+/// POST /api/servers/{id}/transfer-ownership — hand the server to another
+/// member. The outgoing owner becomes a regular member in every respect: the
+/// owner-only powers come from `servers.owner_id`, and every role-based
+/// permission they keep is the one their role grants.
+pub async fn transfer_server_ownership(
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TransferOwnershipRequest>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if !state.db.is_server_owner(&user_id, &server_id).unwrap_or(false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only the server owner can transfer ownership"})),
+        )
+            .into_response();
+    }
+    if req.new_owner_id.trim().is_empty() || req.handoff_ciphertext.is_empty() || req.handoff_nonce.is_empty() || req.handoff_sender_public_key.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Missing new owner or invite-code handoff"})),
+        )
+            .into_response();
+    }
+
+    match state.db.transfer_server_ownership(&server_id, &user_id, req.new_owner_id.trim(), &req.handoff_ciphertext, &req.handoff_nonce, &req.handoff_sender_public_key) {
+        Ok(()) => {
+            let event = serde_json::json!({
+                "type": "ownership_changed",
+                "server_id": server_id,
+                "previous_owner_id": state.client_hmac_hex(&user_id),
+                "new_owner_id": state.client_hmac_hex(req.new_owner_id.trim()),
+            });
+            if let Ok(members) = state.db.get_server_members(&server_id) {
+                let _ = state.ws_manager.broadcast_to_users(&members, &event.to_string()).await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct JoinServerRequest {
-    pub code: String,
+    /// Deterministic token for the typed invite code (64 hex); the plaintext
+    /// code never reaches the server.
+    pub code_token: String,
 }
 
 pub async fn join_server(
@@ -3361,17 +3503,18 @@ pub async fn join_server(
             .into_response();
     }
 
-    if req.code.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Invite code is required"})),
-        )
-            .into_response();
-    }
+    let (bucket, token) = match code_token_parts(&req.code_token) {
+        Some(pair) => pair,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invite code is required"})),
+            )
+                .into_response();
+        }
+    };
 
-    let code = req.code.trim();
-
-    let server = state.db.join_server_by_invite(code, &user_id, state.config.hmac_key.as_bytes());
+    let server = state.db.join_server_by_invite(&token, &bucket, &user_id);
     let server = match server {
         Ok(s) => s,
         Err(e) => {
@@ -4972,8 +5115,38 @@ mod turn_credential_tests {
 
 pub async fn get_identity_key(
     Path(user_id): Path<String>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    // The per-IP budget is checked before authentication so an unauthenticated
+    // flood is throttled too, not just a signed-in script harvesting every
+    // account's public key at wire speed.
+    let ip = client_ip_hash(&headers, &state);
+    let rate_key = format!("identity_ip:{}", ip);
+    let (ip_max, window): (u32, u64) = {
+        let tuning = state.runtime_tuning.read().unwrap();
+        (tuning.identity_ip_max, tuning.identity_window_secs)
+    };
+    if ip_max > 0
+        && !IDENTITY_IP_RATE_LIMITER.check_and_increment(
+            &rate_key,
+            ip_max,
+            Duration::from_secs(window),
+        )
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "Too many requests. Try again later."})),
+        )
+            .into_response();
+    }
+
+    // Signed-in callers only: identity keys are what message envelopes are
+    // addressed to, so an anonymous lookup is only useful for harvesting.
+    if let Err(e) = extract_user(&headers, &state) {
+        return e.into_response();
+    }
+
     let mut all_keys: Vec<String> = Vec::new();
 
     // Primary key from users table
@@ -5017,6 +5190,12 @@ pub async fn get_identity_key(
 #[derive(Deserialize)]
 pub struct PublishPqKeyRequest {
     pub identity_pq_public_key: String,
+    /// Audit A6: base64 Ed25519 signature by the account's login key over
+    /// `e2e-pq-key-v1|<user_id>|<pq_public_key_b64>`. Optional so clients that
+    /// predate proof-of-possession keep publishing; a *verified* key, however,
+    /// can no longer be replaced without a signature.
+    #[serde(default)]
+    pub pq_key_signature: Option<String>,
 }
 
 pub async fn publish_identity_pq_key(
@@ -5047,8 +5226,54 @@ pub async fn publish_identity_pq_key(
         )
             .into_response();
     }
-    match state.db.set_identity_pq_public_key(&user_id, &key) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+
+    let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&key);
+    let mut verified = false;
+    match req.pq_key_signature.as_deref() {
+        Some(sig) if !sig.trim().is_empty() => {
+            let login_key = match state.db.get_login_public_key_by_id(&user_id) {
+                Ok(Some(k)) if !k.trim().is_empty() => k,
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "account has no login key; cannot verify PQ key possession"
+                        })),
+                    )
+                        .into_response()
+                }
+            };
+            if !crate::verify_pq_key_possession(&login_key, &user_id, &canonical_b64, sig) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "invalid PQ key possession signature"})),
+                )
+                    .into_response();
+            }
+            verified = true;
+        }
+        _ => {
+            // Unsigned replacement of a key that was proven once is exactly the
+            // substitution this check exists to stop.
+            if let Ok((Some(existing), true)) = state.db.get_identity_pq_key_state(&user_id) {
+                if existing != key {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "a signed possession proof is required to replace a verified PQ key"
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    match state.db.set_identity_pq_public_key(&user_id, &key, verified) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "verified": verified})),
+        )
+            .into_response(),
         Err(e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e})))
                 .into_response()
@@ -5079,16 +5304,19 @@ pub async fn upload_server_key(
         Err(e) => return e.into_response(),
     };
 
-    // Only the server owner can upload keys for others
-    if !state.db.is_server_owner(&caller_id, &server_id).unwrap_or(false) {
-        // Allow users to upload their own key too
-        if caller_id != req.user_id {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Only the server owner can upload keys for others"})),
-            )
-                .into_response();
-        }
+    // Any member who holds the server key may hand it to another member. The
+    // owner-only rule used to make a joiner wait for the owner specifically: if
+    // the owner was offline, a member who had the key and was online could not
+    // answer the request at all. Ownership never added protection here — the
+    // envelope is sealed to the recipient's identity key, so the server still
+    // cannot read it, and the recipient verifies it against the server name it
+    // already has before accepting it.
+    if !state.db.is_member_of_server(&caller_id, &server_id).unwrap_or(false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Not a member of this server"})),
+        )
+            .into_response();
     }
 
     if !state.db.is_member_of_server(&req.user_id, &server_id).unwrap_or(false) {
@@ -5113,7 +5341,22 @@ pub async fn upload_server_key(
     };
 
     match state.db.save_server_key(&server_id, &req.user_id, &encrypted_key, &sender_pub, &nonce) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Ok(()) => {
+            // The requirement is met: stop replaying key_needed for this member.
+            let _ = state.db.clear_pending_key_events(&server_id, &req.user_id);
+            // Tell them the key landed, so a member who joined while everyone was
+            // offline leaves the waiting state immediately instead of on the next
+            // heartbeat or reconnect.
+            let available = serde_json::json!({
+                "type": "server_key_available",
+                "server_id": server_id,
+            });
+            let _ = state
+                .ws_manager
+                .broadcast_to_users(&[req.user_id.clone()], &available.to_string())
+                .await;
+            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     }
 }
@@ -5577,7 +5820,7 @@ pub async fn admin_list_users(
 
     let user_infos: Vec<serde_json::Value> = users
         .iter()
-        .map(|(id, username, _pw_hash, created_at, _display_name, identity_public_key, profile_picture_file_id, friend_requests_disabled, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_profile_data, encrypted_profile_salt, encrypted_profile_nonce, profile_banner_file_id, _description, _nickname, friend_code_hash, encrypted_hash_key, hash_key_salt, hash_key_nonce)| {
+        .map(|(id, username, _pw_hash, created_at, _display_name, identity_public_key, profile_picture_file_id, friend_requests_disabled_hash, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_profile_data, encrypted_profile_salt, encrypted_profile_nonce, profile_banner_file_id, _description, _nickname, code_token, encrypted_hash_key, hash_key_salt, hash_key_nonce)| {
             serde_json::json!({
                 "id": id,
                 "username": username,
@@ -5585,7 +5828,11 @@ pub async fn admin_list_users(
                 "two_factor_enabled": twofa.get(id).copied().unwrap_or(false),
                 "identity_public_key": if identity_public_key.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(identity_public_key.clone()) },
                 "profile_picture_file_id": profile_picture_file_id,
-                "friend_requests_disabled": *friend_requests_disabled != 0,
+                "friend_requests_disabled": friend_requests_disabled(
+                    friend_requests_disabled_hash.as_deref(),
+                    &state,
+                    id,
+                ),
                 "encrypted_friend_code": encrypted_friend_code,
                 "friend_code_salt": friend_code_salt,
                 "friend_code_nonce": friend_code_nonce,
@@ -5593,7 +5840,7 @@ pub async fn admin_list_users(
                 "encrypted_profile_salt": encrypted_profile_salt,
                 "encrypted_profile_nonce": encrypted_profile_nonce,
                 "profile_banner_file_id": profile_banner_file_id,
-                "friend_code_hash": friend_code_hash,
+                "code_token": code_token,
                 "encrypted_hash_key": encrypted_hash_key,
                 "hash_key_salt": hash_key_salt,
                 "hash_key_nonce": hash_key_nonce,
@@ -5819,7 +6066,7 @@ pub async fn admin_list_servers(
             serde_json::json!({
                 "id": s.id,
                 "owner_id": s.owner_id,
-                "invite_code_hash": s.invite_code_hash,
+                "code_token": s.code_token,
                 "joins_disabled": s.joins_disabled,
                 "created_at": s.created_at,
                 "encrypted_name": s.encrypted_name.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
@@ -6280,6 +6527,7 @@ fn runtime_tuning_json(tuning: &crate::RuntimeTuning, redact: bool) -> serde_jso
         "hmac_key_ip_max": tuning.hmac_key_ip_max,
         "client_config_ip_max": tuning.client_config_ip_max,
         "search_ip_max": tuning.search_ip_max,
+        "identity_ip_max": tuning.identity_ip_max,
         "friend_request_ip_max": tuning.friend_request_ip_max,
         "friend_request_user_max": tuning.friend_request_user_max,
         "register_user_max": tuning.register_user_max,
@@ -6299,6 +6547,7 @@ fn runtime_tuning_json(tuning: &crate::RuntimeTuning, redact: bool) -> serde_jso
         "hmac_key_window_secs": tuning.hmac_key_window_secs,
         "client_config_window_secs": tuning.client_config_window_secs,
         "search_window_secs": tuning.search_window_secs,
+        "identity_window_secs": tuning.identity_window_secs,
         "ws_auth_window_secs": tuning.ws_auth_window_secs,
         "voice_media_window_secs": tuning.voice_media_window_secs,
         "voice_signal_window_secs": tuning.voice_signal_window_secs,
@@ -6393,6 +6642,9 @@ pub struct AdminSetRuntimeConfigRequest {
     pub client_config_ip_max: Option<u64>,
     #[serde(default)]
     pub search_ip_max: Option<u64>,
+    /// Public key lookups (`/api/identity/{id}`) per IP per window.
+    #[serde(default)]
+    pub identity_ip_max: Option<u64>,
     #[serde(default)]
     pub friend_request_ip_max: Option<u64>,
     #[serde(default)]
@@ -6436,6 +6688,9 @@ pub struct AdminSetRuntimeConfigRequest {
     pub client_config_window_secs: Option<u64>,
     #[serde(default)]
     pub search_window_secs: Option<u64>,
+    /// Public key lookup window in seconds.
+    #[serde(default)]
+    pub identity_window_secs: Option<u64>,
     #[serde(default)]
     pub ws_auth_window_secs: Option<u64>,
     #[serde(default)]
@@ -6509,6 +6764,7 @@ pub async fn admin_set_runtime_config(
         && req.hmac_key_ip_max.is_none()
         && req.client_config_ip_max.is_none()
         && req.search_ip_max.is_none()
+        && req.identity_ip_max.is_none()
         && req.friend_request_ip_max.is_none()
         && req.friend_request_user_max.is_none()
         && req.register_user_max.is_none()
@@ -6528,6 +6784,7 @@ pub async fn admin_set_runtime_config(
         && req.hmac_key_window_secs.is_none()
         && req.client_config_window_secs.is_none()
         && req.search_window_secs.is_none()
+        && req.identity_window_secs.is_none()
         && req.ws_auth_window_secs.is_none()
         && req.voice_media_window_secs.is_none()
         && req.voice_signal_window_secs.is_none()
@@ -6660,6 +6917,7 @@ pub async fn admin_set_runtime_config(
     set_u32!(hmac_key_ip_max);
     set_u32!(client_config_ip_max);
     set_u32!(search_ip_max);
+    set_u32!(identity_ip_max);
     set_u32!(friend_request_ip_max);
     set_u32!(friend_request_user_max);
     set_u32!(register_user_max);
@@ -6680,6 +6938,7 @@ pub async fn admin_set_runtime_config(
     set_win!(hmac_key_window_secs);
     set_win!(client_config_window_secs);
     set_win!(search_window_secs);
+    set_win!(identity_window_secs);
     set_win!(ws_auth_window_secs);
     set_win!(voice_media_window_secs);
     set_win!(voice_signal_window_secs);
@@ -7580,6 +7839,15 @@ fn validate_import_db(body: &[u8]) -> (StatusCode, Json<serde_json::Value>) {
             });
         let dbstat_ok = dbstat_ok.is_ok();
 
+        // Schema census. The import runs the migrations on the staged file
+        // after it is written, but a backup written by another build used to
+        // report a clean green "ok" and then answer every write with a raw
+        // "table users has no column named …". Name the gap here instead, so
+        // the panel shows what the import is about to upgrade.
+        let missing_current_columns = crate::db::missing_required_columns(&conn)
+            .map_err(|e| format!("Database schema could not be read: {}", e))?;
+        let schema_upgrade_needed = !missing_current_columns.is_empty();
+
         // Table census.
         let mut tables: Vec<serde_json::Value> = Vec::new();
         {
@@ -7610,6 +7878,8 @@ fn validate_import_db(body: &[u8]) -> (StatusCode, Json<serde_json::Value>) {
             "integrity_ok": integrity_ok,
             "integrity": rows,
             "foreign_key_violations": fk_rows,
+            "schema_upgrade_needed": schema_upgrade_needed,
+            "missing_current_columns": missing_current_columns,
             "tables": tables,
             "table_count": tables.len(),
             "total_size_bytes": total_size_bytes,
@@ -7957,20 +8227,12 @@ pub async fn download_file(
             .into_response();
     }
 
-    // Authorization: user must be the uploader, a member of a shared server, or a friend
-    let is_uploader = file_info.uploader_id == user_id;
-    if !is_uploader {
-        let authorized = state.db.are_friends(&user_id, &file_info.uploader_id)
-            .unwrap_or(false)
-            || state.db.share_server(&user_id, &file_info.uploader_id)
-                .unwrap_or(false);
-        if !authorized {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Not authorized to access this file"})),
-            )
-                .into_response();
-        }
+    if !can_read_file(&state, &user_id, &file_id, &file_info.uploader_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Not authorized to access this file"})),
+        )
+            .into_response();
     }
 
     // Read all encrypted chunks and concatenate
@@ -8001,6 +8263,37 @@ pub async fn download_file(
         data,
     )
         .into_response()
+}
+
+/// Who may read a file.
+///
+/// An attachment belongs to the conversation it was posted in: the members of that
+/// channel or DM, nothing wider. The old rule (uploader, a friend, or *any* shared
+/// server) let someone who shares unrelated server B download an attachment posted
+/// in a private channel of server A, because it only ever looked at the uploader's
+/// social graph. Files that are not attached to a message — profile pictures,
+/// banners, server icons, stickers, soundboard clips — keep the social-graph rule,
+/// which is what the UI assumes when it shows a member's avatar or plays a clip.
+fn can_read_file(state: &AppState, user_id: &str, file_id: &str, uploader_id: &str) -> bool {
+    if uploader_id == user_id {
+        return true;
+    }
+    match state.db.get_file_conversations(file_id) {
+        Ok(conversations) if !conversations.is_empty() => conversations.iter().any(|(kind, conversation_id)| {
+            if kind == "dm" {
+                state.db.is_dm_member(conversation_id, user_id).unwrap_or(false)
+            } else {
+                match state.db.get_server_id_for_channel(conversation_id) {
+                    Ok(server_id) => state.db.is_member_of_server(user_id, &server_id).unwrap_or(false),
+                    Err(_) => false,
+                }
+            }
+        }),
+        _ => {
+            state.db.are_friends(user_id, uploader_id).unwrap_or(false)
+                || state.db.share_server(user_id, uploader_id).unwrap_or(false)
+        }
+    }
 }
 
 /// Download a file by its SHA-256 hash (instead of raw file_id UUID).
@@ -8052,20 +8345,12 @@ pub async fn download_file_by_hash(
             .into_response();
     }
 
-    // Authorization: user must be the uploader, a member of a shared server, or a friend
-    let is_uploader = file_info.uploader_id == user_id;
-    if !is_uploader {
-        let authorized = state.db.are_friends(&user_id, &file_info.uploader_id)
-            .unwrap_or(false)
-            || state.db.share_server(&user_id, &file_info.uploader_id)
-                .unwrap_or(false);
-        if !authorized {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Not authorized to access this file"})),
-            )
-                .into_response();
-        }
+    if !can_read_file(&state, &user_id, &file_id, &file_info.uploader_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Not authorized to access this file"})),
+        )
+            .into_response();
     }
 
     // Read all encrypted chunks and concatenate
@@ -8237,9 +8522,14 @@ pub async fn get_profile(
     // - Own profile: always authorized
     // - Friends or share a server: authorized
     let is_own_profile = caller_id == requested_id;
-    let _authorized_for_keys = is_own_profile
+    let authorized_for_keys = is_own_profile
         || state.db.are_friends(&caller_id, &requested_id).unwrap_or(false)
         || state.db.share_server(&caller_id, &requested_id).unwrap_or(false);
+
+    // Wrapped file keys and the encrypted profile blob are only handed to the
+    // owner, friends and server-mates. A stranger cannot unwrap them anyway, so
+    // returning them only hands out the account's wrapped material.
+    let gate = |v: Option<String>| if authorized_for_keys { v } else { None };
 
     match state.db.get_user_profile(&requested_id) {
         Ok((id, username, profile_picture_file_id, _pph, banner_id, _banner_hash, enc_pic_key, pic_key_nonce, enc_banner_key, banner_key_nonce)) => {
@@ -8254,20 +8544,20 @@ pub async fn get_profile(
                 "username": username,
                 "profile_picture_file_id": profile_picture_file_id,
                 // Return encrypted file keys (AES-GCM with user's identity key)
-                "encrypted_pic_key": enc_pic_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-                "pic_key_nonce": pic_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                "encrypted_pic_key": gate(enc_pic_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
+                "pic_key_nonce": gate(pic_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
                 "profile_picture_thumb_file_id": thumb_id,
                 "profile_picture_thumb_file_id_hash": thumb_hash,
-                "encrypted_pic_thumb_key": enc_thumb_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-                "pic_thumb_key_nonce": thumb_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                "encrypted_pic_thumb_key": gate(enc_thumb_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
+                "pic_thumb_key_nonce": gate(thumb_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
                 "profile_banner_file_id": banner_id,
-                "encrypted_banner_key": enc_banner_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-                "banner_key_nonce": banner_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                "encrypted_banner_key": gate(enc_banner_key.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
+                "banner_key_nonce": gate(banner_key_nonce.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b))),
                 // All profile metadata inside encrypted_profile_data
-                "encrypted_profile_data": encrypted.as_ref().map(|e| e.0.as_str()),
-                "encrypted_profile_salt": encrypted.as_ref().map(|e| e.1.as_str()),
-                "encrypted_profile_nonce": encrypted.as_ref().map(|e| e.2.as_str()),
-                "encrypted_profile_data_key": encrypted.as_ref().and_then(|e| if e.3.is_empty() { None } else { Some(e.3.as_str()) }),
+                "encrypted_profile_data": gate(encrypted.as_ref().map(|e| e.0.clone())),
+                "encrypted_profile_salt": gate(encrypted.as_ref().map(|e| e.1.clone())),
+                "encrypted_profile_nonce": gate(encrypted.as_ref().map(|e| e.2.clone())),
+                "encrypted_profile_data_key": gate(encrypted.as_ref().and_then(|e| if e.3.is_empty() { None } else { Some(e.3.clone()) })),
             }))).into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
@@ -8782,16 +9072,8 @@ pub async fn delete_me(
 
     match delete_account_and_cleanup(&state, &user_id).await {
         Ok(_) => {
-            // Clear all cookies so the user is fully logged out
-            let mut resp_headers = HeaderMap::new();
-            for cookie_name in &["token", "session", "connect.sid", "xsrf-token"] {
-                resp_headers.append(
-                    "set-cookie",
-                    HeaderValue::from_str(
-                        &format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", cookie_name)
-                    ).unwrap(),
-                );
-            }
+            // Sign the account out on this device before it disappears.
+            let resp_headers = clear_session_cookie_headers();
             (StatusCode::OK, resp_headers, Json(serde_json::json!({"ok": true}))).into_response()
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
@@ -9343,10 +9625,15 @@ pub async fn get_my_friend_code(
     };
 
     match state.db.get_encrypted_friend_code(&user_id) {
-        Ok((encrypted, salt, nonce)) => (StatusCode::OK, Json(serde_json::json!({
+        Ok((encrypted, salt, nonce, has_code_token)) => (StatusCode::OK, Json(serde_json::json!({
             "encrypted_friend_code": encrypted,
             "salt": salt,
             "nonce": nonce,
+            // False for an account stored before the code-token format: the
+            // device still holds the code, the server no longer has its index,
+            // so the client re-publishes the pair instead of showing a code
+            // that nobody can use.
+            "has_code_token": has_code_token,
         }))).into_response(),
         Err(_) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "No encrypted friend code set"}))).into_response(),
     }
@@ -9367,15 +9654,28 @@ pub async fn store_encrypted_friend_code(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Missing encrypted friend code data"}))).into_response();
     }
 
-    use rand::Rng;
-    let hash_salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-    let code_upper = req.friend_code.trim().to_uppercase();
-    // Friend-code hashing stays on the master key (never published).
-    let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", hash_salt, code_upper));
+    let (bucket, token) = match code_token_parts(&req.friend_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "friend_code_token must be 64 hex characters"}))).into_response();
+        }
+    };
 
-    match state.db.update_encrypted_friend_code(&user_id, &hash, &hash_salt, &req.encrypted_friend_code, &req.salt, &req.nonce) {
+    match state.db.update_encrypted_friend_code(&user_id, &token, &bucket, &req.encrypted_friend_code, &req.salt, &req.nonce) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => {
+            if e.contains("UNIQUE constraint failed") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "That friend code is already in use",
+                        "code": "code_taken"
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response()
+        }
     }
 }
 
@@ -9391,28 +9691,47 @@ pub async fn server_regenerate_friend_code(
         Err(e) => return e.into_response(),
     };
 
-    let mut rng = rand::thread_rng();
-    let code: String = (0..8)
-        .map(|_| {
-            let idx = rng.gen_range(0..ALPHABET.len());
-            ALPHABET[idx] as char
-        })
-        .collect();
-
-    let salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-    // Friend-code hashing stays on the master key (never published).
-    let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", salt, code));
-    match state.db.update_friend_code_hash(&user_id, &hash, &salt) {
-        Ok(()) => {
-            // The server cannot re-encrypt the code without the user's password,
-            // so clear the stale encrypted backup. Otherwise a later login would
-            // restore the OLD code (which no longer matches this hash) and the
-            // displayed code would silently not resolve to the user.
-            let _ = state.db.clear_encrypted_friend_code(&user_id);
-            (StatusCode::OK, Json(serde_json::json!({"ok": true, "friend_code": code}))).into_response()
+    // The server picked this code itself, so it can redraw on a collision:
+    // a drawn code that already belongs to someone else is retried silently.
+    let mut drawn = None;
+    for _ in 0..8 {
+        let mut rng = rand::thread_rng();
+        let code: String = (0..8)
+            .map(|_| {
+                let idx = rng.gen_range(0..ALPHABET.len());
+                ALPHABET[idx] as char
+            })
+            .collect();
+        let token = crate::db::code_token(&code);
+        let bucket = crate::db::code_bucket(&token);
+        match state.db.update_friend_code_token(&user_id, &token, &bucket) {
+            Ok(()) => {
+                drawn = Some(code);
+                break;
+            }
+            Err(e) if e.contains("UNIQUE constraint failed") => continue,
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e})))
+                    .into_response()
+            }
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     }
+    let code = match drawn {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "Could not allocate a friend code"})),
+            )
+                .into_response()
+        }
+    };
+    // The server cannot re-encrypt the code without the user's password, so
+    // clear the stale encrypted backup. Otherwise a later login would restore
+    // the OLD code (which no longer matches this token) and the displayed code
+    // would silently not resolve to the user.
+    let _ = state.db.clear_encrypted_friend_code(&user_id);
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "friend_code": code}))).into_response()
 }
 
 /// POST /api/friend-code/regen-with-password — verify password, then regen + store encrypted friend code
@@ -9440,62 +9759,42 @@ pub async fn regen_friend_code_with_password(
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Wrong password"}))).into_response();
     }
 
-    // Validate the new friend code
-    let code = req.friend_code.trim().to_uppercase();
-    if code.len() < 8 || code.len() > 16 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Invalid friend code format"}))).into_response();
+    // The client chose the code and sent its token plus the password-encrypted
+    // copy; the plaintext never reaches the server.
+    let (bucket, token) = match code_token_parts(&req.friend_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "friend_code_token must be 64 hex characters"}))).into_response();
+        }
+    };
+    if req.encrypted_friend_code.is_empty() || req.salt.is_empty() || req.nonce.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Missing encrypted friend code data"}))).into_response();
     }
 
-    use rand::Rng;
-    let hash_salt: String = rand::thread_rng().gen::<[u8; 16]>().iter().map(|b| format!("{:02x}", b)).collect();
-    // Friend-code hashing stays on the master key (never published).
-    let hash = crate::db::hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}{}", hash_salt, code));
-
-    match state.db.update_encrypted_friend_code(&user_id, &hash, &hash_salt, &req.encrypted_friend_code, &req.salt, &req.nonce) {
+    match state.db.update_encrypted_friend_code(&user_id, &token, &bucket, &req.encrypted_friend_code, &req.salt, &req.nonce) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => {
+            if e.contains("UNIQUE constraint failed") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "That friend code is already in use",
+                        "code": "code_taken"
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response()
+        }
     }
 }
 
-fn hmac_sha256_hex(key: &[u8], data: &str) -> String {
-    use sha2::{Digest, Sha256};
-    const BLOCK_SIZE: usize = 64;
-    // Normalize key to 32 bytes: if key is not exactly 32 bytes, hash it.
-    // This matches the client behavior in crypto.js where libsodium's one-shot
-    // crypto_auth_hmacsha256 requires a 32-byte key.
-    let normalized_key = if key.len() != 32 {
-        let hash = Sha256::digest(key);
-        hash.to_vec()
-    } else {
-        key.to_vec()
-    };
-    let mut k = vec![0u8; BLOCK_SIZE];
-    k[..normalized_key.len()].copy_from_slice(&normalized_key);
-    let mut ipad = vec![0u8; BLOCK_SIZE];
-    let mut opad = vec![0u8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] = k[i] ^ 0x36;
-        opad[i] = k[i] ^ 0x5c;
-    }
-    let inner_hash = {
-        let mut hasher = Sha256::new();
-        hasher.update(&ipad);
-        hasher.update(data.as_bytes());
-        hasher.finalize()
-    };
-    let result = {
-        let mut hasher = Sha256::new();
-        hasher.update(&opad);
-        hasher.update(&inner_hash);
-        hasher.finalize()
-    };
-    result.iter().map(|b| format!("{:02x}", b)).collect()
-}
+
 
 
 #[derive(Deserialize)]
 pub struct StoreEncryptedFriendCodeRequest {
-    pub friend_code: String,
+    pub friend_code_token: String,
     pub encrypted_friend_code: String,
     pub salt: String,
     pub nonce: String,
@@ -9504,7 +9803,7 @@ pub struct StoreEncryptedFriendCodeRequest {
 #[derive(Deserialize)]
 pub struct RegenWithPasswordRequest {
     pub password: String,
-    pub friend_code: String,
+    pub friend_code_token: String,
     pub encrypted_friend_code: String,
     pub salt: String,
     pub nonce: String,
@@ -9517,6 +9816,46 @@ pub struct FriendRequestsDisabledRequest {
     pub disabled_hash: String,
 }
 
+// The friend-request toggle is stored only as a client-key HMAC of
+// "<user_id>:fr_disabled:1" (blocked) or "<user_id>:fr_disabled:0" (allowed).
+// The server does not hold the client hmac key, so it recomputes both expected
+// values with the published client key and compares.
+
+/// The stored "disabled" value for this account, as the client computes it.
+fn fr_disabled_hash(state: &AppState, user_id: &str) -> String {
+    state.client_hmac_hex(&format!("{}:fr_disabled:1", user_id))
+}
+
+/// The "enabled" value the client sends when it switches the block back off.
+fn fr_enabled_hash(state: &AppState, user_id: &str) -> String {
+    state.client_hmac_hex(&format!("{}:fr_disabled:0", user_id))
+}
+
+/// The toggle value a client-computed hash stands for: `Some(true)` for the
+/// ":1" HMAC, `Some(false)` for the ":0" HMAC, `None` for anything else. This
+/// is the one definition of the accepted set, shared by the writer and by every
+/// reader (settings GET, admin users list, send path).
+fn fr_disabled_variant(stored: &str, state: &AppState, user_id: &str) -> Option<bool> {
+    if stored == fr_disabled_hash(state, user_id) {
+        Some(true)
+    } else if stored == fr_enabled_hash(state, user_id) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// True only when the stored hash is the ":1" variant. The `None` arm is not
+/// unreachable: the hash is keyed to this install's `client_key`, so a database
+/// restored through the admin import from another box holds values that match
+/// neither variant, and an account that never toggled has NULL. Both read as
+/// "enabled" — an unrecognised value must never block incoming requests.
+fn friend_requests_disabled(stored: Option<&str>, state: &AppState, user_id: &str) -> bool {
+    stored
+        .and_then(|hash| fr_disabled_variant(hash, state, user_id))
+        .unwrap_or(false)
+}
+
 pub async fn get_friend_requests_disabled(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
@@ -9526,23 +9865,15 @@ pub async fn get_friend_requests_disabled(
         Err(e) => return e.into_response(),
     };
 
-    // Fetch the hash and derive the boolean from it
     match state.db.get_friend_requests_disabled_hash(&user_id) {
-        Ok(Some(h)) if !h.is_empty() => {
-            // The published client key is what current clients hash with; rows
-            // written before the key split used the master key, so accept both.
-            let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", user_id));
-            let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
-            let disabled = h == disabled_variant || h == legacy_variant;
-            (StatusCode::OK, Json(serde_json::json!({"friend_requests_disabled": disabled}))).into_response()
-        }
-        _ => {
-            // Legacy fallback to plaintext column
-            match state.db.get_friend_requests_disabled(&user_id) {
-                Ok(disabled) => (StatusCode::OK, Json(serde_json::json!({"friend_requests_disabled": disabled}))).into_response(),
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
-            }
-        }
+        Ok(stored) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "friend_requests_disabled": friend_requests_disabled(stored.as_deref(), &state, &user_id)
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     }
 }
 
@@ -9556,14 +9887,24 @@ pub async fn set_friend_requests_disabled(
         Err(e) => return e.into_response(),
     };
 
-    // Derive the boolean from the hash by computing both HMAC variants (the
-    // published client key for current clients, the master key for values
-    // written before the split).
-    let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", user_id));
-    let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", user_id));
-    let is_disabled = req.disabled_hash == disabled_variant || req.disabled_hash == legacy_variant;
+    // The client can only produce the two variants for this account. Anything
+    // else is not a toggle request: storing it would leave a hash that reads
+    // back as "enabled" without the user ever enabling requests, so it is
+    // refused and nothing is written.
+    let is_disabled = match fr_disabled_variant(&req.disabled_hash, &state, &user_id) {
+        Some(v) => v,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "disabled_hash must be the friend-request toggle HMAC for this account"
+                })),
+            )
+                .into_response();
+        }
+    };
 
-    match state.db.set_friend_requests_disabled(&user_id, &req.disabled_hash, is_disabled) {
+    match state.db.set_friend_requests_disabled(&user_id, &req.disabled_hash) {
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "friend_requests_disabled": is_disabled})),
@@ -9579,7 +9920,7 @@ pub async fn set_friend_requests_disabled(
 
 #[derive(Deserialize)]
 pub struct SendFriendRequest {
-    pub friend_code: String,
+    pub friend_code_token: String,
 }
 
 pub async fn send_friend_request(
@@ -9624,8 +9965,18 @@ pub async fn send_friend_request(
             .into_response();
     }
 
-    // Look up target user by raw friend code
-    let target_user = match state.db.get_user_by_friend_code(&req.friend_code, state.config.hmac_key.as_bytes()) {
+    // Look up the target by the code's token — one indexed lookup, no scan.
+    let (bucket, token) = match code_token_parts(&req.friend_code_token) {
+        Some(pair) => pair,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "friend_code_token must be 64 hex characters"})),
+            )
+                .into_response();
+        }
+    };
+    let target_user = match state.db.get_user_by_friend_code(&token, &bucket) {
         Ok(u) => u,
         Err(e) => {
             return (
@@ -9635,14 +9986,14 @@ pub async fn send_friend_request(
                 .into_response();
         }
     };
-    let recipient_disabled = match state.db.get_friend_requests_disabled_hash(&target_user.id) {
-        Ok(Some(h)) if !h.is_empty() => {
-            let disabled_variant = state.client_hmac_hex(&format!("{}:fr_disabled:1", target_user.id));
-            let legacy_variant = hmac_sha256_hex(state.config.hmac_key.as_bytes(), &format!("{}:fr_disabled:1", target_user.id));
-            h == disabled_variant || h == legacy_variant
-        }
-        _ => false,
-    };
+    let recipient_disabled = state
+        .db
+        .get_friend_requests_disabled_hash(&target_user.id)
+        .ok()
+        .flatten()
+        .map_or(false, |h| {
+            friend_requests_disabled(Some(h.as_str()), &state, &target_user.id)
+        });
     let friend_request_result = state.db.create_friend_request(&user_id, &target_user.id, &target_user.username, recipient_disabled);
     match friend_request_result {
         Ok(target) => {
@@ -10440,15 +10791,109 @@ pub async fn set_css_active_slot(
 /// Fetches a URL and extracts Open Graph / basic metadata for link previews.
 /// Rate-limited to prevent abuse. Returns JSON with title, description,
 /// image, and site_name fields.
+/// One outbound fetch per request, with no budget, is an open proxy and an
+/// internal port scanner. 30/minute per account is far above human use.
+static LINK_PREVIEW_RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter {
+    attempts: Mutex::new(HashMap::new()),
+});
+const LINK_PREVIEW_MAX_PER_MIN: u32 = 30;
+
+/// Addresses a preview must never reach on a user's behalf (F3).
+fn link_preview_ip_blocked(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // 100.64.0.0/10: CGNAT, and what Tailscale hands out.
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.to_ipv4_mapped()
+                    .map(|v4| link_preview_ip_blocked(std::net::IpAddr::V4(v4)))
+                    .unwrap_or(false)
+        }
+    }
+}
+
+/// This box's own interface addresses. Previews of links the server itself
+/// hands out (Tailscale 100.x, LAN, loopback) are part of the share flow, so
+/// they stay reachable while every *other* private address does not.
+fn link_preview_own_addresses() -> Vec<std::net::IpAddr> {
+    match local_ip_address::list_afinet_netifas() {
+        Ok(ifaces) => ifaces.into_iter().map(|(_, ip)| ip).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn link_preview_judge_ip(ip: std::net::IpAddr) -> Result<(), String> {
+    if !link_preview_ip_blocked(ip) {
+        return Ok(());
+    }
+    if link_preview_own_addresses().iter().any(|own| *own == ip) {
+        return Ok(());
+    }
+    Err("target address is not allowed".to_string())
+}
+
+/// Resolve and vet a URL before it is fetched. Every address the name resolves
+/// to must pass, so a hostname cannot smuggle a private target past the check.
+/// (A DNS-rebinding TOCTOU between this lookup and reqwest's own remains; the
+/// redirect walk below is what closes the far more practical hole.)
+async fn link_preview_check_url(target: &url::Url) -> Result<(), String> {
+    match target.scheme() {
+        "http" | "https" => {}
+        _ => return Err("only http/https URLs allowed".to_string()),
+    }
+    let host = target.host_str().ok_or_else(|| "url has no host".to_string())?;
+    let port = target.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return link_preview_judge_ip(ip);
+    }
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "failed to resolve host".to_string())?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        link_preview_judge_ip(addr.ip())?;
+    }
+    if !any {
+        return Err("host did not resolve".to_string());
+    }
+    Ok(())
+}
+
 pub async fn link_preview(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let _user_id = match extract_user(&headers, &state) {
+    let user_id = match extract_user(&headers, &state) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    if !LINK_PREVIEW_RATE_LIMITER.check_and_increment(
+        &user_id,
+        LINK_PREVIEW_MAX_PER_MIN,
+        StdDuration::from_secs(60),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "too many link previews, slow down"})),
+        )
+            .into_response();
+    }
 
     let url = match params.get("url") {
         Some(u) if !u.is_empty() => u.clone(),
@@ -10462,9 +10907,13 @@ pub async fn link_preview(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "only http/https URLs allowed"}))).into_response();
     }
 
-    // Fetch with timeout and size limit
+    // Fetch with timeout and size limit. Redirects are NOT followed by the
+    // client: reqwest's default policy would happily chase a public URL into
+    // 127.0.0.1 or 169.254.169.254, defeating the checks above. Each hop is
+    // resolved and vetted here instead.
     let client = reqwest::Client::builder()
         .timeout(StdDuration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("E2E-Chat/1.0 LinkPreview")
         .danger_accept_invalid_certs(false)
         .build();
@@ -10476,10 +10925,48 @@ pub async fn link_preview(
         }
     };
 
-    let resp = match client.get(&url).send().await {
-        Ok(r) => r,
+    let mut target = match url::Url::parse(&url) {
+        Ok(u) => u,
         Err(_) => {
-            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "failed to fetch URL"}))).into_response();
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid url"}))).into_response();
+        }
+    };
+
+    let mut resp = None;
+    for _hop in 0..3 {
+        if let Err(reason) = link_preview_check_url(&target).await {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response();
+        }
+        let r = match client.get(target.as_str()).send().await {
+            Ok(r) => r,
+            Err(_) => {
+                return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "failed to fetch URL"}))).into_response();
+            }
+        };
+        if r.status().is_redirection() {
+            let location = r
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_string());
+            match location.and_then(|loc| target.join(&loc).ok()) {
+                Some(next) => {
+                    target = next;
+                    continue;
+                }
+                None => {
+                    return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "unfollowable redirect"}))).into_response();
+                }
+            }
+        }
+        resp = Some(r);
+        break;
+    }
+
+    let resp = match resp {
+        Some(r) => r,
+        None => {
+            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "too many redirects"}))).into_response();
         }
     };
 
@@ -11516,7 +12003,10 @@ pub async fn move_server_to_group(
     let group_id = body.get("group_id").and_then(|v| v.as_str());
     match state.db.move_server_to_group(&user_id, &server_id, group_id) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+        // The only error this call can raise is "no such server for this user":
+        // saying OK for it let a caller with a missing id think it had moved
+        // something (see move_server_to_group).
+        Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
     }
 }
 
@@ -11736,4 +12226,57 @@ pub(crate) fn spawn_push_to_users(
     tokio::spawn(async move {
         push_to_users(&state, &user_ids, title, body, tag, url).await;
     });
+}
+
+#[cfg(test)]
+mod security_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn link_preview_blocks_internal_and_allows_public_targets() {
+        use std::net::IpAddr;
+        for ip in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "10.1.2.3",
+            "172.16.5.5",
+            "192.168.1.5",
+            "169.254.169.254", // cloud metadata
+            "100.64.0.7",      // CGNAT / Tailscale
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(link_preview_ip_blocked(addr), "{ip} must be blocked");
+        }
+        for ip in ["93.184.216.34", "1.1.1.1", "2606:4700::1111"] {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(!link_preview_ip_blocked(addr), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn pq_key_possession_is_bound_to_the_account_and_the_key() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let login_key =
+            base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        let pq = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 1184]);
+        let msg = crate::pq_key_possession_message("user-1", &pq);
+        let sig = base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(msg.as_bytes()).to_bytes());
+
+        assert!(crate::verify_pq_key_possession(&login_key, "user-1", &pq, &sig));
+        // Same proof, claimed for another account: refused.
+        assert!(!crate::verify_pq_key_possession(&login_key, "user-2", &pq, &sig));
+        // Same proof, claimed for another key: refused.
+        let other = base64::engine::general_purpose::STANDARD.encode(vec![8u8; 1184]);
+        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &other, &sig));
+        // Garbage signature is a refusal, never a panic or an error.
+        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &pq, "not-base64"));
+    }
 }

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -33,7 +34,7 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     // optional and the server ignores legacy plaintext fields like `name`.
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {

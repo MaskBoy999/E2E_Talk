@@ -72,7 +72,7 @@ async function uploadFile(page: Page, token: string, bytes: Buffer): Promise<{ f
     const enc = await page.evaluate(async ({ fileId, b64 }) => {
         const rawBytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream', Authorization: 'Bearer ' + localStorage.getItem('token') },

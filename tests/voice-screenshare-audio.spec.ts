@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 // E2E_TEST_BASE_URL lets the suite run against a second, isolated server
 // instance (its own DB and raised rate limits) without disturbing a dev server.
@@ -124,14 +125,14 @@ async function createServerWithVoiceChannel(page: any, token: string) {
             name_nonce: encName.nonce,
             channel_encrypted_name: encCh.ciphertext,
             channel_name_nonce: encCh.nonce,
-            invite_code: inviteCode,
+            invite_code_token: E2ECrypto.codeToken(inviteCode),
         };
     }, { inviteCode });
 
     const srv = await (await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: prep.encrypted_name,
             name_nonce: prep.name_nonce,
             channel_encrypted_name: prep.channel_encrypted_name,
@@ -146,7 +147,7 @@ async function createServerWithVoiceChannel(page: any, token: string) {
         E.saveServerKey(serverId, symKey);
         const identity = E.getIdentityKeyPair();
         const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-        const pubRes = await fetch('/api/identity/' + myId, {
+        const pubRes = await authFetch('/api/identity/' + myId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const pubData = await pubRes.json();
@@ -175,7 +176,7 @@ async function createServerWithVoiceChannel(page: any, token: string) {
 async function joinServerViaInvite(page: any, token: string, inviteCode: string) {
     const join = await page.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     expect(join.ok()).toBeTruthy();
     return (await join.json()).id;
@@ -185,7 +186,7 @@ async function setupFriends(page: any, page2: any, body1: any, body2: any) {
     const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

@@ -136,8 +136,10 @@ test.describe('G2 — Mutation rate limit + storage quota (isolated server)', ()
     if (child) child.kill();
     await new Promise((r) => setTimeout(r, 500));
     if (tmpDb) {
-      try { fs.unlinkSync(tmpDb); } catch (_) {}
-            try { fs.rmSync(tmpDb + '-uploads', { recursive: true, force: true }); } catch (_) {}
+      for (const suffix of ['', '-shm', '-wal']) {
+        try { fs.unlinkSync(tmpDb + suffix); } catch (_) {}
+      }
+      try { fs.rmSync(tmpDb + '-uploads', { recursive: true, force: true }); } catch (_) {}
     }
   });
 
@@ -200,27 +202,66 @@ test.describe('G2 — Mutation rate limit + storage quota (isolated server)', ()
   });
 });
 
-test.describe('G4 — Admin audit log', () => {
-  test('admin actions are recorded and readable via /api/admin/audit-log', async ({ page }) => {
-    // Log into admin (first-time setup will set the password).
-    await page.goto(BASE + '/admin.html');
-    await page.waitForSelector('#admin-login-form', { timeout: 10000 });
-    const passwordField = page.locator('#admin-password');
-    const loginBtn = page.locator('#admin-login-btn');
-    for (const pw of ['auditadmin', 'admin123', 'admin']) {
-      await passwordField.fill(pw);
-      await loginBtn.click();
-      await page.waitForTimeout(800);
-      if (await page.locator('#admin-panel').isVisible().catch(() => false)) break;
-      const subtitle = await page.textContent('#admin-login-subtitle').catch(() => '');
-      if (subtitle && subtitle.includes('set')) {
-        await passwordField.fill(pw);
-        await loginBtn.click();
-        await page.waitForTimeout(800);
-        if (await page.locator('#admin-panel').isVisible().catch(() => false)) break;
-      }
+// Admin login is first-time-setup on a fresh database. The shared dev DB
+// already has an admin password this suite does not know (and must not guess),
+// so this test runs its own server against a throwaway DB — same pattern as G2.
+test.describe('G4 — Admin audit log (isolated fresh database)', () => {
+  let child: ChildProcess;
+  let tmpDb: string;
+  const ALT = 'https://localhost:3461';
+  const PASSWORD = 'auditadmin';
+
+  test.beforeAll(async () => {
+    const serverDir = path.join(__dirname, '..', 'server');
+    const bin = serverBinaryPath();
+    if (!fs.existsSync(bin)) throw new Error('server binary not found at ' + bin);
+    tmpDb = path.join(serverDir, `audit-test-${Date.now()}.db`);
+    child = spawn(bin, [], {
+      cwd: serverDir,
+      env: {
+        ...process.env,
+        PORT: '3460',
+        HTTPS_PORT: '3461',
+        DATABASE_URL: tmpDb,
+        UPLOAD_DIR: tmpDb + '-uploads',
+        LOGIN_IP_MAX: '100000',
+        LOGIN_USER_MAX: '100000',
+        AUTH_PARAMS_IP_MAX: '100000',
+        HMAC_KEY_IP_MAX: '100000',
+        ADMIN_LOGIN_IP_MAX: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let up = false;
+    for (let i = 0; i < 100; i++) {
+      const r = await fetch('http://localhost:3460/', { redirect: 'manual' }).catch(() => null);
+      if (r) { up = true; break; }
+      await new Promise((res) => setTimeout(res, 300));
     }
-    await expect(page.locator('#admin-panel')).toBeVisible({ timeout: 5000 });
+    expect(up, 'isolated admin server came up').toBe(true);
+  });
+
+  test.afterAll(async () => {
+    if (child) child.kill();
+    await new Promise((r) => setTimeout(r, 500));
+    if (tmpDb) {
+      for (const suffix of ['', '-shm', '-wal']) {
+        try { fs.unlinkSync(tmpDb + suffix); } catch (_) {}
+      }
+      try { fs.rmSync(tmpDb + '-uploads', { recursive: true, force: true }); } catch (_) {}
+    }
+  });
+
+  test('admin actions are recorded and readable via /api/admin/audit-log', async ({ page, request }) => {
+    // First-time setup on this fresh DB sets the password.
+    const setup = await request.post(`${ALT}/api/admin/login`, { data: { password: PASSWORD } });
+    expect(setup.ok(), 'admin first-time setup').toBeTruthy();
+
+    await page.goto(ALT + '/admin.html');
+    await page.waitForSelector('#admin-login-form', { timeout: 15000 });
+    await page.fill('#admin-password', PASSWORD);
+    await page.click('#admin-login-btn');
+    await expect(page.locator('#admin-panel')).toBeVisible({ timeout: 15000 });
     const adminToken = await page.evaluate(() => sessionStorage.getItem('admin_token'));
     expect(adminToken).toBeTruthy();
 
@@ -231,7 +272,7 @@ test.describe('G4 — Admin audit log', () => {
     expect(tbodyText || '').toContain('admin_login');
 
     // API returns the same records, newest first.
-    const res = await page.request.get(`${BASE}/api/admin/audit-log`, {
+    const res = await page.request.get(`${ALT}/api/admin/audit-log`, {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect(res.status()).toBe(200);

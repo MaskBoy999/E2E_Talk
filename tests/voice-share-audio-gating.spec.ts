@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 // E2E_TEST_BASE_URL lets the suite run against a second, isolated server
 // instance (its own DB and raised rate limits) without disturbing a dev server.
@@ -97,7 +98,7 @@ async function setupFriends(page: any, page2: any, body1: any, body2: any) {
     const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await page.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

@@ -51,7 +51,13 @@ export function serverBinaryPath(): string {
     const dirs: string[] = [];
     if (process.env.CARGO_TARGET_DIR) dirs.push(path.resolve(REPO, process.env.CARGO_TARGET_DIR));
     const configured = targetDirFromConfig();
-    if (configured) dirs.push(path.resolve(REPO, configured));
+    if (configured) {
+        // start-server.sh changes into server/ before resolving build.target-dir,
+        // so a relative value lands under server/. That is the binary the dev
+        // server actually runs; the repo-root path can hold an older build.
+        dirs.push(path.resolve(REPO, 'server', configured));
+        dirs.push(path.resolve(REPO, configured));
+    }
     dirs.push(path.join(REPO, 'target'));
     dirs.push(path.join(REPO, 'server', 'target'));
 

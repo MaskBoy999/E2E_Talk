@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PW = 'testpass123';
@@ -51,7 +52,7 @@ async function connectUsers(page1: any, page2: any, serverId: string) {
     const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
     await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, { headers: { Authorization: `Bearer ${token2}` } })).json();
     await page2.request.post(`${BASE}/api/friends/requests/accept`, {
@@ -62,7 +63,7 @@ async function connectUsers(page1: any, page2: any, serverId: string) {
     const code = Array.from({ length: 16 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
     await page1.request.post(`${BASE}/api/servers/${serverId}/invite`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { invite_code: code },
+        data: { invite_code_token: codeToken(code)},
     });
     await page2.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${token2}`, 'Content-Type': 'application/json' },

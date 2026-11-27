@@ -33,6 +33,9 @@ suite in `tests/` and `cargo test` in `server/`. The command list is at the end.
 Findings 5, 10 and 11 are design/documentation items rather than bugs; §6
 carries the review's own wording for each and what was (and was not) done.
 
+Follow-ups that landed after this review — the last five legacy data paths, and
+the identity / profile-key gating (audit F6-2 + F6-3) — are recorded in §9.
+
 ---
 
 ## 2. What changed
@@ -529,6 +532,45 @@ its fix, including the transport leg that is already hybrid
 
 Both remain open as *verification* items, not known defects.
 
+### 6.7 Desktop shell CSP still permits any `https:`/`wss:` destination (open, accepted for now)
+
+`src-tauri/tauri.conf.json` ships
+`connect-src 'self' ipc: http://ipc.localhost https: wss:`.
+
+The web build is strict (`connect-src 'self'`), but the desktop shell — the one
+holding the identity keys and the decrypted message store — will happily POST to
+any HTTPS host and open a socket to any WSS host. That is the exfiltration path a
+CSP exists to close, and it matters more here than in the browser because the
+shell can read the vault without origin isolation between tabs.
+
+**Why it was not narrowed in the 2026-11 audit pass.** The shell navigates its
+main window to the user's box (`WebviewUrl::External` + `window.navigate`), so
+`'self'` *should* cover the API and the socket — but "should" is not good enough
+for a change that can silently kill realtime on shipped platforms. Relying on
+`'self'` matching `wss://` is only reliable in spec-conformant implementations;
+WebView2, WebKitGTK and Android WebView differ, and Android is the platform with
+the known wry/WebView quirks documented in `.cargo/config.toml`. The change was
+made, could not be built or exercised on any target in that pass, and was
+reverted rather than shipped unverified.
+
+**What a correct fix needs:**
+
+1. Build and run the desktop app on Linux (WebKitGTK), Windows (WebView2),
+macOS (WKWebView) and Android, confirming the WebSocket opens and messages flow
+with `connect-src 'self' ipc: http://ipc.localhost`.
+2. If any platform's `'self'` does not cover `wss`, pin the configured box origin
+instead of the wildcard — the host is known after setup (it is already pinned in
+`cert_probe.rs`), so the policy can list `https://<host>` / `wss://<host>`
+rather than every destination on the internet.
+3. Keep a CSP assertion on `tauri.conf.json` (nothing currently tests it;
+`tests/security-headers.spec.ts` only covers the server-sent headers).
+
+**Compensating controls in place today:** every `innerHTML` sink that carries
+user or server text is escaped (mention rows, avatars, display-name colours);
+Tauri capabilities are minimal; the certificate is pinned on first use; the
+shell loads only the box origin. `tests/xss-display-name.spec.ts` covers the
+display-name path specifically.)
+
 ---
 
 ## 7. How to verify
@@ -629,3 +671,79 @@ bash tools/release-workflow-sim.sh            # every check passed
 npx playwright test tests/release-publishing.spec.ts \
   tests/arch-packaging.spec.ts tests/supply-chain.spec.ts   # 24 passed
 ```
+
+---
+
+## 9. Follow-up — 2026-11-22: legacy data paths removed, key material gated
+
+The app is pre-release with no users, so this follows the owner's standing rule
+(`AGENTS.md`): never keep a fallback that reads data written by an older build;
+remove the producer and the consumer together when both changes are upgrades;
+rewrite the test that pinned the removed path to assert the single remaining
+form instead of deleting it.
+
+### 9.1 The last five legacy paths are removed
+
+| Removed path | What changed | Test that pins the single remaining form |
+|---|---|---|
+| Bare Ed25519 login acceptance + the lazy re-key on login | `login_public_key` must be the v2 JSON set and the ML-DSA-65 half is mandatory; `verify_login_signature` refuses an Ed25519-only proof; the client always sends both signatures and offers no bundle; login no longer rewrites the stored key | `cargo test` → `hybrid_login_key_set_is_the_only_accepted_form`; `tests/pq-envelopes.spec.ts` → *a downgraded account cannot log in and the client offers no bundle* |
+| v1 encrypted backup import (SHA-256 + AES-GCM) | Only magic `0x02` decrypts and only magic `0x00` (the unencrypted export) imports raw; `0x01` and unknown magic are refused; the uploads bundle header is mandatory | `tests/admin-backup.spec.ts` → *a v1 (SHA-256 + AES-GCM) encrypted backup is refused* |
+| The legacy `token` cookie | Both extractors read `__Host-e2e_token` only, and sign-out no longer clears a `token` cookie | `tests/security-review-fixes.spec.ts` (session cookie + sign-out), `tests/auth.spec.ts` |
+| The legacy `:fr_disabled` master-key HMAC and the plaintext column fallback | One hash form (the published client key) is the only source; the plaintext column is no longer created and is dropped on any existing database (`run_migrations()` runs on every start); the admin users list derives the flag from the hash | `tests/friend-requests-disabled.spec.ts` (5) + the admin users-list assertion in `tests/admin-backup.spec.ts`; `cargo test` → `opening_the_database_drops_the_legacy_plaintext_friend_requests_column` |
+| The `show_msg_times` `'true'`/`'false'` mapping | The stored value is used as-is (`always` / `hover` / `off`), default `hover` | `tests/msg-times-toggle.spec.ts` → *stored 'always' applies always-on mode after reload* |
+
+**Security shape now:** no live path accepts a weaker form than the current one.
+A bare login key cannot authenticate, a backup must be the current format with
+its bundle header, auth reads one cookie, the friend-request flag has one hash
+form and one column, and the timestamp setting has one stored shape. External
+file formats (Word 97-2003 `.doc`/OLE2/RTF, `.tar`, Office previews) are format
+support, not compatibility, and stay. The `LegacyEd25519`-only envelope path is
+also kept: a peer that has not published a PQ key is a live runtime state, and
+removing it would be a crypto-policy change, not cleanup.
+
+**Correction to an earlier note in this repo:** the plaintext
+`friend_requests_disabled` drop is not dead code for existing databases.
+`run_migrations()` runs on every startup, so the guarded `ALTER TABLE users DROP
+COLUMN` fires whenever the column is present — verified by re-adding the column
+to a copy of the dev DB, starting the server, and seeing it gone, and pinned by
+the unit test named above. A failed drop is now logged rather than swallowed.
+
+### 9.2 F6-2 + F6-3 shipped: identity lookup and wrapped profile keys
+
+| Item | Change | Test |
+|---|---|---|
+| **F6-2** auth on `GET /api/identity/{id}` | The per-IP budget still runs first (an anonymous flood is throttled too), then `extract_user` refuses with 401 before any key is read. The one bare client call (scheduled DM send) uses `authFetch`; 74 relative call sites in 52 spec files now authenticate | `curl` → 401 anonymous; `tests/pq-envelopes.spec.ts`, `tests/profile.spec.ts`, `tests/zero-risk-hardening.spec.ts` |
+| **F6-3** wrapped profile keys | The previously unused `_authorized_for_keys` now gates all ten wrapped fields (pic/banner/thumb keys, their nonces, and the encrypted profile blob + salt + nonce + data key). A stranger gets `id`, `username`, `profile_picture_file_id`, the thumb id/hash and `profile_banner_file_id` only | `tests/profile.spec.ts` stranger case (null keys/blob) and friend/server-mate case (keys present) |
+
+**Cleanup done in the same pass** (leftovers around those removals):
+`extract_user` now delegates to `extract_claims` instead of duplicating the
+token/cookie parser and session check; three handlers cleared `token`, `session`,
+`connect.sid` and `xsrf-token`, which this build never sets — and the
+delete-account copy omitted `Secure`, so it could not clear a `__Host-` cookie
+(now one `clear_session_cookie_headers()`); the friend-toggle HMAC derivation
+existed in four places (now two helpers) with two redundant emptiness checks
+dropped; registration's `!pk.is_empty()` guard was unreachable; `doImport`
+re-validated what `continueImportWithBuffer` had already checked; and comments
+that described removed paths are gone.
+
+**Verification actually run** (release binary rebuilt into
+`server/.cache/e2e-target`, the directory `start-server.sh` launches):
+
+| Run | Result |
+|---|---|
+| `cargo build --release`, `node --check static/{crypto,chat,admin}.js` | clean |
+| Anonymous `GET /api/identity/<uuid>` | 401 |
+| `tests/pq-envelopes.spec.ts` + `tests/friend-requests-disabled.spec.ts` | 13/13 |
+| `tests/security-review-fixes.spec.ts` + `tests/msg-times-toggle.spec.ts` + `tests/auth.spec.ts` | 31/31 |
+| `tests/profile.spec.ts` + `tests/pq-envelopes.spec.ts` + `tests/zero-risk-hardening.spec.ts` | 23/23 (4.0m) |
+| `tests/friend-requests-disabled.spec.ts` + `tests/security-review-fixes.spec.ts` (after the cleanup) | 25/25 |
+| `tests/admin-backup.spec.ts` | 8/9 — *Validate Backup (dry run)* is the pre-existing viewport/scroll click failure; it reproduces on an unmodified build |
+| `tests/profile-sharing.spec.ts` SV1–SV3 | pre-existing — identical failure with F6-2 and F6-3 compiled out (baseline rebuild), so unrelated to this work |
+
+**Environment note:** `HMAC_KEY_IP_MAX` defaults to 6 requests/min per IP, so a
+long suite can starve `/api/hmac-key` mid-run and make the friend-toggle tests
+fail on a key that never arrived (`HMAC_KEY_IP_MAX=100000` for the run: 5/5).
+Same class of trap as the `AUTH_PARAMS_IP_MAX` note above.
+
+**Not checked:** the Android/desktop shells and a visual pass of the admin or
+profile UI.

@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { serverBinaryPath } from './_server-binary';
+import { codeToken } from './code-helpers';
 
 // Isolated server (ports 3485/3486).
 const PORT = '3485';
@@ -97,7 +98,7 @@ test.describe('Admin panel: every tab renders and XSS payloads stay escaped', ()
         expect(token).toBeTruthy();
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}` },
-            data: { name: 'Panel Server', invite_code: 'PNL' + ts.slice(0, 5) },
+            data: { name: 'Panel Server', invite_code_token: codeToken('PNL' + ts.slice(0, 5))},
         });
         expect(srv.ok(), 'server created').toBeTruthy();
 
@@ -164,7 +165,7 @@ test.describe('Admin panel: every tab renders and XSS payloads stay escaped', ()
                 username: xssUser,
                 password: 'x'.repeat(64),
                 login_public_key: loginPublicKey,
-                friend_code: 'XSS' + ts.slice(0, 6),
+                friend_code_token: codeToken('XSS' + ts.slice(0, 6)),
             },
         });
         expect(reg.ok(), 'xss user registered').toBeTruthy();

@@ -1,4 +1,5 @@
 import { test, expect, devices, type Page, type Browser, type BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PASSWORD = 'testpass1234';
@@ -123,7 +124,7 @@ async function makeServers(page: Page, count: number): Promise<string[]> {
                     channel_name_nonce: enc.nonce,
                     voice_channel_encrypted_name: enc.ciphertext,
                     voice_channel_name_nonce: enc.nonce,
-                    invite_code: 'DRAG' + Math.random().toString(36).slice(2, 10).toUpperCase(),
+                    invite_code_token: E2ECrypto.codeToken('DRAG' + Math.random().toString(36).slice(2, 10).toUpperCase()),
                 }),
             });
             if (!res.ok) { ids.push('ERR_' + res.status); continue; }

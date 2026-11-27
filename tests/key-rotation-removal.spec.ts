@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -32,7 +33,7 @@ async function registerUser(page: any, username: string) {
 async function createServerWithKey(page: any, token: string, ownerId: string, inviteCode: string) {
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}` },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     const server = await res.json();
 
@@ -60,7 +61,7 @@ async function createServerWithKey(page: any, token: string, ownerId: string, in
 async function joinServerAndGetKey(joinerPage: any, joinerToken: string, inviteCode: string, serverId: string, ownerPage: any) {
     const joinRes = await joinerPage.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${joinerToken}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     expect(joinRes.ok()).toBeTruthy();
 

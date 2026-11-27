@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -136,13 +137,13 @@ test.describe('Message pinning (per-channel)', () => {
         const srv = await createServer(page, 'PINRO_' + ts);
         await page.waitForTimeout(1000);
         const chId = await createChannel(page, srv.serverId, srv.token, 'general', 'text');
-        const inviteCode = await page.evaluate(() => localStorage.getItem('e2e_invite_' + document.querySelector('.server-icon[data-id]')!.getAttribute('data-id')));
+        const inviteCode = await page.evaluate(async () => await (window as any).fetchInviteCode(document.querySelector('.server-icon[data-id]')!.getAttribute('data-id')));
         expect(inviteCode).toBeTruthy();
 
         // Member joins via the invite code
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${memberBody.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 
@@ -459,7 +460,7 @@ test.describe('Message pinning (per-channel)', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

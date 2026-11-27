@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -57,7 +58,7 @@ test.describe('Comprehensive E2E — All Features', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -96,7 +97,7 @@ test.describe('Comprehensive E2E — All Features', () => {
             let otherUserId = conv ? conv.other_user_id : null;
             if (!otherUserId) { return 'no other user'; }
             try {
-                const res = await fetch('/api/identity/' + otherUserId, {
+                const res = await authFetch('/api/identity/' + otherUserId, {
                     headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
                 });
                 const data = await res.json();
@@ -231,7 +232,7 @@ test.describe('Comprehensive E2E — All Features', () => {
 
         const srv = await (await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         })).json();
         const serverId = srv.id;
 
@@ -242,7 +243,7 @@ test.describe('Comprehensive E2E — All Features', () => {
             const symKey = E2ECrypto.generateSymmetricKey();
             E2ECrypto.saveServerKey(serverId, symKey);
             const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-            const pubRes = await fetch('/api/identity/' + myId, {
+            const pubRes = await authFetch('/api/identity/' + myId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             const pubData = await pubRes.json();
@@ -265,7 +266,7 @@ test.describe('Comprehensive E2E — All Features', () => {
         // User2 joins with the RAW invite code (the server salts + hashes it)
         const join = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(join.ok()).toBeTruthy();
 
@@ -468,7 +469,7 @@ test.describe('Comprehensive E2E — All Features', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -543,7 +544,7 @@ test.describe('Comprehensive E2E — All Features', () => {
 
         const srv = await (await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         })).json();
         const serverId = srv.id;
 
@@ -553,7 +554,7 @@ test.describe('Comprehensive E2E — All Features', () => {
             const symKey = E2ECrypto.generateSymmetricKey();
             E2ECrypto.saveServerKey(serverId, symKey);
             const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-            const pubRes = await fetch('/api/identity/' + myId, {
+            const pubRes = await authFetch('/api/identity/' + myId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             const pubData = await pubRes.json();

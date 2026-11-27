@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -53,7 +54,7 @@ async function createServerViaApi(page: any, token: string, name: string, uid: s
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: code,
+            invite_code_token: codeToken(code),
             encrypted_name: encName.ciphertext,
             name_nonce: encName.nonce,
             channel_encrypted_name: encChName.ciphertext,
@@ -366,7 +367,7 @@ test.describe('Auth Flow — Client-Side Password Hashing', () => {
             const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
             const fr = await page.request.post(`${BASE}/api/friends/request`, {
                 headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-                data: { friend_code: friendCode2 },
+                data: { friend_code_token: E2ECrypto.codeToken(friendCode2)},
             });
             expect(fr.ok()).toBeTruthy();
 
@@ -403,7 +404,7 @@ test.describe('Auth Flow — Client-Side Password Hashing', () => {
                 if (!ws || ws.readyState !== WebSocket.OPEN) return 'ws_not_open';
                 const kp = E2ECrypto.getIdentityKeyPair();
                 if (!kp) return 'no_identity_key';
-                const res = await fetch('/api/identity/' + otherUserId, {
+                const res = await authFetch('/api/identity/' + otherUserId, {
                     headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
                 });
                 const data = await res.json();
@@ -503,7 +504,7 @@ test.describe('Auth Flow — Client-Side Password Hashing', () => {
                 const kp = E2ECrypto.getIdentityKeyPair();
                 if (!kp) return 'no_identity_key';
                 try {
-                    const otherRes = await fetch('/api/identity/' + otherUserId, {
+                    const otherRes = await authFetch('/api/identity/' + otherUserId, {
                         headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
                     });
                     const otherData = await otherRes.json();

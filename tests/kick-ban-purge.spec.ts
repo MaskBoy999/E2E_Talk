@@ -2,6 +2,7 @@
 // their messages (and everything hanging off them), not just their membership.
 // The owner must not be able to see a kicked/banned member's message anywhere.
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = process.env.E2E_TEST_BASE_URL || 'https://localhost:3443';
 
@@ -57,7 +58,7 @@ async function setupTwoMembers(page: Page, second: Page) {
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${owner.token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: keys.encName.ciphertext,
             name_nonce: keys.encName.nonce,
             channel_encrypted_name: keys.encChName.ciphertext,
@@ -81,11 +82,11 @@ async function setupTwoMembers(page: Page, second: Page) {
     // Register the invite, then the member joins.
     await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
         headers: { Authorization: `Bearer ${owner.token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     await second.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${member.token}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
 
     // Share the key with the member.

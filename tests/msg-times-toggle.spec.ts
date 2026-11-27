@@ -128,17 +128,17 @@ test.describe('Message timestamps 3-state toggle + placement', () => {
         expect(order.hasTextBefore).toBe(true);
     });
 
-    test('legacy "true" storage migrates to always-on after reload', async ({ browser }) => {
+    test('stored "always" applies always-on mode after reload', async ({ browser }) => {
         const ts = Date.now();
         const page = await loginUser(browser, 'times_css_' + ts);
         await page.waitForTimeout(1500);
 
-        await page.evaluate(() => localStorage.setItem('show_msg_times', 'true')); // legacy checkbox value
+        await page.evaluate(() => localStorage.setItem('show_msg_times', 'always'));
         await page.reload();
         await page.waitForSelector('#settings-btn', { state: 'visible', timeout: 15000 });
         await page.waitForTimeout(1200);
 
-        const migrated = await page.evaluate(() => {
+        const restored = await page.evaluate(() => {
             const sel = document.getElementById('show-msg-times') as HTMLSelectElement;
             return {
                 bodyAlways: document.body.classList.contains('show-msg-times-always'),
@@ -146,9 +146,9 @@ test.describe('Message timestamps 3-state toggle + placement', () => {
                 selectValue: sel ? sel.value : null,
             };
         });
-        expect(migrated.bodyAlways).toBe(true);
-        expect(migrated.bodyHover).toBe(false);
-        expect(migrated.selectValue).toBe('always');
+        expect(restored.bodyAlways).toBe(true);
+        expect(restored.bodyHover).toBe(false);
+        expect(restored.selectValue).toBe('always');
 
         // Always-on mode actually shows the span inline.
         const on = await page.evaluate(() => {

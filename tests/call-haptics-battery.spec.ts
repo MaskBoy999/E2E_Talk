@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -34,7 +35,7 @@ async function setupFriends(pageA: any, pageB: any, bodyA: any, bodyB: any) {
     const fcB = await pageB.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await pageA.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcB },
+        data: { friend_code_token: codeToken(fcB)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await pageB.request.get(`${BASE}/api/friends/requests/incoming`, {

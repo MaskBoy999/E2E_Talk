@@ -66,6 +66,29 @@ pub fn sha256_hex(data: &str) -> String {
     result.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Domain-separation prefix for code tokens. The same constant lives in
+/// static/crypto.js (`CODE_TOKEN_PREFIX`) and tests/code-helpers.ts — the token
+/// is the only form a code is ever looked up by, so all three must agree.
+pub const CODE_TOKEN_PREFIX: &str = "E2Ecodev1|";
+
+/// Deterministic lookup token for a friend/invite code: SHA-256 over the
+/// namespace prefix plus the normalized (trimmed, upper-case) code. It is not a
+/// secret hash of a password — it is a stable index for a code the user already
+/// possesses, so the server never needs the plaintext to match it.
+pub fn code_token(code: &str) -> String {
+    sha256_hex(&format!("{}{}", CODE_TOKEN_PREFIX, code.trim().to_uppercase()))
+}
+
+/// The indexed bucket a token is stored under (its first 8 hex chars).
+pub fn code_bucket(token: &str) -> String {
+    token.chars().take(8).collect()
+}
+
+/// A token as sent by a client: exactly 64 hex characters.
+pub fn is_code_token(token: &str) -> bool {
+    token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 #[allow(dead_code)]
 pub fn hmac_sha256_hex(key: &[u8], data: &str) -> String {
     const BLOCK_SIZE: usize = 64;
@@ -175,7 +198,10 @@ pub struct Server {
     pub encrypted_name: Option<Vec<u8>>,
     pub name_nonce: Option<Vec<u8>>,
     pub owner_id: String,
-    pub invite_code_hash: String,
+    /// Deterministic lookup token for this server's invite code (never the
+    /// code itself). `None` only for a server whose code row predates the
+    /// token write — the column is written by every create/regenerate path.
+    pub code_token: Option<String>,
     pub joins_disabled: bool,
     pub created_at: String,
     pub server_picture_file_id: Option<String>,
@@ -389,6 +415,40 @@ pub struct FileRecord {
     pub mime_nonce: Option<Vec<u8>>,
 }
 
+/// Columns this build's code writes, per table. A database that lacks any of
+/// them predates the current schema and has to be migrated (an imported backup,
+/// for instance); one that has them all is already current.
+pub const REQUIRED_SCHEMA_COLUMNS: &[(&str, &str)] = &[
+    ("users", "code_token"),
+    ("users", "code_bucket"),
+    ("users", "encrypted_friend_code"),
+    ("users", "friend_code_salt"),
+    ("users", "friend_code_nonce"),
+    ("users", "login_public_key"),
+    ("servers", "code_token"),
+    ("servers", "code_bucket"),
+    ("servers", "encrypted_invite_code"),
+    ("servers", "invite_code_salt"),
+    ("servers", "invite_code_nonce"),
+];
+
+/// Columns from [`REQUIRED_SCHEMA_COLUMNS`] that `conn` lacks, as
+/// `table.column`. A missing table reports all of its columns.
+pub fn missing_required_columns(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for (table, column) in REQUIRED_SCHEMA_COLUMNS {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            rusqlite::params![table, column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            missing.push(format!("{}.{}", table, column));
+        }
+    }
+    Ok(missing)
+}
+
 impl Database {
     /// Checkpoint the WAL to ensure all pending writes are flushed to the main DB file.
     /// Call this BEFORE overwriting the database file (e.g. before import) to prevent
@@ -400,12 +460,34 @@ impl Database {
         Ok(())
     }
 
-    /// Reconnect to the database at the given path (used after import)
+    /// Reconnect to the database at the given path (used after import).
+    ///
+    /// The imported file was written by whatever build produced the backup, so
+    /// its schema is not necessarily this build's schema. Opening it without
+    /// migrating leaves every later write erroring with a raw "table … has no
+    /// column named …", so a database that is behind this build's schema is
+    /// migrated here, before any query runs. A database that already has every
+    /// required column is left untouched: an admin who forced in a backup that
+    /// failed its integrity check still gets it served, while writing to it
+    /// would fail on the damage itself.
     pub fn reconnect(&self, path: &str) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        *conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA max_length=4294967296;").map_err(|e| e.to_string())?;
-        Ok(())
+        let missing = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            *conn = Connection::open(path).map_err(|e| e.to_string())?;
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA max_length=4294967296;").map_err(|e| e.to_string())?;
+            missing_required_columns(&conn)
+                .map_err(|e| format!("Imported database schema could not be read: {}", e))?
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.run_migrations().map_err(|e| {
+            format!(
+                "Imported database could not be migrated to this build's schema (missing {}): {}",
+                missing.join(", "),
+                e
+            )
+        })
     }
 
     pub fn new(path: &str, upload_dir: &str) -> Result<Self, rusqlite::Error> {
@@ -483,143 +565,65 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_dm_keys_channel_user ON dm_keys(dm_channel_id, user_id);",
             );
         }
-        let _ = conn.execute_batch(include_str!("../migrations/006_hashed_codes.sql"));
         let _ = conn.execute_batch(include_str!("../migrations/007_files.sql"));
         // Migration 008: run each ALTER TABLE separately so one failure doesn't block the other
         let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN message_nonce TEXT");
         let _ = conn.execute_batch("ALTER TABLE dm_messages ADD COLUMN message_nonce TEXT");
 
-        // --- invite_code_hash on servers ---
-        // First, make the old invite_code column nullable (SQLite can't DROP COLUMN easily)
-        let invite_col_nullable: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('servers') WHERE name = 'invite_code' AND \"notnull\" = 0",
-                [],
-                |row| row.get(0),
-            )?;
-        let invite_col_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('servers') WHERE name = 'invite_code'",
-                [],
-                |row| row.get(0),
-            )?;
-        if invite_col_exists && !invite_col_nullable {
-            // SQLite doesn't support ALTER COLUMN, so we need to recreate the table
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS servers_new (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    owner_id TEXT NOT NULL,
-                    invite_code TEXT,
-                    invite_code_hash TEXT,
-                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-                );
-                INSERT INTO servers_new (id, name, owner_id, invite_code, created_at)
-                    SELECT id, name, owner_id, invite_code, created_at FROM servers;
-                DROP TABLE servers;
-                ALTER TABLE servers_new RENAME TO servers;"
-            )?;
-        }
-        let invite_hash_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('servers') WHERE name = 'invite_code_hash'",
-                [],
-                |row| row.get(0),
-            )?;
-        if !invite_hash_exists {
-            conn.execute("ALTER TABLE servers ADD COLUMN invite_code_hash TEXT", [])?;
-        }
-        // Backfill any NULL hashes from the old plaintext invite_code column.
-        {
-            let has_plain: bool = conn
+        // --- code tokens for friend/invite codes ---
+        // ONE lookup path for both codes. The client derives a deterministic
+        // SHA-256 token over "E2Ecodev1|<NORMALIZED CODE>"; the bucket is the
+        // token's first 8 hex chars. The server stores only (bucket, token)
+        // plus the owner-password-encrypted copy of the code itself. The old
+        // per-row salted HMACs, their O(N) scan and the unsalted fallback
+        // branch are gone (pre-release rule: one format, one code path).
+        let _ = conn.execute("DROP INDEX IF EXISTS idx_servers_invite_code_hash", []);
+        let _ = conn.execute("DROP INDEX IF EXISTS idx_users_friend_code_hash", []);
+        // Retired hash columns exist only for the deleted format: drop them
+        // first (servers.invite_code_salt is reused below with a new meaning).
+        for (table, column) in [
+            ("servers", "invite_code_hash"),
+            ("servers", "invite_code_salt"),
+            ("users", "friend_code_hash"),
+            ("users", "friend_code_hash_salt"),
+        ] {
+            let exists: bool = conn
                 .query_row(
-                    "SELECT COUNT(*) > 0 FROM pragma_table_info('servers') WHERE name = 'invite_code'",
-                    [],
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                    params![table, column],
                     |row| row.get(0),
-                )?;
-            if has_plain {
-                let ids: Vec<(String, String)> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, invite_code FROM servers WHERE invite_code_hash IS NULL AND invite_code IS NOT NULL",
-                    )?;
-                    let rows = stmt.query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?;
-                    let mut v = Vec::new();
-                    for r in rows { v.push(r?); }
-                    v
-                };
-                for (id, code) in ids {
-                    let hash = sha256_hex(&code);
-                    conn.execute(
-                        "UPDATE servers SET invite_code_hash = ?1 WHERE id = ?2",
-                        params![hash, id],
-                    )?;
-                }
+                )
+                .unwrap_or(false);
+            if exists {
+                conn.execute(&format!("ALTER TABLE {} DROP COLUMN {}", table, column), [])?;
+            }
+        }
+        for (table, column) in [
+            ("users", "code_token"),
+            ("users", "code_bucket"),
+            ("servers", "code_token"),
+            ("servers", "code_bucket"),
+            ("servers", "encrypted_invite_code"),
+            ("servers", "invite_code_salt"),
+            ("servers", "invite_code_nonce"),
+            ("servers", "pending_invite_handoff"),
+            ("servers", "pending_invite_handoff_nonce"),
+            ("servers", "pending_invite_handoff_sender"),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} TEXT", table, column), [])?;
             }
         }
         conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_invite_code_hash ON servers(invite_code_hash)",
-        )?;
-
-        // --- friend_code_hash on users ---
-        let friend_hash_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'friend_code_hash'",
-                [],
-                |row| row.get(0),
-            )?;
-        if !friend_hash_exists {
-            conn.execute("ALTER TABLE users ADD COLUMN friend_code_hash TEXT", [])?;
-        }
-        // Backfill friend codes for users missing them.
-        {
-            let has_friend_code_col: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'friend_code'",
-                    [],
-                    |row| row.get(0),
-                )?;
-            let ids_without_hash: Vec<(String, Option<String>)> = {
-                let mut stmt = if has_friend_code_col {
-                    conn.prepare(
-                        "SELECT id, friend_code FROM users WHERE friend_code_hash IS NULL",
-                    )?
-                } else {
-                    conn.prepare(
-                        "SELECT id, NULL FROM users WHERE friend_code_hash IS NULL",
-                    )?
-                };
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                })?;
-                let mut v = Vec::new();
-                for r in rows { v.push(r?); }
-                v
-            };
-            for (id, maybe_code) in ids_without_hash {
-                let code = match maybe_code {
-                    Some(c) => c,
-                    None => {
-                        let new_code = Self::generate_friend_code();
-                        if has_friend_code_col {
-                            conn.execute(
-                                "UPDATE users SET friend_code = ?1 WHERE id = ?2",
-                                params![new_code, id],
-                            )?;
-                        }
-                        new_code
-                    }
-                };
-                let hash = sha256_hex(&code);
-                conn.execute(
-                    "UPDATE users SET friend_code_hash = ?1 WHERE id = ?2",
-                    params![hash, id],
-                )?;
-            }
-        }
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_friend_code_hash ON users(friend_code_hash)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_code ON servers(code_bucket, code_token);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_code ON users(code_bucket, code_token);",
         )?;
 
         // Migration 009: key escrow
@@ -660,19 +664,6 @@ impl Database {
         let _ = conn.execute_batch("ALTER TABLE dm_messages ADD COLUMN profile_key_nonce TEXT");
         let _ = conn.execute_batch("ALTER TABLE dm_messages ADD COLUMN encrypted_banner_key TEXT");
         let _ = conn.execute_batch("ALTER TABLE dm_messages ADD COLUMN banner_key_nonce TEXT");
-
-        // Migration 019: friend_requests_disabled
-        let fr_disabled_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'friend_requests_disabled'",
-                [],
-                |row| row.get::<_, i32>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);
-        if !fr_disabled_exists {
-            conn.execute("ALTER TABLE users ADD COLUMN friend_requests_disabled INTEGER NOT NULL DEFAULT 0", [])?;
-        }
 
         // Migration 021: profile background color
         let bg_color_exists: bool = conn
@@ -1104,6 +1095,23 @@ impl Database {
         if !fr_hash_exists {
             let _ = conn.execute("ALTER TABLE users ADD COLUMN friend_requests_disabled_hash TEXT", []);
         }
+        // The plaintext friend_requests_disabled column is gone: the client-key
+        // HMAC hash added above is the only source of the setting.
+        let fr_plain_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'friend_requests_disabled'",
+                [],
+                |row| row.get::<_, i32>(0),
+            )
+            .map(|c| c > 0)
+            .unwrap_or(false);
+        if fr_plain_exists {
+            if let Err(e) = conn.execute("ALTER TABLE users DROP COLUMN friend_requests_disabled", []) {
+                // Loud on purpose: the column must not survive on an existing
+                // database while every read/write ignores it.
+                tracing::warn!("drop of legacy plaintext friend_requests_disabled failed: {}", e);
+            }
+        }
         for col in ["username_color", "username_border_color", "profile_background_color"] {
             let col_exists: bool = conn
                 .query_row(
@@ -1253,8 +1261,8 @@ impl Database {
         // and add request_id_hash for friend accept/decline anti-enumeration.
         let _ = conn.execute_batch(include_str!("../migrations/039_social_graph_hashes.sql"));
 
-        // Migration 040: Add invite_code_salt and friend_code_hash_salt columns for salted invite/friend codes
-        let _ = conn.execute_batch(include_str!("../migrations/040_invite_code_salt.sql"));
+        // Migration 040 (retired): salted invite/friend-code hashes are gone;
+        // codes are matched by a single deterministic token now.
 
         // Migration 041: encrypted_sticker_name — encrypt sticker/emoji names with identity key
         let _ = conn.execute_batch(include_str!("../migrations/041_encrypted_sticker_name.sql"));
@@ -1411,6 +1419,15 @@ impl Database {
         // have not signed in since the upgrade keep working.
         let _ = conn.execute_batch("ALTER TABLE users ADD COLUMN identity_pq_public_key BLOB");
 
+        // Audit A6: proof-of-possession for the published ML-KEM key. 1 when the
+        // client signed `(user_id, key)` with its login key. A stolen session
+        // token could otherwise swap the victim's PQ key and silently black-hole
+        // every hybrid envelope addressed to them. Rows published before this
+        // column existed stay 0 and keep working (they are just unverified).
+        let _ = conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN identity_pq_key_verified INTEGER DEFAULT 0",
+        );
+
         // Migration 096 (B5 follow-up): scrub raw IPs from admin_audit rows
         // written by older builds, before log_admin_action switched to
         // server-keyed HMAC pseudonyms. Those rows still hold the client
@@ -1424,6 +1441,7 @@ impl Database {
              WHERE ip IS NOT NULL AND ip <> '*.*.*.*' \
                AND ip NOT LIKE 'h1\\_%' ESCAPE '\\';",
         );
+
 
         // Data migration: normalize legacy space-separated CURRENT_TIMESTAMP values
         // ("YYYY-MM-DD HH:MM:SS") to fixed-width RFC3339 ("YYYY-MM-DDTHH:MM:SS.000000Z")
@@ -1463,19 +1481,6 @@ impl Database {
         Ok(())
     }
 
-    /// 8-character friend code: A-Z, 2-9 (no 0/O/1/I to avoid ambiguous chars).
-    fn generate_friend_code() -> String {
-        use rand::Rng;
-        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        let mut rng = rand::thread_rng();
-        (0..8)
-            .map(|_| {
-                let idx = rng.gen_range(0..ALPHABET.len());
-                ALPHABET[idx] as char
-            })
-            .collect()
-    }
-
     /// Prepare a SQL statement for admin diagnostic queries.
     /// Returns `Ok(None)` if the table or referenced column doesn't exist
     /// (dropped by a schema migration) so the caller can return an empty result
@@ -1500,19 +1505,26 @@ impl Database {
     /// only accepts a nonce-bound signature made with the matching private key —
     /// the transmitted credential can never be replayed.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_user(&self, username: &str, password_hash: &str, identity_public_key: Option<&[u8]>, identity_pq_public_key: Option<&[u8]>, friend_code_hash: Option<&str>, friend_code_hash_salt: Option<&str>, encrypted_friend_code: Option<&str>, friend_code_salt: Option<&str>, friend_code_nonce: Option<&str>, encrypted_hash_key: Option<&str>, hash_key_salt: Option<&str>, hash_key_nonce: Option<&str>, login_public_key: Option<&str>) -> Result<User, String> {
+    pub fn create_user(&self, username: &str, password_hash: &str, identity_public_key: Option<&[u8]>, identity_pq_public_key: Option<&[u8]>, code_token: Option<&str>, code_bucket: Option<&str>, encrypted_friend_code: Option<&str>, friend_code_salt: Option<&str>, friend_code_nonce: Option<&str>, encrypted_hash_key: Option<&str>, hash_key_salt: Option<&str>, hash_key_nonce: Option<&str>, login_public_key: Option<&str>) -> Result<User, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let id = Uuid::new_v4().to_string();
 
         conn.execute(
-            "INSERT INTO users (id, username, password_hash, identity_public_key, identity_pq_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![id, username, password_hash, identity_public_key, identity_pq_public_key, friend_code_hash, friend_code_hash_salt, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key],
+            "INSERT INTO users (id, username, password_hash, identity_public_key, identity_pq_public_key, code_token, code_bucket, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![id, username, password_hash, identity_public_key, identity_pq_public_key, code_token, code_bucket, encrypted_friend_code, friend_code_salt, friend_code_nonce, encrypted_hash_key, hash_key_salt, hash_key_nonce, login_public_key],
         )
         .map_err(|e| {
-            if e.to_string().contains("UNIQUE") {
+            let msg = e.to_string();
+            // Two different unique indexes can fail here: the username and the
+            // code token. They must stay distinguishable, because a drawn code
+            // that is taken is simply redrawn by the client, while a taken
+            // username is the user's to change.
+            if msg.contains("code_bucket") || msg.contains("code_token") {
+                "Friend code already taken".to_string()
+            } else if msg.contains("UNIQUE") {
                 "Username already taken".to_string()
             } else {
-                e.to_string()
+                msg
             }
         })?;
 
@@ -1856,9 +1868,32 @@ impl Database {
 
     pub fn save_pending_event(&self, user_id: &str, server_id: &str, event_type: &str, affected_user_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // One row per (recipient, server, event, subject). A key_needed row now
+        // survives delivery until the key actually arrives, and the join path, the
+        // key-heartbeat and the get_server_keys path all raise the same one —
+        // without this an offline member piles up identical rows every heartbeat.
         conn.execute(
-            "INSERT INTO pending_events (user_id, server_id, event_type, affected_user_id) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO pending_events (user_id, server_id, event_type, affected_user_id)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM pending_events
+                 WHERE user_id = ?1 AND server_id = ?2 AND event_type = ?3 AND affected_user_id = ?4
+             )",
             params![user_id, server_id, event_type, affected_user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Drop the queued key_needed rows for one (server, member) pair. Called when
+    /// that member's key is finally stored, so a delivered requirement stops being
+    /// replayed on every reconnect.
+    pub fn clear_pending_key_events(&self, server_id: &str, affected_user_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM pending_events
+             WHERE server_id = ?1 AND affected_user_id = ?2 AND event_type = 'key_needed'",
+            params![server_id, affected_user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -1879,8 +1914,15 @@ impl Database {
             .filter_map(|r| r.ok())
             .collect();
 
-        conn.execute("DELETE FROM pending_events WHERE user_id = ?1", params![user_id])
-            .map_err(|e| e.to_string())?;
+        // key_needed is a *requirement*, not a notice: it stays queued until the
+        // member actually holds the key (clear_pending_key_events). Deleting it on
+        // delivery is what lost the request forever when the reconnecting member
+        // had nothing to upload or the upload failed.
+        conn.execute(
+            "DELETE FROM pending_events WHERE user_id = ?1 AND event_type <> 'key_needed'",
+            params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
 
         Ok(events)
     }
@@ -2179,32 +2221,20 @@ impl Database {
 
     // --- Servers ---
 
-    pub fn create_server(&self, owner_id: &str, invite_code_hash: &str, invite_code_salt: &str, encrypted_name: Option<&[u8]>, name_nonce: Option<&[u8]>, channel_encrypted_name: Option<&[u8]>, channel_name_nonce: Option<&[u8]>, voice_channel_encrypted_name: Option<&[u8]>, voice_channel_name_nonce: Option<&[u8]>) -> Result<Server, String> {
+    pub fn create_server(&self, owner_id: &str, code_token: &str, code_bucket: &str, encrypted_invite_code: Option<(&str, &str, &str)>, encrypted_name: Option<&[u8]>, name_nonce: Option<&[u8]>, channel_encrypted_name: Option<&[u8]>, channel_name_nonce: Option<&[u8]>, voice_channel_encrypted_name: Option<&[u8]>, voice_channel_name_nonce: Option<&[u8]>) -> Result<Server, String> {
+        let (enc_invite, enc_invite_salt, enc_invite_nonce) = match encrypted_invite_code {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let server_id = Uuid::new_v4().to_string();
         let general_id = Uuid::new_v4().to_string();
 
-        let has_name_col: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('servers') WHERE name = 'name'",
-                [],
-                |row| row.get::<_, i32>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);
-        if has_name_col {
-            conn.execute(
-                "INSERT INTO servers (id, owner_id, invite_code_hash, invite_code_salt, encrypted_name, name_nonce, name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
-                params![server_id, owner_id, invite_code_hash, invite_code_salt, encrypted_name, name_nonce],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT INTO servers (id, owner_id, invite_code_hash, invite_code_salt, encrypted_name, name_nonce) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![server_id, owner_id, invite_code_hash, invite_code_salt, encrypted_name, name_nonce],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        conn.execute(
+            "INSERT INTO servers (id, owner_id, code_token, code_bucket, encrypted_invite_code, invite_code_salt, invite_code_nonce, encrypted_name, name_nonce) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![server_id, owner_id, code_token, code_bucket, enc_invite, enc_invite_salt, enc_invite_nonce, encrypted_name, name_nonce],
+        )
+        .map_err(|e| e.to_string())?;
 
         conn.execute(
             "INSERT INTO server_members (user_id, server_id, role) VALUES (?1, ?2, 'owner')",
@@ -2228,54 +2258,24 @@ impl Database {
             params![voice_cat_id, server_id],
         ).map_err(|e| e.to_string())?;
 
-        // Check if channels table has encrypted_name and name_nonce columns
-        let has_ch_name_col: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('channels') WHERE name = 'encrypted_name'",
-                [],
-                |row| row.get::<_, i32>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);
-        let has_ch_nonce_col: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('channels') WHERE name = 'name_nonce'",
-                [],
-                |row| row.get::<_, i32>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);        if has_ch_name_col && has_ch_nonce_col {
-            conn.execute(
-                "INSERT INTO channels (id, server_id, encrypted_name, name_nonce, type, position, category_id) VALUES (?1, ?2, ?3, ?4, 'text', 0, ?5)",
-                params![general_id, server_id, channel_encrypted_name, channel_name_nonce, text_cat_id],
-            ).map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT INTO channels (id, server_id, type, position, category_id) VALUES (?1, ?2, 'text', 0, ?3)",
-                params![general_id, server_id, text_cat_id],
-            ).map_err(|e| e.to_string())?;
-        }
+        conn.execute(
+            "INSERT INTO channels (id, server_id, encrypted_name, name_nonce, type, position, category_id) VALUES (?1, ?2, ?3, ?4, 'text', 0, ?5)",
+            params![general_id, server_id, channel_encrypted_name, channel_name_nonce, text_cat_id],
+        ).map_err(|e| e.to_string())?;
 
         // Create a default voice channel in the Voice Channels category
         let voice_ch_id = uuid::Uuid::new_v4().to_string();
-        if has_ch_name_col && has_ch_nonce_col && voice_channel_encrypted_name.is_some() {
-            conn.execute(
-                "INSERT INTO channels (id, server_id, encrypted_name, name_nonce, type, position, category_id) VALUES (?1, ?2, ?3, ?4, 'voice', 0, ?5)",
-                params![voice_ch_id, server_id, voice_channel_encrypted_name, voice_channel_name_nonce, voice_cat_id],
-            ).map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT INTO channels (id, server_id, type, position, category_id) VALUES (?1, ?2, 'voice', 0, ?3)",
-                params![voice_ch_id, server_id, voice_cat_id],
-            ).map_err(|e| e.to_string())?;
-        }
+        conn.execute(
+            "INSERT INTO channels (id, server_id, encrypted_name, name_nonce, type, position, category_id) VALUES (?1, ?2, ?3, ?4, 'voice', 0, ?5)",
+            params![voice_ch_id, server_id, voice_channel_encrypted_name, voice_channel_name_nonce, voice_cat_id],
+        ).map_err(|e| e.to_string())?;
 
         Ok(Server {
             id: server_id,
             encrypted_name: encrypted_name.map(|v| v.to_vec()),
             name_nonce: name_nonce.map(|v| v.to_vec()),
             owner_id: owner_id.to_string(),
-            invite_code_hash: invite_code_hash.to_string(),
+            code_token: Some(code_token.to_string()),
             joins_disabled: false,
             created_at: String::new(),
             server_picture_file_id: None,
@@ -2331,7 +2331,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT s.id, s.encrypted_name, s.name_nonce, s.owner_id, COALESCE(s.invite_code_hash, ''), COALESCE(s.joins_disabled, 0), s.server_picture_file_id, s.server_picture_file_id_hash, s.encrypted_server_picture_key, s.server_picture_key_nonce, s.group_id
+                "SELECT s.id, s.encrypted_name, s.name_nonce, s.owner_id, s.code_token, COALESCE(s.joins_disabled, 0), s.server_picture_file_id, s.server_picture_file_id_hash, s.encrypted_server_picture_key, s.server_picture_key_nonce, s.group_id
                  FROM servers s
                  INNER JOIN server_members sm ON s.id = sm.server_id
                  WHERE sm.user_id = ?1
@@ -2345,7 +2345,7 @@ impl Database {
                     encrypted_name: row.get(1)?,
                     name_nonce: row.get(2)?,
                     owner_id: row.get(3)?,
-                    invite_code_hash: row.get(4)?,
+                    code_token: row.get(4)?,
                     joins_disabled: row.get::<_, i64>(5)? != 0,
                     created_at: String::new(),
                     server_picture_file_id: row.get(6)?,
@@ -2393,52 +2393,25 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn find_server_by_invite_code(&self, code: &str, hmac_key: &[u8]) -> Result<(String, bool), String> {
+    /// Single lookup by (bucket, token). No scan, no fallback: the client token
+    /// is the only stored form of an invite code.
+    pub fn find_server_by_invite_code(&self, code_token: &str, code_bucket: &str) -> Result<String, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let code_upper = code.trim().to_uppercase();
-
-        // Try unsalted lookup first (backward compat)
-        // Old records may have either HMAC-SHA256 (old client registrations) or
-        // plain SHA-256 (migration backfill of legacy data). Try both.
-        let unsalted_hmac = hmac_sha256_hex(hmac_key, &code_upper);
-        if let Ok(server_id) = conn.query_row::<String, _, _>(
-            "SELECT id FROM servers WHERE (invite_code_hash = ?1 OR invite_code_hash = ?2) AND (invite_code_salt IS NULL OR invite_code_salt = '')",
-            params![unsalted_hmac, sha256_hex(&code_upper)],
+        conn.query_row(
+            "SELECT id FROM servers WHERE code_bucket = ?1 AND code_token = ?2",
+            params![code_bucket, code_token],
             |row| row.get(0),
-        ) {
-            return Ok((server_id, false));
-        }
-
-        // Try salted lookup: iterate servers with a salt
-        let mut stmt = conn.prepare(
-            "SELECT id, invite_code_hash, COALESCE(invite_code_salt, '') FROM servers WHERE invite_code_salt IS NOT NULL AND invite_code_salt != ''"
-        ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }).map_err(|e| e.to_string())?;
-
-        for row in rows {
-            let (sid, stored_hash, salt) = row.map_err(|e| e.to_string())?;
-            let computed = hmac_sha256_hex(hmac_key, &format!("{}{}", salt, code_upper));
-            if computed == stored_hash {
-                return Ok((sid, true));
-            }
-        }
-
-        Err("Invalid invite code".to_string())
+        )
+        .map_err(|_| "Invalid invite code".to_string())
     }
 
-    pub fn join_server_by_invite(&self, code: &str, user_id: &str, hmac_key: &[u8]) -> Result<Server, String> {
-        let (server_id, _was_salted) = self.find_server_by_invite_code(code, hmac_key)?;
+    pub fn join_server_by_invite(&self, code_token: &str, code_bucket: &str, user_id: &str) -> Result<Server, String> {
+        let server_id = self.find_server_by_invite_code(code_token, code_bucket)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
 
         let server: Server = conn
             .query_row(
-                "SELECT id, encrypted_name, name_nonce, owner_id, COALESCE(invite_code_hash, ''), COALESCE(joins_disabled, 0), server_picture_file_id, COALESCE(server_picture_file_id_hash, ''), encrypted_server_picture_key, server_picture_key_nonce FROM servers WHERE id = ?1",
+                "SELECT id, encrypted_name, name_nonce, owner_id, code_token, COALESCE(joins_disabled, 0), server_picture_file_id, COALESCE(server_picture_file_id_hash, ''), encrypted_server_picture_key, server_picture_key_nonce FROM servers WHERE id = ?1",
                 params![server_id],
                 |row| {
                     Ok(Server {
@@ -2446,7 +2419,7 @@ impl Database {
                         encrypted_name: row.get(1)?,
                         name_nonce: row.get(2)?,
                         owner_id: row.get(3)?,
-                        invite_code_hash: row.get(4)?,
+                        code_token: row.get(4)?,
                         joins_disabled: row.get::<_, i64>(5)? != 0,
                         created_at: String::new(),
                         server_picture_file_id: row.get(6)?,
@@ -2510,17 +2483,109 @@ impl Database {
         Ok(())
     }
 
-    /// Invite rotation. Permission (MANAGE_SERVER) is enforced by the caller.
-    pub fn regenerate_invite(&self, server_id: &str, user_id: &str, new_invite_code_hash: &str, new_invite_code_salt: &str) -> Result<(), String> {
-        let _ = user_id;
+    /// Invite rotation with the new owner-password-encrypted copy. Owner-only
+    /// (enforced by the caller): nobody else holds the password that unlocks
+    /// the stored code, so nobody else may replace it.
+    pub fn regenerate_invite(&self, server_id: &str, code_token: &str, code_bucket: &str, encrypted_invite_code: Option<(&str, &str, &str)>) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
+        let (enc, enc_salt, enc_nonce) = match encrypted_invite_code {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
         conn.execute(
-            "UPDATE servers SET invite_code_hash = ?1, invite_code_salt = ?2 WHERE id = ?3",
-            params![new_invite_code_hash, new_invite_code_salt, server_id],
+            "UPDATE servers SET code_token = ?1, code_bucket = ?2, encrypted_invite_code = ?3, invite_code_salt = ?4, invite_code_nonce = ?5, pending_invite_handoff = NULL, pending_invite_handoff_nonce = NULL, pending_invite_handoff_sender = NULL WHERE id = ?6",
+            params![code_token, code_bucket, enc, enc_salt, enc_nonce, server_id],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 
+    /// The server's current invite-code token (used to verify a re-encryption
+    /// without rotating the code).
+    pub fn get_invite_code_token(&self, server_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT code_token FROM servers WHERE id = ?1",
+            params![server_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// The owner-password-encrypted invite code (ciphertext, KDF salt, nonce).
+    pub fn get_encrypted_invite_code(&self, server_id: &str) -> Result<(String, String, String), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT encrypted_invite_code, invite_code_salt, invite_code_nonce FROM servers WHERE id = ?1",
+            params![server_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        )
+        .map_err(|_| "No encrypted invite code set".to_string())
+    }
+
+    /// The pending invite-code handoff for a NEW owner: the code wrapped to
+    /// their identity key by the previous owner. Owner-only, and consumed once
+    /// (the client re-stores it under its own password, which clears it).
+    pub fn get_invite_handoff(&self, server_id: &str, user_id: &str) -> Result<(String, String, String), String> {
+        if !self.is_server_owner(user_id, server_id)? {
+            return Err("Only the server owner can take the invite code".to_string());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT pending_invite_handoff, pending_invite_handoff_nonce, pending_invite_handoff_sender FROM servers WHERE id = ?1",
+            params![server_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        )
+        .map_err(|_| "No pending invite-code handoff".to_string())
+    }
+
+    /// Hand a server to another member. The outgoing owner wraps the invite
+    /// code to the new owner's identity key first; the plaintext never reaches
+    /// this function, and the old password-encrypted copy (which only the old
+    /// owner can open) is removed in the same statement.
+    pub fn transfer_server_ownership(&self, server_id: &str, old_owner_id: &str, new_owner_id: &str, handoff_ciphertext: &str, handoff_nonce: &str, handoff_sender_public_key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let owns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM servers WHERE id = ?1 AND owner_id = ?2",
+                params![server_id, old_owner_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if owns == 0 {
+            return Err("Only the server owner can transfer ownership".to_string());
+        }
+        if old_owner_id == new_owner_id {
+            return Err("You already own this server".to_string());
+        }
+        let target_is_member: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM server_members WHERE server_id = ?1 AND user_id = ?2",
+                params![server_id, new_owner_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if target_is_member == 0 {
+            return Err("The new owner must be a member of this server".to_string());
+        }
+        conn.execute(
+            "UPDATE servers SET owner_id = ?1, encrypted_invite_code = NULL, invite_code_salt = NULL, invite_code_nonce = NULL, pending_invite_handoff = ?2, pending_invite_handoff_nonce = ?3, pending_invite_handoff_sender = ?4 WHERE id = ?5",
+            params![new_owner_id, handoff_ciphertext, handoff_nonce, handoff_sender_public_key, server_id],
+        )
+        .map_err(|e| e.to_string())?;
+        // Membership role swaps: the old owner is a regular member in every
+        // respect (owner-only permissions come from servers.owner_id, which no
+        // longer names them), and the new owner is marked as the owner.
+        conn.execute(
+            "UPDATE server_members SET role = 'member' WHERE server_id = ?1 AND user_id = ?2",
+            params![server_id, old_owner_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE server_members SET role = 'owner' WHERE server_id = ?1 AND user_id = ?2",
+            params![server_id, new_owner_id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3238,6 +3303,38 @@ impl Database {
 
     // --- Identity Keys ---
 
+    /// Login (Ed25519) public key stored as a bare base64 string or, for
+    /// hybrid accounts, the v2 JSON key bundle. `None` for accounts created
+    /// before the replay-resistant login protocol.
+    pub fn get_login_public_key_by_id(&self, user_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT login_public_key FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// The published ML-KEM-768 key and whether possession of it was proven
+    /// (`false` also covers "no key published": the key is `None` then).
+    pub fn get_identity_pq_key_state(
+        &self,
+        user_id: &str,
+    ) -> Result<(Option<Vec<u8>>, bool), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT identity_pq_public_key, identity_pq_key_verified FROM users WHERE id = ?1",
+            params![user_id],
+            |row| {
+                let key: Option<Vec<u8>> = row.get(0)?;
+                let verified: Option<i64> = row.get(1)?;
+                Ok((key, verified.unwrap_or(0) != 0))
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn get_identity_public_key(&self, user_id: &str) -> Result<Vec<u8>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
@@ -3263,11 +3360,16 @@ impl Database {
     /// Store/replace the published ML-KEM-768 identity key (idempotent; clients
     /// derive it deterministically from their identity private key, so every
     /// device of one account publishes the same bytes).
-    pub fn set_identity_pq_public_key(&self, user_id: &str, key: &[u8]) -> Result<(), String> {
+    pub fn set_identity_pq_public_key(
+        &self,
+        user_id: &str,
+        key: &[u8],
+        verified: bool,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE users SET identity_pq_public_key = ?1 WHERE id = ?2",
-            params![key, user_id],
+            "UPDATE users SET identity_pq_public_key = ?1, identity_pq_key_verified = ?3 WHERE id = ?2",
+            params![key, user_id, if verified { 1i64 } else { 0i64 }],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -3949,12 +4051,12 @@ impl Database {
 
     // --- Friend Codes ---
 
-    /// Returns the friend_code_hash (used for matching)
+    /// Returns the friend-code lookup token (used for matching)
     pub fn get_friend_code(&self, user_id: &str) -> Result<String, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let code: Option<String> = conn
             .query_row(
-                "SELECT friend_code_hash FROM users WHERE id = ?1",
+                "SELECT code_token FROM users WHERE id = ?1",
                 params![user_id],
                 |row| row.get(0),
             )
@@ -3962,40 +4064,45 @@ impl Database {
         code.ok_or_else(|| "No friend code set".to_string())
     }
 
-    /// Returns the encrypted friend_code + salt + nonce (for password-based recovery)
-    pub fn get_encrypted_friend_code(&self, user_id: &str) -> Result<(String, String, String), String> {
+    /// Returns the encrypted friend_code + salt + nonce (for password-based
+    /// recovery) plus whether a lookup token is stored. The two can disagree:
+    /// an account that predates the code-token format has its password-encrypted
+    /// copy but no token, so its displayed code resolves to nobody.
+    pub fn get_encrypted_friend_code(&self, user_id: &str) -> Result<(String, String, String, bool), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT encrypted_friend_code, friend_code_salt, friend_code_nonce FROM users WHERE id = ?1",
+            "SELECT encrypted_friend_code, friend_code_salt, friend_code_nonce, COALESCE(code_token, '') FROM users WHERE id = ?1",
             params![user_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    !row.get::<_, String>(3)?.is_empty(),
                 ))
             },
         )
         .map_err(|_| "No encrypted friend code set".to_string())
     }
 
-    /// Update/regenerate the friend_code hash AND encrypted backup
-    pub fn update_encrypted_friend_code(&self, user_id: &str, new_code_hash: &str, hash_salt: &str, encrypted_friend_code: &str, salt: &str, nonce: &str) -> Result<(), String> {
+    /// Update/regenerate the friend-code token AND the password-encrypted backup
+    pub fn update_encrypted_friend_code(&self, user_id: &str, code_token: &str, code_bucket: &str, encrypted_friend_code: &str, salt: &str, nonce: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE users SET friend_code_hash = ?1, friend_code_hash_salt = ?2, encrypted_friend_code = ?3, friend_code_salt = ?4, friend_code_nonce = ?5 WHERE id = ?6",
-            params![new_code_hash, hash_salt, encrypted_friend_code, salt, nonce, user_id],
+            "UPDATE users SET code_token = ?1, code_bucket = ?2, encrypted_friend_code = ?3, friend_code_salt = ?4, friend_code_nonce = ?5 WHERE id = ?6",
+            params![code_token, code_bucket, encrypted_friend_code, salt, nonce, user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    /// Update only the friend_code_hash (for server-generated codes without encrypted backup)
-    pub fn update_friend_code_hash(&self, user_id: &str, new_code_hash: &str, hash_salt: &str) -> Result<(), String> {
+    /// Update only the friend-code token (for server-generated codes, whose
+    /// plaintext the server cannot encrypt under the user's password)
+    pub fn update_friend_code_token(&self, user_id: &str, code_token: &str, code_bucket: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE users SET friend_code_hash = ?1, friend_code_hash_salt = ?2 WHERE id = ?3",
-            params![new_code_hash, hash_salt, user_id],
+            "UPDATE users SET code_token = ?1, code_bucket = ?2 WHERE id = ?3",
+            params![code_token, code_bucket, user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -4018,73 +4125,25 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_user_by_friend_code(&self, code: &str, hmac_key: &[u8]) -> Result<User, String> {
+    /// Single lookup by (bucket, token). No scan, no fallback: the client token
+    /// is the only stored form of a friend code.
+    pub fn get_user_by_friend_code(&self, code_token: &str, code_bucket: &str) -> Result<User, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let code_upper = code.trim().to_uppercase();
-
-        // Try unsalted lookup first (backward compat)
-        // Old records may have either HMAC-SHA256 (old client registrations) or
-        // plain SHA-256 (migration backfill of legacy data). Try both in one query.
-        let unsalted_hmac = hmac_sha256_hex(hmac_key, &code_upper);
-        let unsalted_sha256 = sha256_hex(&code_upper);
-        if let Ok(user) = conn.query_row(
-            "SELECT id, username FROM users WHERE (friend_code_hash = ?1 OR friend_code_hash = ?2) AND (friend_code_hash_salt IS NULL OR friend_code_hash_salt = '')",
-            params![unsalted_hmac, unsalted_sha256],
-            |row| {
-                Ok(User {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                })
-            },
-        ) {
-            return Ok(user);
-        }
-
-        // Try salted lookup
-        let mut stmt = conn.prepare(
-            "SELECT id, username, friend_code_hash, COALESCE(friend_code_hash_salt, '') FROM users WHERE friend_code_hash IS NOT NULL AND friend_code_hash_salt IS NOT NULL AND friend_code_hash_salt != ''"
-        ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        }).map_err(|e| e.to_string())?;
-
-        for row in rows {
-            let (uid, uname, stored_hash, salt) = row.map_err(|e| e.to_string())?;
-            let computed = hmac_sha256_hex(hmac_key, &format!("{}{}", salt, code_upper));
-            if computed == stored_hash {
-                return Ok(User { id: uid, username: uname });
-            }
-        }
-
-        Err("No user with that friend code".to_string())
+        conn.query_row(
+            "SELECT id, username FROM users WHERE code_bucket = ?1 AND code_token = ?2",
+            params![code_bucket, code_token],
+            |row| Ok(User { id: row.get(0)?, username: row.get(1)? }),
+        )
+        .map_err(|_| "No user with that friend code".to_string())
     }
 
     // --- Friendships ---
 
-    pub fn get_friend_requests_disabled(&self, user_id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        // Legacy fallback: friend_requests_disabled_hash is the primary source.
-        // The handler derives the boolean from the hash using the HMAC key.
-        let disabled: i64 = conn
-            .query_row(
-                "SELECT COALESCE(friend_requests_disabled, 0) FROM users WHERE id = ?1",
-                params![user_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| "User not found".to_string())?;
-        Ok(disabled != 0)
-    }
-
-    pub fn set_friend_requests_disabled(&self, user_id: &str, disabled_hash: &str, disabled: bool) -> Result<(), String> {
+    pub fn set_friend_requests_disabled(&self, user_id: &str, disabled_hash: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE users SET friend_requests_disabled_hash = ?1, friend_requests_disabled = ?2 WHERE id = ?3",
-            params![disabled_hash, disabled as i64, user_id],
+            "UPDATE users SET friend_requests_disabled_hash = ?1 WHERE id = ?2",
+            params![disabled_hash, user_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -5392,7 +5451,43 @@ impl Database {
         .map_err(|_| "Message not found".to_string())
     }
 
-    /// Get the sender_user_id (raw UUID) of a server message.
+    /// Every conversation a file is attached to: `("channel", channel_id)` or
+    /// `("dm", dm_channel_id)`. Empty when no message carries the file (profile
+    /// pictures, banners, server icons, stickers, soundboard clips).
+    ///
+    /// Attachment authorization is decided by this, not by the uploader's social
+    /// graph: a file posted in a private channel or a DM belongs to the
+    /// conversations it was posted in — not to everyone who happens to share some
+    /// other server with the uploader. A forward adds one more conversation, and
+    /// the members of each of them may read it.
+    pub fn get_file_conversations(&self, file_id: &str) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // The messages tables keep the SHA-256 of the id in the `file_id` column
+        // (the send path hashes it before saving), so match the hash first and the
+        // raw id as well: both name the same file, so neither widens access.
+        let hash = sha256_hex(file_id);
+        let mut out = Vec::new();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT channel_id FROM messages WHERE file_id = ?1 OR file_id = ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![hash, file_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            out.push(("channel".to_string(), row.map_err(|e| e.to_string())?));
+        }
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT dm_channel_id FROM dm_messages WHERE file_id = ?1 OR file_id = ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![hash, file_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            out.push(("dm".to_string(), row.map_err(|e| e.to_string())?));
+        }
+        Ok(out)
+    }
+
     // --- E2E message search (blind index) ---
     // Clients store HMAC-SHA256 tokens per searchable keyword, keyed by a key
     // derived from the server/DM encryption key that the server never sees. The
@@ -6700,7 +6795,7 @@ impl Database {
             String,  // 4: display_name (legacy)
             String,  // 5: identity_public_key
             String,  // 6: profile_picture_file_id
-            i32,     // 7: friend_requests_disabled
+            Option<String>, // 7: friend_requests_disabled_hash
             String,  // 8: encrypted_friend_code
             String,  // 9: friend_code_salt
             String,  // 10: friend_code_nonce
@@ -6710,7 +6805,7 @@ impl Database {
             String,  // 14: profile_banner_file_id
             String,  // 15: description (legacy)
             String,  // 16: nickname (legacy)
-            String,  // 17: friend_code_hash
+            String,  // 17: code_token
             String,  // 18: encrypted_hash_key
             String,  // 19: hash_key_salt
             String,  // 20: hash_key_nonce
@@ -6720,7 +6815,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, username, password_hash, created_at, '' as display_name, COALESCE(hex(identity_public_key), ''), COALESCE(profile_picture_file_id, ''), COALESCE(friend_requests_disabled, 0), COALESCE(encrypted_friend_code, ''), COALESCE(friend_code_salt, ''), COALESCE(friend_code_nonce, ''), COALESCE(encrypted_profile_data, ''), COALESCE(encrypted_profile_salt, ''), COALESCE(encrypted_profile_nonce, ''), COALESCE(profile_banner_file_id, ''), '' as description, '' as nickname, COALESCE(friend_code_hash, ''), COALESCE(encrypted_hash_key, ''), COALESCE(hash_key_salt, ''), COALESCE(hash_key_nonce, '') FROM users ORDER BY created_at",
+                "SELECT id, username, password_hash, created_at, '' as display_name, COALESCE(hex(identity_public_key), ''), COALESCE(profile_picture_file_id, ''), friend_requests_disabled_hash, COALESCE(encrypted_friend_code, ''), COALESCE(friend_code_salt, ''), COALESCE(friend_code_nonce, ''), COALESCE(encrypted_profile_data, ''), COALESCE(encrypted_profile_salt, ''), COALESCE(encrypted_profile_nonce, ''), COALESCE(profile_banner_file_id, ''), '' as description, '' as nickname, COALESCE(code_token, ''), COALESCE(encrypted_hash_key, ''), COALESCE(hash_key_salt, ''), COALESCE(hash_key_nonce, '') FROM users ORDER BY created_at",
             )
             .map_err(|e| e.to_string())?;
         let users = stmt
@@ -6733,7 +6828,7 @@ impl Database {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
-                    row.get::<_, i32>(7)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, String>(8)?,
                     row.get::<_, String>(9)?,
                     row.get::<_, String>(10)?,
@@ -6758,7 +6853,7 @@ impl Database {
     pub fn list_all_servers_admin(&self) -> Result<Vec<Server>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, encrypted_name, name_nonce, owner_id, COALESCE(invite_code_hash, ''), COALESCE(joins_disabled, 0), COALESCE(created_at, ''), server_picture_file_id, server_picture_file_id_hash, encrypted_server_picture_key, server_picture_key_nonce, group_id FROM servers ORDER BY created_at")
+            .prepare("SELECT id, encrypted_name, name_nonce, owner_id, code_token, COALESCE(joins_disabled, 0), COALESCE(created_at, ''), server_picture_file_id, server_picture_file_id_hash, encrypted_server_picture_key, server_picture_key_nonce, group_id FROM servers ORDER BY created_at")
             .map_err(|e| e.to_string())?;
         let servers = stmt
             .query_map([], |row| {
@@ -6767,7 +6862,7 @@ impl Database {
                     encrypted_name: row.get(1)?,
                     name_nonce: row.get(2)?,
                     owner_id: row.get(3)?,
-                    invite_code_hash: row.get(4)?,
+                    code_token: row.get(4)?,
                     joins_disabled: row.get::<_, i64>(5)? != 0,
                     created_at: row.get(6)?,
                     server_picture_file_id: row.get(7)?,
@@ -9037,10 +9132,19 @@ impl Database {
 
     pub fn move_server_to_group(&self, user_id: &str, server_id: &str, group_id: Option<&str>) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE servers SET group_id = ?2 WHERE id = ?1",
-            rusqlite::params![server_id, group_id],
+        // Only a server the caller owns or belongs to can be moved, and a request
+        // that matches no row is an error: `UPDATE ... WHERE id = ?1` used to
+        // report success for an id that does not exist (or is not theirs), so a
+        // caller sending a missing id changed nothing and believed it worked.
+        let changed = conn.execute(
+            "UPDATE servers SET group_id = ?2 WHERE id = ?1 \
+             AND (owner_id = ?3 OR EXISTS (SELECT 1 FROM server_members m \
+                                           WHERE m.server_id = servers.id AND m.user_id = ?3))",
+            rusqlite::params![server_id, group_id, user_id],
         ).map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("server not found".into());
+        }
         Ok(())
     }
 
@@ -9623,7 +9727,7 @@ mod recursive_delete_tests {
         let fx = Fx::new("server");
         fx.user("owner");
         fx.user("member");
-        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let srv = fx.db.create_server("owner", "token", "bucket", Some(("enc", "salt", "nonce")), None, None, None, None, None, None).unwrap();
         let channels = fx.db.list_server_channels(&srv.id).unwrap();
         let text = channels.iter().find(|c| c.channel_type == "text").unwrap().id.clone();
 
@@ -9704,7 +9808,7 @@ mod recursive_delete_tests {
         let fx = Fx::new("channel");
         fx.user("owner");
         fx.user("member");
-        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let srv = fx.db.create_server("owner", "token", "bucket", Some(("enc", "salt", "nonce")), None, None, None, None, None, None).unwrap();
         let channels = fx.db.list_server_channels(&srv.id).unwrap();
         let text = channels.iter().find(|c| c.channel_type == "text").unwrap().id.clone();
         let voice = channels.iter().find(|c| c.channel_type == "voice").unwrap().id.clone();
@@ -9741,7 +9845,7 @@ mod recursive_delete_tests {
     fn deleting_an_attachment_message_shreds_it() {
         let fx = Fx::new("message");
         fx.user("owner");
-        let srv = fx.db.create_server("owner", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let srv = fx.db.create_server("owner", "token", "bucket", Some(("enc", "salt", "nonce")), None, None, None, None, None, None).unwrap();
         let text = fx.db.list_server_channels(&srv.id).unwrap()
             .into_iter().find(|c| c.channel_type == "text").unwrap().id;
         let (msg, file) = fx.populated_message(&text, "owner", "owner");
@@ -9800,7 +9904,7 @@ mod recursive_delete_tests {
         let fx = Fx::new("account");
         fx.user("gone");
         fx.user("partner");
-        let srv = fx.db.create_server("gone", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let srv = fx.db.create_server("gone", "token", "bucket", Some(("enc", "salt", "nonce")), None, None, None, None, None, None).unwrap();
         let text = fx.db.list_server_channels(&srv.id).unwrap()
             .into_iter().find(|c| c.channel_type == "text").unwrap().id;
         let (_m, server_file) = fx.populated_message(&text, "partner", "partner");
@@ -9875,7 +9979,7 @@ mod recursive_delete_tests {
     fn cancelling_refuses_a_referenced_file() {
         let fx = Fx::new("cancel-referenced");
         fx.user("a");
-        let srv = fx.db.create_server("a", "invite-hash", "salt", None, None, None, None, None, None).unwrap();
+        let srv = fx.db.create_server("a", "token", "bucket", Some(("enc", "salt", "nonce")), None, None, None, None, None, None).unwrap();
         let text = fx.db.list_server_channels(&srv.id).unwrap()
             .into_iter().find(|c| c.channel_type == "text").unwrap().id;
         let (msg, file) = fx.populated_message(&text, "a", "a");
@@ -9955,6 +10059,54 @@ mod admin_audit_ip_scrub_tests {
         let mut again = audit_ips(&db);
         again.sort();
         assert_eq!(again, want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_the_database_drops_the_legacy_plaintext_friend_requests_column() {
+        let root = temp_root("fr-legacy");
+        let path = format!("{}/test.db", root);
+        let uploads = format!("{}/uploads", root);
+
+        // First boot creates the schema and a user; the legacy plaintext column
+        // is then put back by hand, the way a database created before the hash
+        // column still has it.
+        let db = Database::new(&path, &uploads).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash) VALUES ('u1', 'alice', 'x')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN friend_requests_disabled INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Every startup runs the migration, not only a fresh database: the
+        // plaintext column goes, the row and the hash column stay.
+        let db = Database::new(&path, &uploads).unwrap();
+        let plain_cols: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'friend_requests_disabled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain_cols, 0, "plaintext friend_requests_disabled survived startup");
+        assert!(db.get_friend_requests_disabled_hash("u1").unwrap().is_none());
+        db.set_friend_requests_disabled("u1", "hash").unwrap();
+        assert_eq!(
+            db.get_friend_requests_disabled_hash("u1").unwrap().as_deref(),
+            Some("hash")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

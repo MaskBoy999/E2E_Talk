@@ -62,7 +62,7 @@ test.describe('Visual 2-user test', () => {
             const d = await r.json();
             return d[d.length - 1]?.id || '';
         });
-        const invite = await p1.evaluate((s: string) => localStorage.getItem('e2e_invite_' + s) || '', sid);
+        const invite = await p1.evaluate((s: string) => (window as any).fetchInviteCode(s) || '', sid);
 
         // Create voice channel
         await p1.evaluate(async (s: string) => {
@@ -89,7 +89,7 @@ test.describe('Visual 2-user test', () => {
             const r = await fetch('/api/invites/join', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + t },
-                body: JSON.stringify({ code: c })
+                body: JSON.stringify({ code_token: E2ECrypto.codeToken(c) })
             });
             return { ok: r.ok, data: await r.json() };
         }, invite);

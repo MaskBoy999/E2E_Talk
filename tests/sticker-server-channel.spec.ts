@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = process.env.BASE_URL || 'https://localhost:3443';
 
@@ -63,7 +64,7 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     const inviteCode = generateCode(8);
     const srv = await page.request.post(BASE + '/api/servers', {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name: serverName, invite_code: inviteCode },
+        data: { name: serverName, invite_code_token: codeToken(inviteCode)},
     });
     expect(srv.ok()).toBeTruthy();
     const server = await srv.json();
@@ -90,7 +91,7 @@ async function joinServerAndGetKey(pageOwner: any, pageJoiner: any, serverId: st
     const joinerToken = await pageJoiner.evaluate(() => localStorage.getItem('token'));
     await pageJoiner.request.post(BASE + '/api/invites/join', {
         headers: { Authorization: `Bearer ${joinerToken}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     await pageOwner.evaluate(async ({ sid, jPubKey, jUserId }) => {
         const serverKey = E2ECrypto.getServerKey(sid);
@@ -115,7 +116,7 @@ async function uploadStickerViaApi(page: any, token: string, imageBuffer: Buffer
     const fileKeyB64: string = await page.evaluate(async ({ fileId, pngBase64 }) => {
         const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         const blob = new Blob([encrypted], { type: 'application/octet-stream' });
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',

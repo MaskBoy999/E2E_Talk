@@ -571,6 +571,22 @@
             videoOverrides: function () { return JSON.parse(JSON.stringify(S._videoModeOverrides)); },
             cameraOverrides: function () { return JSON.parse(JSON.stringify(S._cameraModeOverrides)); },
             screenOverrides: function () { return JSON.parse(JSON.stringify(S._screenModeOverrides)); },
+            // Take-the-wheel state for tests: the arm flag, the live session
+            // with which side this client is on, and the queued requests.
+            twState: function () {
+                return {
+                    enabled: TW.enabled,
+                    session: TW.session ? JSON.parse(JSON.stringify(TW.session)) : null,
+                    pending: JSON.parse(JSON.stringify(TW.pending || [])),
+                    driving: twIsDriver(),
+                    // readyState of the control channel per peer: 'open' is the
+                    // only value that can carry input.
+                    channels: Object.keys(TW.channels).map(function (k) {
+                        var ch = TW.channels[k];
+                        return ch ? ch.readyState : 'none';
+                    }),
+                };
+            },
             lastAudioMode: function () { return S._lastAudioMode; },
         },
     };
@@ -1611,6 +1627,9 @@
     function leaveVoice() {
         var wasDm = S.roomType === 'dm';
         var wasConnected = S.connected;
+        // A wheel session dies with the call: the driver's view of the screen
+        // is the call, so leaving it takes the control path away.
+        if (TW.session) twEnd();
         // Stop ALL soundboard audio BEFORE teardown so we can still read voice state
         // for the WS stop message and so _sbAllPlaying is cleared while S is still valid.
         if (window._stopAllSoundboardAudioAll) window._stopAllSoundboardAudioAll();
@@ -2242,6 +2261,9 @@
         } else {
             addLocalTracksToAllPeers();
         }
+        // Sharing is what makes the wheel offerable at all; arming it here is
+        // what keeps the server flag from outliving the share.
+        twOnShareStarted();
         sendVoiceState();
         renderSelfPreview();
         renderPopup();
@@ -2732,6 +2754,8 @@
         stopVideoRelay('screen');
         stopScreenAudioRelay();
         S.screenOn = false;
+        // No share, no control path: drop whoever is holding the wheel.
+        twOnShareStopped();
         _boxSyncCallServiceTypes();
         sendVoiceState();
         renderSelfPreview();
@@ -2801,6 +2825,532 @@
                 if (deriveRoomKey()) deriveSignalKey();
             }).catch(function () { S._roomKeyFetching = null; });
         } catch (_) { S._roomKeyFetching = null; }
+    }
+
+    // ------------------------------------------------------------------
+    // Take the wheel
+    // ------------------------------------------------------------------
+    //
+    // A friend watching your screen share can be handed the wheel: their
+    // pointer, wheel and key events drive YOUR window. Nothing here touches a
+    // server — the handshake and the session live on the peer connection the
+    // call already has (the `take-wheel` data channel created in createPeer),
+    // so no input, and no record of who is driving whom, ever leaves the two
+    // machines.
+    //
+    // The owner is the only authority. Arming is opt-in (the switch beside the
+    // share) and dies with the share. An input event is applied only when this
+    // client is the accepted OWNER of a live session and the message arrived
+    // from the accepted requester on that peer's own channel, so a stray,
+    // replayed or misrouted message cannot drive anyone. Driving is therefore a
+    // strict two-party relation: A→B and B→A can never be live at once, because
+    // a client with a live session ignores new requests.
+    var TW = {
+        enabled: false,   // my opt-in; only meaningful while I share my screen
+        session: null,    // { id, role: 'owner'|'requester', status, requester, started_at }
+        pending: [],      // requests waiting on me, as owner
+        channels: {},     // peer uid -> RTCDataChannel
+        ticker: null,
+        lastX: 0,
+        lastY: 0,
+    };
+
+    // The wire carries client-keyed HMACs, not user ids, so every comparison
+    // between a raw uid and an id from the API goes through here.
+    function twHmac(id) {
+        try {
+            var hk = (typeof cachedHmacKey === 'function') ? cachedHmacKey() : null;
+            if (hk && typeof E2ECrypto !== 'undefined' && E2ECrypto.hmacHex) {
+                return E2ECrypto.hmacHex(hk, id);
+            }
+        } catch (_) {}
+        return id;
+    }
+
+    function twIsOwner() {
+        return !!(TW.session && TW.session.role === 'owner');
+    }
+    function twIsDriver() {
+        return !!(TW.session && TW.session.role === 'requester' && TW.session.status === 'active');
+    }
+    function twActive() {
+        return !!(TW.session && TW.session.status === 'active');
+    }
+
+    function twNewId() {
+        return 'tw-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    }
+
+    function twPeerUid() {
+        return (S.dmCallPartner && S.dmCallPartner.id) || null;
+    }
+
+    // The owner of the share is the only side allowed to arm or grant.
+    function twIsOwnerCapable() {
+        return S.roomType === 'dm' && !!S.screenOn && !!twPeerUid();
+    }
+
+    function twSetEnabled(on) {
+        if (on && !twIsOwnerCapable()) return;
+        TW.enabled = !!on;
+        if (!on) {
+            // Disarming drops whoever is driving: "stop letting them drive"
+            // has to end the session, not just hide the switch.
+            if (TW.session) twSendRaw(twPeerUid(), { t: 'tw-end' });
+            twDropSession();
+        }
+        twSyncTicker();
+        renderDmPanel();
+    }
+
+    function twRequest() {
+        if (TW.session) return;
+        var uid = twPeerUid();
+        if (!uid) return;
+        // Only while their share is actually on screen in this tab.
+        var pm = S.members[uid];
+        if (!pm || !pm.screen) return;
+        if (!twSendRaw(uid, { t: 'tw-req' })) {
+            showToast('Take the wheel: no direct link to them yet');
+            return;
+        }
+        TW.session = { id: 'pending', role: 'requester', status: 'pending', started_at: null };
+        twSyncTicker();
+        renderDmPanel();
+    }
+
+    function twAccept() {
+        var p = TW.pending && TW.pending[0];
+        if (!p) return;
+        TW.session = {
+            id: twNewId(),
+            role: 'owner',
+            status: 'active',
+            requester: p.requester,
+            started_at: new Date().toISOString(),
+        };
+        TW.pending = [];
+        twSendRaw(twPeerUid(), { t: 'tw-accept', id: TW.session.id });
+        twSyncTicker();
+        renderDmPanel();
+    }
+
+    function twDecline() {
+        if (!(TW.pending && TW.pending.length)) return;
+        TW.pending = [];
+        twSendRaw(twPeerUid(), { t: 'tw-decline' });
+        renderDmPanel();
+    }
+
+    // Clear local session state. renderDmPanel rebuilds the tiles, which is
+    // also what unbinds the driver's capturing tile (the new element has no
+    // handlers and no .tw-driving).
+    function twDropSession() {
+        TW.session = null;
+        TW.pending = [];
+        twHideCursor();
+        twSyncTicker();
+        renderDmPanel();
+    }
+
+    function twEnd() {
+        if (!TW.session) return;
+        var wasOwner = twIsOwner();
+        if (wasOwner) TW.enabled = false;
+        twSendRaw(twPeerUid(), { t: 'tw-end' });
+        twDropSession();
+    }
+
+    // ---- screen-share coupling -----------------------------------------
+    //
+    // The switch only exists while a share does. Starting a share offers the
+    // control surface; ending one takes it away and drops whoever holds it,
+    // because their view of the screen is gone with it.
+    function twOnShareStarted() {
+        if (S.roomType !== 'dm') return;
+        // Sharing does NOT offer control by itself. A fresh share always starts
+        // disarmed, so the owner makes the hand-over decision every time rather
+        // than inheriting a switch left on by an earlier share.
+        twSetEnabled(false);
+    }
+    function twOnShareStopped() {
+        if (TW.enabled || TW.session) {
+            if (TW.session && twIsOwner()) twSendRaw(twPeerUid(), { t: 'tw-end' });
+            TW.enabled = false;
+            twDropSession();
+        }
+    }
+
+    // ---- data channel ---------------------------------------------------
+
+    function twAttachChannel(uid, ch) {
+        TW.channels[uid] = ch;
+        ch.onmessage = function (e) {
+            var msg;
+            try { msg = JSON.parse(e.data); } catch (_) { return; }
+            twOnChannel(uid, msg);
+        };
+    }
+
+    function twChannelFor(uid) {
+        var ch = uid ? TW.channels[uid] : null;
+        return (ch && ch.readyState === 'open') ? ch : null;
+    }
+
+    function twSendRaw(uid, obj) {
+        var ch = twChannelFor(uid);
+        if (!ch) return false;
+        try { ch.send(JSON.stringify(obj)); return true; } catch (_) { return false; }
+    }
+
+    // Driver → owner, coordinates normalised to the shared frame so the two
+    // windows never have to be the same size.
+    function twSendEvent(obj) {
+        if (!twIsDriver()) return;
+        twSendRaw(twPeerUid(), obj);
+    }
+
+    // ---- session handshake ----------------------------------------------
+
+    function twOnChannel(uid, msg) {
+        if (!msg || typeof msg.t !== 'string') return;
+        // The control channel is per-peer, but check the sender anyway: the
+        // only peer this surface ever talks to is the DM partner.
+        var partner = twPeerUid();
+        if (!partner || twHmac(partner) !== twHmac(uid)) return;
+        var from = twHmac(uid),
+            i;
+
+        if (msg.t === 'tw-req') {
+            // Owner only, armed only, and never while something is live.
+            if (!twIsOwnerCapable() || !TW.enabled || TW.session) {
+                twSendRaw(uid, { t: 'tw-decline' });
+                return;
+            }
+            for (i = 0; i < TW.pending.length; i++) {
+                if (TW.pending[i].requester === from) return;
+            }
+            TW.pending = [{ id: twNewId(), requester: from }];
+            renderDmPanel();
+            return;
+        }
+
+        if (msg.t === 'tw-accept') {
+            if (!TW.session || TW.session.role !== 'requester' || TW.session.status !== 'pending') return;
+            TW.session = {
+                id: msg.id || twNewId(),
+                role: 'requester',
+                status: 'active',
+                started_at: new Date().toISOString(),
+            };
+            renderDmPanel();
+            return;
+        }
+
+        if (msg.t === 'tw-decline') {
+            if (TW.session && TW.session.role === 'requester' && TW.session.status === 'pending') {
+                twDropSession();
+            }
+            return;
+        }
+
+        if (msg.t === 'tw-end') {
+            twDropSession();
+            return;
+        }
+
+        twApplyEvent(uid, msg);
+    }
+
+    // ---- applying events (owner side) -----------------------------------
+    //
+    // Coordinates are normalised to the shared frame, so the driver's window
+    // size never has to match the owner's.
+
+    function twPoint(nx, ny) {
+        var x = Math.round(Math.max(0, Math.min(1, nx)) * (window.innerWidth - 1));
+        var y = Math.round(Math.max(0, Math.min(1, ny)) * (window.innerHeight - 1));
+        TW.lastX = x;
+        TW.lastY = y;
+        return { x: x, y: y, target: document.elementFromPoint(x, y) };
+    }
+
+    // The driver's pointer, drawn where it lands on the owner's window so the
+    // person being driven can see what is happening.
+    function twShowCursor(x, y) {
+        var c = el('tw-cursor');
+        if (!c) {
+            c = document.createElement('div');
+            c.id = 'tw-cursor';
+            c.setAttribute('aria-hidden', 'true');
+            document.body.appendChild(c);
+        }
+        c.style.left = x + 'px';
+        c.style.top = y + 'px';
+        c.dataset.x = String(x);
+        c.dataset.y = String(y);
+        // A press is visible as well as felt: the ring tightens while held.
+        c.dataset.down = '0';
+    }
+    function twCursorDown(down) {
+        var c = el('tw-cursor');
+        if (c) c.dataset.down = down ? '1' : '0';
+    }
+    function twHideCursor() {
+        var c = el('tw-cursor');
+        if (c) c.remove();
+    }
+
+    function twMouse(target, type, x, y, extra) {
+        if (!target) return;
+        var init = Object.assign({
+            bubbles: true, cancelable: true, composed: true, view: window,
+            clientX: x, clientY: y, button: 0,
+        }, extra || {});
+        try { target.dispatchEvent(new MouseEvent(type, init)); } catch (_) {}
+    }
+
+    function twInsertText(target, text) {
+        if (!target) return;
+        var tag = (target.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+            // Insert at the caret so a remote driver can edit what is typed
+            // instead of replacing the whole field.
+            var start = target.selectionStart == null ? target.value.length : target.selectionStart;
+            var end = target.selectionEnd == null ? target.value.length : target.selectionEnd;
+            target.value = target.value.slice(0, start) + text + target.value.slice(end);
+            var caret = start + text.length;
+            try { target.setSelectionRange(caret, caret); } catch (_) {}
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            return;
+        }
+        if (target.isContentEditable) {
+            try { document.execCommand('insertText', false, text); } catch (_) {}
+        }
+    }
+
+    function twApplyEvent(fromUid, ev) {
+        // Strict gate: only the accepted owner applies events, only while the
+        // session is live, and only for messages from the accepted requester.
+        if (!twIsOwner() || !twActive() || !ev) return;
+        if (twHmac(fromUid) !== TW.session.requester) return;
+
+        if (ev.t === 'move') {
+            var m = twPoint(ev.x, ev.y);
+            twShowCursor(m.x, m.y);
+            twMouse(m.target, 'mousemove', m.x, m.y, { buttons: 0 });
+            return;
+        }
+        if (ev.t === 'down' || ev.t === 'up' || ev.t === 'click') {
+            var p = twPoint(ev.x, ev.y);
+            twShowCursor(p.x, p.y);
+            twCursorDown(ev.t !== 'up');
+            twMouse(p.target, 'pointer' + ev.t, p.x, p.y, { pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: ev.t === 'up' ? 0 : 1 });
+            twMouse(p.target, 'mouse' + ev.t, p.x, p.y, { buttons: ev.t === 'up' ? 0 : 1 });
+            if (ev.t === 'click') {
+                // A real click needs down+up+click on the same element for app
+                // handlers that listen on 'click' only — and the press has to
+                // reach the element at the point, not the tile the driver saw.
+                twMouse(p.target, 'mousedown', p.x, p.y, { buttons: 1 });
+                twMouse(p.target, 'mouseup', p.x, p.y, { buttons: 0 });
+                twMouse(p.target, 'click', p.x, p.y, { buttons: 0, detail: 1 });
+                var focusable = p.target && p.target.closest ? p.target.closest('input,textarea,button,[contenteditable="true"]') : null;
+                if (focusable && focusable.focus) { try { focusable.focus(); } catch (_) {} }
+                twCursorDown(false);
+            }
+            return;
+        }
+        if (ev.t === 'wheel') {
+            var w = twPoint(ev.x, ev.y);
+            twShowCursor(w.x, w.y);
+            twMouse(w.target, 'wheel', w.x, w.y, { deltaX: ev.dx || 0, deltaY: ev.dy || 0, buttons: 0 });
+            return;
+        }
+        if (ev.t === 'key') {
+            // Keys go where the wheel left the caret: the focused field after a
+            // forwarded click, otherwise whatever sits under the cursor.
+            var target = document.activeElement;
+            if (!target || target === document.body) {
+                target = document.elementFromPoint(TW.lastX, TW.lastY) || document.body;
+            }
+            if (ev.ch) { twInsertText(target, ev.ch); return; }
+            var kev = {
+                bubbles: true, cancelable: true, composed: true,
+                key: ev.key || '', code: ev.code || '',
+                ctrlKey: !!ev.ctrl, shiftKey: !!ev.shift, altKey: !!ev.alt, metaKey: !!ev.meta,
+            };
+            try { target.dispatchEvent(new KeyboardEvent(ev.down ? 'keydown' : 'keyup', kev)); } catch (_) {}
+        }
+    }
+
+    // ---- capturing events (driver side) ---------------------------------
+
+    function twBindTile(tile) {
+        if (!twIsDriver() || !tile || tile._twBound) return;
+        if (tile.dataset.kind !== 'screen') return;
+        tile._twBound = true;
+        // The driver's own pointer must not also act on the tile locally.
+        tile.classList.add('tw-driving');
+        var norm = function (e) {
+            var r = tile.getBoundingClientRect();
+            if (!r.width || !r.height) return null;
+            return {
+                x: (e.clientX - r.left) / r.width,
+                y: (e.clientY - r.top) / r.height,
+            };
+        };
+        var send = function (ev, e) {
+            var n = norm(e);
+            if (!n) return;
+            twSendEvent(Object.assign({ t: ev, x: n.x, y: n.y }, ev === 'down' ? { button: e.button || 0 } : {}));
+        };
+        tile.addEventListener('pointermove', function (e) { send('move', e); });
+        tile.addEventListener('pointerdown', function (e) {
+            e.preventDefault();
+            try { tile.setPointerCapture(e.pointerId); } catch (_) {}
+            // preventDefault() suppresses the implicit focus, so the keyboard
+            // has to be claimed explicitly or no key would ever be forwarded.
+            try { tile.focus({ preventScroll: true }); } catch (_) { try { tile.focus(); } catch (_) {} }
+            send('down', e);
+        });
+        tile.addEventListener('pointerup', function (e) {
+            e.preventDefault();
+            send('up', e);
+            send('click', e);
+        });
+        tile.addEventListener('wheel', function (e) {
+            e.preventDefault();
+            var n = norm(e);
+            if (!n) return;
+            twSendEvent({ t: 'wheel', x: n.x, y: n.y, dx: e.deltaX, dy: e.deltaY });
+        }, { passive: false });
+        tile.addEventListener('keydown', function (e) {
+            if (!twIsDriver()) return;
+            // Keys aimed at this window belong to the owner's window while the
+            // wheel is held; forwarding them locally would double-fire.
+            e.preventDefault();
+            e.stopPropagation();
+            twSendEvent({
+                t: 'key', down: true, key: e.key, code: e.code,
+                ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey,
+                ch: (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : undefined,
+            });
+        });
+        // Focus the tile so keystrokes land here rather than in the composer.
+        tile.tabIndex = 0;
+    }
+
+    // ---- bar rendering --------------------------------------------------
+
+    function twBarHtml() {
+        // Hand-over only exists inside a DM call, where there is exactly one
+        // other person to hand to. A server voice channel has no "the other
+        // side", so the bar never renders there.
+        var partner = S.dmCallPartner;
+        if (!partner) return '';
+        var partnerId = partner && partner.id;
+        var partnerName = partner ? esc(memberDisplayName(partnerId, partner)) : 'they';
+
+        if (TW.session && TW.session.status === 'active') {
+            var mine = TW.session.role === 'owner';
+            var who = mine ? partnerName + ' has the wheel' : 'You have the wheel';
+            return '<div class="tw-bar active" id="tw-bar">'
+                + '<span class="tw-dot"></span>'
+                + '<span class="tw-label">' + who + '</span>'
+                + '<span class="tw-timer" id="tw-timer"></span>'
+                + '<button class="tw-btn danger" id="tw-end">Stop</button>'
+                + '</div>';
+        }
+
+        if (TW.pending && TW.pending.length) {
+            // Only claim it is the partner when the request says so; anyone
+            // else in the panel stays unnamed rather than mislabelled.
+            var asker = (TW.pending[0].requester === twHmac(partnerId))
+                ? partnerName : 'Someone';
+            return '<div class="tw-bar pending" id="tw-bar">'
+                + '<span class="tw-label">' + asker + ' wants the wheel</span>'
+                + '<button class="tw-btn" id="tw-accept">Give control</button>'
+                + '<button class="tw-btn danger" id="tw-decline">No</button>'
+                + '</div>';
+        }
+
+        if (TW.session && TW.session.status === 'pending') {
+            return '<div class="tw-bar pending" id="tw-bar">'
+                + '<span class="tw-label">Waiting for ' + partnerName + '…</span>'
+                + '<button class="tw-btn danger" id="tw-end">Cancel</button>'
+                + '</div>';
+        }
+
+        // I am sharing: offer the switch.
+        if (S.screenOn) {
+            return '<div class="tw-bar" id="tw-bar">'
+                + '<label class="tw-switch">'
+                + '<input type="checkbox" id="tw-toggle"' + (TW.enabled ? ' checked' : '') + '>'
+                + '<span>Let ' + partnerName + ' take the wheel</span>'
+                + '</label>'
+                + '</div>';
+        }
+
+        // They are sharing: ask.
+        var pm = partnerId ? S.members[partnerId] : null;
+        if (pm && pm.screen) {
+            return '<div class="tw-bar" id="tw-bar">'
+                + '<button class="tw-btn" id="tw-request">Request the wheel</button>'
+                + '</div>';
+        }
+        return '';
+    }
+
+    function twWireBar(root) {
+        if (!root) return;
+        var partner = S.dmCallPartner;
+        var partnerId = partner && partner.id;
+
+        var toggle = root.querySelector('#tw-toggle');
+        if (toggle) {
+            toggle.addEventListener('change', function () { twSetEnabled(toggle.checked); });
+        }
+        var request = root.querySelector('#tw-request');
+        if (request) {
+            request.addEventListener('click', function () {
+                request.disabled = true;
+                twRequest();
+            });
+        }
+        var accept = root.querySelector('#tw-accept');
+        if (accept) {
+            accept.addEventListener('click', function () {
+                var p = TW.pending && TW.pending[0];
+                if (p) twAccept(p.id);
+            });
+        }
+        var decline = root.querySelector('#tw-decline');
+        if (decline) {
+            decline.addEventListener('click', function () {
+                var p = TW.pending && TW.pending[0];
+                if (p) twDecline(p.id);
+            });
+        }
+        var end = root.querySelector('#tw-end');
+        if (end) {
+            end.addEventListener('click', function () { twEnd(); });
+        }
+    }
+
+    // Session timer: "m:ss" since the wheel was handed over.
+    function twSyncTicker() {
+        if (TW.ticker) { clearInterval(TW.ticker); TW.ticker = null; }
+        if (!TW.session || TW.session.status !== 'active') return;
+        TW.ticker = setInterval(function () {
+            var node = el('tw-timer');
+            if (!node) return;
+            var started = TW.session && TW.session.started_at ? Date.parse(TW.session.started_at) : NaN;
+            if (isNaN(started)) { node.textContent = ''; return; }
+            var secs = Math.max(0, Math.floor((Date.now() - started) / 1000));
+            var mm = Math.floor(secs / 60);
+            var ss = secs % 60;
+            node.textContent = mm + ':' + (ss < 10 ? '0' : '') + ss;
+        }, 1000);
     }
 
     function createPeer(uid) {
@@ -3119,6 +3669,18 @@
         // This mirrors the JSEP perfect-negotiation spec.
         var selfIdForRole = getSelfId();
         pc._polite = selfIdForRole > uid;
+        // Take-the-wheel control channel. Only the impolite side creates it —
+        // the same rule that decides who offers — so the edge ends up with
+        // exactly one channel instead of two that glare at each other. It
+        // carries pointer/key events for a live wheel session and nothing else.
+        if (!pc._polite) {
+            try {
+                twAttachChannel(uid, pc.createDataChannel('take-wheel', { ordered: true }));
+            } catch (_) {}
+        }
+        pc.ondatachannel = function (e) {
+            if (e.channel && e.channel.label === 'take-wheel') twAttachChannel(uid, e.channel);
+        };
         pc.ontrack = function (e) {
             handleRemoteTrack(uid, e);
         };
@@ -4361,9 +4923,6 @@
                 break;
             case 'dm_call_end':
                 handleDmCallEnd(data);
-                break;
-            case 'voice_media_relay':
-                handleMediaRelay(data);
                 break;
             default:
                 return false;
@@ -8976,7 +9535,11 @@
             html += dmTileHtml(uid, S.members[uid]);
         });
         if (!html) html = '<div class="dm-call-empty">Waiting for the other person…</div>';
+        // The wheel bar lives at the bottom of the DM call panel: it only has
+        // meaning next to the share it hands over.
+        html += twBarHtml();
         body.innerHTML = html;
+        twWireBar(body);
         // Re-inject relay video frames after tile rebuild
         reInjectRelayFrames();
 
@@ -8996,6 +9559,8 @@
             bindTileInteractions(video);
             fitTileBox(video);
             fitTileWhenReady(video);
+            // Holding the wheel turns this tile into the owner's input surface.
+            twBindTile(video);
         });
         // Right-click ANYWHERE on a DM call tile (avatar, name, placeholder —
         // not just the video) opens the per-member volume slider, matching the
@@ -11074,54 +11639,6 @@
             if (S.members[decoded.fromUid][_flag] === undefined) S.members[decoded.fromUid][_flag] = true;
             S.members[decoded.fromUid]['_relay_' + decoded.kind] = Date.now();
         } catch (_) {}
-    }
-
-    // Handle an incoming relayed video frame from the server.
-    // Decrypts the frame and renders it as an <img> element.
-    function handleMediaRelay(data) {
-        var fromUid = data.from_user_id;
-        var kind = data.kind; // 'camera' | 'screen' | 'audio'
-        var frame = data.frame;
-        if (!fromUid || !frame || !frame.e || !frame.n) return;
-        if (fromUid === getSelfId()) return;
-
-        // Decrypt the frame
-        if (!S.roomKeyB64) return;
-        var keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
-        var plaintext;
-        try {
-            plaintext = E2ECrypto.aeadDecrypt(frame.e, keyBytes, frame.n);
-        } catch (_) { return; }
-
-        if (kind === 'audio') {
-            handleRelayedAudioFrame(fromUid, plaintext, 'audio');
-            return;
-        }
-
-        // Stale-frame guard (same as the binary path): never resurrect a feed
-        // the sender has already turned off.
-        var _rm2 = S.members[fromUid];
-        if (_rm2 && _rm2[kind] === false) return;
-        // Video frame — render as <img> in the appropriate tile
-        var blob = new Blob([plaintext], { type: 'image/jpeg' });
-        var url = URL.createObjectURL(blob);
-        var frameKey = fromUid + '_' + kind;
-
-        // Store URL for re-injection after renderPopup rebuilds
-        if (S._relayVideoFrames[frameKey]) {
-            URL.revokeObjectURL(S._relayVideoFrames[frameKey]);
-        }
-        S._relayVideoFrames[frameKey] = url;
-
-        // Render as a relay <img> tile (the mesh <video> is hidden behind it).
-        injectRelayTile(fromUid, kind, url);
-
-        var _flag2 = kind === 'camera' ? 'camera' : 'screen';
-        if (!S.members[fromUid]) S.members[fromUid] = {};
-        // Same guard as the binary path: a late frame must not mark a feed the
-        // sender already turned OFF as live again.
-        if (S.members[fromUid][_flag2] === undefined) S.members[fromUid][_flag2] = true;
-        S.members[fromUid]['_relay_' + kind] = Date.now();
     }
 
     // Tear a relay capture loop down and rebuild it from the live stream —

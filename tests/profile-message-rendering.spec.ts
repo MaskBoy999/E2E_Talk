@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -125,7 +126,7 @@ test.describe('Profile + Message Rendering (Encrypted Profiles)', () => {
 
         const frRes = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: user2FriendCode },
+            data: { friend_code_token: codeToken(user2FriendCode)},
         });
         expect(frRes.ok()).toBeTruthy();
 
@@ -359,7 +360,7 @@ test.describe('Profile + Message Rendering (Encrypted Profiles)', () => {
         const inviteCode = generateCode(8);
         const srvRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'PT ' + ts, invite_code: inviteCode },
+            data: { name: 'PT ' + ts, invite_code_token: codeToken(inviteCode)},
         });
         expect(srvRes.ok()).toBeTruthy();
         const server = await srvRes.json();
@@ -388,7 +389,7 @@ test.describe('Profile + Message Rendering (Encrypted Profiles)', () => {
         // ---- User2 joins the server ----
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -75,7 +76,7 @@ test.describe('Session changes: code lengths, server picture, sticker crop, memo
         const res = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: serverCode,
+                invite_code_token: codeToken(serverCode),
                 encrypted_name: encName.ciphertext,
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encChName.ciphertext,
@@ -95,7 +96,7 @@ test.describe('Session changes: code lengths, server picture, sticker crop, memo
             },
         });
 
-        return { id: serverData.id, invite_code: serverCode };
+        return { id: serverData.id, invite_code_token: codeToken(serverCode)};
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -181,23 +182,21 @@ test.describe('Session changes: code lengths, server picture, sticker crop, memo
         const server = await createServerWithApi(page, result.token);
         expect(server).toBeTruthy();
 
-        const regenResult = await page.evaluate(async (sid: string) => {
+        const regenResult = await page.evaluate(async () => {
             const inviteCode = generateCode(16);
-            const hmacKey = localStorage.getItem('e2e_hmac_key');
-            const inviteCodeHash = hmacKey
-                ? E2ECrypto.hmacHex(hmacKey, inviteCode)
-                : E2ECrypto.sha256Hex(new TextEncoder().encode(inviteCode));
-
-            return { code: inviteCode, hash: inviteCodeHash, length: inviteCode.length };
-        }, server.id);
+            return {
+                code: inviteCode,
+                token: E2ECrypto.codeToken(inviteCode),
+                length: inviteCode.length,
+            };
+        });
 
         expect(regenResult.length).toBe(16);
-        expect(regenResult.hash).toBeTruthy();
-        expect(regenResult.hash.length).toBe(64);
+        expect(regenResult.token).toHaveLength(64);
 
         const res = await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${result.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: regenResult.code },
+            data: { invite_code_token: regenResult.token },
         });
         expect(res.ok()).toBeTruthy();
     });
@@ -242,7 +241,7 @@ test.describe('Session changes: code lengths, server picture, sticker crop, memo
         const createRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${result.token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: serverCode,
+                invite_code_token: codeToken(serverCode),
                 encrypted_name: encName.ciphertext,
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encChName.ciphertext,
@@ -275,15 +274,16 @@ test.describe('Session changes: code lengths, server picture, sticker crop, memo
 
             const plaintext = new Uint8Array(32);
             for (let i = 0; i < 32; i++) plaintext[i] = (i * 13 + 7) & 0xFF;
-            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, plaintext);
-
+            // The chunk AAD binds the file id, so init has to run before the
+            // encrypt. One chunk is 24-byte nonce + plaintext + 16-byte tag.
             const initRes = await authFetch('/api/files/init', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ size: encryptedChunk.length, mime: 'image/png' }),
+                body: JSON.stringify({ size: plaintext.length + 40, mime: 'image/png' }),
             });
             if (!initRes.ok) return { error: 'init: ' + (await initRes.text()) };
             const initData = await initRes.json();
+            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, plaintext, 0, initData.file_id, 1);
 
             const chunkRes = await authFetch('/api/files/' + initData.file_id + '/chunk/0', {
                 method: 'POST',

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -32,7 +33,7 @@ test.describe('Key Blob Recovery After Cookie Clear', () => {
         const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -77,7 +78,7 @@ test.describe('Key Blob Recovery After Cookie Clear', () => {
         const res = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: {
-                invite_code: code,
+                invite_code_token: codeToken(code),
                 encrypted_name: encName.ciphertext,
                 name_nonce: encName.nonce,
                 channel_encrypted_name: encChName.ciphertext,
@@ -236,7 +237,7 @@ test.describe('Key Blob Recovery After Cookie Clear', () => {
             }
             const kp = E2ECrypto.getIdentityKeyPair();
             if (!kp) return 'no_identity_key';
-            const res = await fetch('/api/identity/' + otherUserId, {
+            const res = await authFetch('/api/identity/' + otherUserId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             });
             const data = await res.json();
@@ -273,7 +274,7 @@ test.describe('Key Blob Recovery After Cookie Clear', () => {
         const canDecrypt = await page.evaluate(({ msgs2, dmId, otherUserId }) => {
             const kp = E2ECrypto.getIdentityKeyPair();
             if (!kp) return 'no_identity_key';
-            return fetch('/api/identity/' + otherUserId, {
+            return authFetch('/api/identity/' + otherUserId, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
             }).then(r => r.json()).then(data => {
                 const otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));

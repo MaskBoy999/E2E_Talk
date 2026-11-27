@@ -91,10 +91,26 @@ rm -f admin-bk-*.db admin-panel-*.db admin-probe-*.db admin-wipe-*.db
 rm -f f-test-*.db g2-probe-*.db hardening-*.db ks-rl-*.db ks-user-*.db
 rm -f risky-probe-*.db runtime-test-*.db vault-test-*.db chat.db
 
+# A binary that exists is not a binary that matches the sources. Running a
+# build from before the last edit is how a stale backend ends up serving the
+# current static files (they are read from ../static per request, so the client
+# is always the newest copy while the Rust code is whatever was compiled last)
+# — every request then fails in ways the current source cannot produce.
+_newer_than_binary() {
+    [ -n "$(find "$ROOT/server/src" "$ROOT/server/migrations" "$ROOT/server/Cargo.toml" \
+        -newer "$TARGET_DIR/release/e2e-chat" -print -quit 2>/dev/null)" ]
+}
+
 if [ ! -f "$TARGET_DIR/release/e2e-chat" ]; then
     # There is no binary to preserve, so this build may as well start from a clean
     # release staging (see e2e_build_server_release).
     if ! e2e_build_server_release "$ROOT" clean; then
+        echo "BUILD FAILED"
+        exit 1
+    fi
+elif _newer_than_binary; then
+    echo "==> Server sources are newer than the binary — rebuilding..."
+    if ! e2e_build_server_release "$ROOT"; then
         echo "BUILD FAILED"
         exit 1
     fi

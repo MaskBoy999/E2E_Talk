@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import * as fs from 'fs';
 import * as path from 'path';
+import { codeToken } from './code-helpers';
 
 // ---------------------------------------------------------------------------
 // VISUAL verification for the camera-tile bug list.
@@ -137,13 +138,13 @@ async function createServerWithVoiceChannel(page: any, token: string) {
         return {
             encrypted_name: encName.ciphertext, name_nonce: encName.nonce,
             channel_encrypted_name: encCh.ciphertext, channel_name_nonce: encCh.nonce,
-            invite_code: inviteCode,
+            invite_code_token: E2ECrypto.codeToken(inviteCode),
         };
     }, { inviteCode });
     const srv = await (await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: prep.encrypted_name, name_nonce: prep.name_nonce,
             channel_encrypted_name: prep.channel_encrypted_name, channel_name_nonce: prep.channel_name_nonce,
         },
@@ -155,7 +156,7 @@ async function createServerWithVoiceChannel(page: any, token: string) {
         E.saveServerKey(serverId, symKey);
         const identity = E.getIdentityKeyPair();
         const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
-        const pubRes = await fetch('/api/identity/' + myId, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
+        const pubRes = await authFetch('/api/identity/' + myId, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
         const pubData = await pubRes.json();
         const pubKey = new Uint8Array(E.base64ToArrayBuffer(pubData.identity_public_key));
         const enc = E.envelopeEncrypt(symKey, pubKey, identity.privateKey);
@@ -181,7 +182,7 @@ async function createServerWithVoiceChannel(page: any, token: string) {
 async function joinServerViaInvite(page: any, token: string, inviteCode: string) {
     const join = await page.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     expect(join.ok()).toBeTruthy();
     return (await join.json()).id;

@@ -100,7 +100,7 @@ test.describe('5.4 device verification (SAS)', () => {
     try {
       // B's real published key, as A sees it.
       const realKey = await a.evaluate(async (id: string) => {
-        const r = await fetch('/api/identity/' + encodeURIComponent(id), {
+        const r = await authFetch('/api/identity/' + encodeURIComponent(id), {
           headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         return (await r.json()).identity_public_key;
@@ -128,7 +128,7 @@ test.describe('5.4 device verification (SAS)', () => {
       expect(res.stored).toBeTruthy();
       // ...and the stored fingerprint is the real peer key's, not a placeholder.
       const expected = await a.evaluate(async (id: string) => {
-        const r = await fetch('/api/identity/' + encodeURIComponent(id), {
+        const r = await authFetch('/api/identity/' + encodeURIComponent(id), {
           headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const k = (await r.json()).identity_public_key;

@@ -1,5 +1,6 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
 import { execSync } from 'child_process';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const DB = 'server/e2e_chat.db';
@@ -107,7 +108,7 @@ test.describe('B2 — live mention relay is E2E encrypted', () => {
         const inviteCode = generateCode(8);
         const srvRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${bodyA.token}` },
-            data: { name: 'B2 Server', invite_code: inviteCode },
+            data: { name: 'B2 Server', invite_code_token: codeToken(inviteCode)},
         });
         const server = await srvRes.json();
         expect(server.id).toBeTruthy();
@@ -126,11 +127,11 @@ test.describe('B2 — live mention relay is E2E encrypted', () => {
 
         await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
         const joinRes = await page.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${bodyB.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBe(true);
 
@@ -219,7 +220,7 @@ test.describe('B4 — offline queued notifications are blinded', () => {
         const inviteCode = generateCode(8);
         const srvRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${bodyA.token}` },
-            data: { name: 'B4 Server', invite_code: inviteCode },
+            data: { name: 'B4 Server', invite_code_token: codeToken(inviteCode)},
         });
         const server = await srvRes.json();
         await page.evaluate(async ({ serverId, userId }) => {
@@ -235,11 +236,11 @@ test.describe('B4 — offline queued notifications are blinded', () => {
         }, { serverId: server.id, userId: bodyA.user.id });
         await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
         const joinRes = await page.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${bodyB.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBe(true);
         // B uploads nothing more — B is offline when the mention is sent.

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = process.env.BASE_URL || 'https://localhost:3443';
 
@@ -64,7 +65,7 @@ async function becomeFriends(page1: any, page2: any, token1: string, token2: str
     expect(friendCode2).toBeTruthy();
     const fr = await page1.request.post(BASE + '/api/friends/request', {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: friendCode2 },
+        data: { friend_code_token: codeToken(friendCode2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(BASE + '/api/friends/requests/incoming', {
@@ -81,7 +82,7 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     const inviteCode = generateCode(8);
     const srv = await page.request.post(BASE + '/api/servers', {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { name: serverName, invite_code: inviteCode },
+        data: { name: serverName, invite_code_token: codeToken(inviteCode)},
     });
     expect(srv.ok()).toBeTruthy();
     const server = await srv.json();
@@ -103,12 +104,21 @@ async function createServerAndKey(page: any, token: string, userId: string, serv
     return { serverId: server.id, channelId: channels[0].id, inviteCode };
 }
 
+// A DM channel only exists once someone opens it, and the sidebar list is built
+// from /api/dm/conversations — create it server-side so both clients see it.
+async function ensureDm(page: any, token: string, otherUserId: string) {
+    const res = await page.request.post(BASE + '/api/dm/' + otherUserId, {
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.ok(), 'DM channel created').toBeTruthy();
+}
+
 async function joinServerAndGetKey(pageOwner: any, pageJoiner: any, serverId: string, inviteCode: string, joinerUserId: string) {
     const joinerPubKey = await pageJoiner.evaluate(() => E2ECrypto.arrayBufferToBase64(E2ECrypto.getIdentityKeyPair().publicKey));
     const joinerToken = await pageJoiner.evaluate(() => localStorage.getItem('token'));
     await pageJoiner.request.post(BASE + '/api/invites/join', {
         headers: { Authorization: `Bearer ${joinerToken}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     await pageOwner.evaluate(async ({ sid, jPubKey, jUserId }) => {
         const serverKey = E2ECrypto.getServerKey(sid);
@@ -133,7 +143,10 @@ async function uploadAndSet(page: any, pngBytes: Buffer, field: 'pfp' | 'banner'
     const fileKeyB64: string = await page.evaluate(async ({ fileId, pngBase64 }) => {
         const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        // The file id and total chunk count are authenticated as AAD. Encrypting
+        // without them throws, so a fixture can never produce bytes that
+        // decryptProfilePicData is unable to open.
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         const blob = new Blob([encrypted], { type: 'application/octet-stream' });
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',
@@ -193,6 +206,11 @@ test.describe('Profile persistence across refresh (both sides)', () => {
 
         const { serverId, inviteCode } = await createServerAndKey(pageA, a.token, a.user.id, 'PSRV ' + ts);
         await joinServerAndGetKey(pageA, pageB, serverId, inviteCode, b.user.id);
+        // The DM must exist before the profile save: saveProfile() hands the new
+        // picture/banner keys to every DM and server the saving client knows
+        // about, so a client that has no DM yet shares them with nobody.
+        await ensureDm(pageB, b.token, a.user.id);
+        await ensureDm(pageA, a.token, b.user.id);
 
         // A sets PFP then banner — two separate saves (the real user flow that
         // used to hit the server-side FK bug and silently drop the banner)
@@ -208,10 +226,7 @@ test.describe('Profile persistence across refresh (both sides)', () => {
         await pageB.waitForTimeout(4000);
 
         // DM context
-        await pageB.evaluate(() => {
-            const items = document.querySelectorAll('.dm-item, .dm-sidebar-item, [data-dm-user]');
-            if (items[0]) (items[0] as HTMLElement).click();
-        });
+        await pageB.click(`.dm-item[data-user-id="${a.user.id}"]`, { timeout: 15000 });
         await pageB.waitForTimeout(1500);
         const dmBefore = await openProfileAndProbe(pageB, a.user.id);
         expect(dmBefore.pfpImgs).toBeGreaterThan(0);
@@ -239,10 +254,7 @@ test.describe('Profile persistence across refresh (both sides)', () => {
         await pageB.evaluate(() => { (closeProfileModal as any)(); });
 
         // B re-opens in DM context fresh
-        await pageB.evaluate(() => {
-            const items = document.querySelectorAll('.dm-item, .dm-sidebar-item, [data-dm-user]');
-            if (items[0]) (items[0] as HTMLElement).click();
-        });
+        await pageB.click(`.dm-item[data-user-id="${a.user.id}"]`, { timeout: 15000 });
         await pageB.waitForTimeout(1500);
         const dmAfter = await openProfileAndProbe(pageB, a.user.id);
         expect(dmAfter.pfpImgs).toBeGreaterThan(0);
@@ -261,6 +273,8 @@ test.describe('Profile persistence across refresh (both sides)', () => {
         const a = await registerUser(pageA, 'live_a_' + ts);
         const b = await registerUser(pageB, 'live_b_' + ts);
         await becomeFriends(pageA, pageB, a.token, b.token);
+        await ensureDm(pageB, b.token, a.user.id);
+        await ensureDm(pageA, a.token, b.user.id);
 
         await pageA.goto(BASE + '/index.html');
         await pageA.waitForTimeout(4000);
@@ -272,10 +286,7 @@ test.describe('Profile persistence across refresh (both sides)', () => {
         await uploadAndSet(pageA, makeMinimalPng(120, 40), 'banner');
 
         // B opens A's profile fresh
-        await pageB.evaluate(() => {
-            const items = document.querySelectorAll('.dm-item, .dm-sidebar-item, [data-dm-user]');
-            if (items[0]) (items[0] as HTMLElement).click();
-        });
+        await pageB.click(`.dm-item[data-user-id="${a.user.id}"]`, { timeout: 15000 });
         await pageB.waitForTimeout(1500);
         const probe = await openProfileAndProbe(pageB, a.user.id);
         expect(probe.banner.length).toBeGreaterThan(0);

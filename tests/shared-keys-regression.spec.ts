@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -48,7 +49,7 @@ test.describe('Shared keys + sender_username regression — full stack', () => {
         const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page1.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -93,7 +94,7 @@ test.describe('Shared keys + sender_username regression — full stack', () => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    invite_code: inviteCode,
+                    invite_code_token: E2ECrypto.codeToken(inviteCode),
                     encrypted_name: E2ECrypto.arrayBufferToBase64(encName.ciphertext),
                     name_nonce: E2ECrypto.arrayBufferToBase64(encName.nonce),
                     channel_encrypted_name: E2ECrypto.arrayBufferToBase64(encChName.ciphertext),
@@ -114,7 +115,7 @@ test.describe('Shared keys + sender_username regression — full stack', () => {
                     nonce: E2ECrypto.arrayBufferToBase64(encrypted.nonce),
                 }),
             });
-            return { id: serverData.id, invite_code: inviteCode };
+            return { id: serverData.id, invite_code_token: E2ECrypto.codeToken(inviteCode)};
         }, token);
     }
 
@@ -343,7 +344,7 @@ test.describe('Shared keys + sender_username regression — full stack', () => {
         // Join server via API
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${ub.token}`, 'Content-Type': 'application/json' },
-            data: { code: server.invite_code },
+            data: { code_token: codeToken(server.invite_code) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

@@ -695,7 +695,8 @@ function clearBusy() {
 // --- Backup bundle (DB + uploaded file bytes) ---
 // New exports embed the SQLite DB plus an uploads bundle (all uploaded image
 // bytes) under one inner header so an export → wipe → import round-trip
-// restores pictures too. Legacy backups (raw DB, no header) still import.
+// restores pictures too. The header is mandatory; a payload without it is
+// refused.
 // Inner payload layout:
 //   [0xDB][u32 LE db_len][db bytes][uploads bundle (manifest+payload)]
 const BACKUP_BUNDLE_MAGIC = 0xDB;
@@ -713,20 +714,20 @@ function buildBackupPayload(dbBytes, uploadsBundle) {
     return out.buffer;
 }
 
-// Split a decrypted backup into { dbBytes, uploadsBundle }. Legacy backups
-// (no bundle magic) are returned whole as dbBytes with a null uploadsBundle.
+// Split a decrypted backup into { dbBytes, uploadsBundle }. Every export this
+// build writes embeds the bundle header, so a payload without it is refused
+// instead of being uploaded as a raw database.
 function unpackBackup(decrypted) {
     const bytes = new Uint8Array(decrypted);
-    if (bytes.length >= 1 && bytes[0] === BACKUP_BUNDLE_MAGIC) {
-        if (bytes.length < 5) throw new Error('Corrupted backup bundle (truncated header).');
-        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const dbLen = dv.getUint32(1, true);
-        if (5 + dbLen > bytes.length) throw new Error('Corrupted backup bundle (DB length overflows).');
-        const dbBytes = decrypted.slice(5, 5 + dbLen);
-        const uploadsBundle = decrypted.slice(5 + dbLen);
-        return { dbBytes, uploadsBundle: uploadsBundle.byteLength > 0 ? uploadsBundle : null };
+    if (bytes.length < 5 || bytes[0] !== BACKUP_BUNDLE_MAGIC) {
+        throw new Error('Unsupported or corrupted backup file.');
     }
-    return { dbBytes: decrypted, uploadsBundle: null };
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const dbLen = dv.getUint32(1, true);
+    if (5 + dbLen > bytes.length) throw new Error('Corrupted backup bundle (DB length overflows).');
+    const dbBytes = decrypted.slice(5, 5 + dbLen);
+    const uploadsBundle = decrypted.slice(5 + dbLen);
+    return { dbBytes, uploadsBundle: uploadsBundle.byteLength > 0 ? uploadsBundle : null };
 }
 
 // Parse an API error body that may or may not be JSON (axum returns plain-text
@@ -758,10 +759,16 @@ function showPanel() {
     if (typeof updateAdmin2faButton === 'function') updateAdmin2faButton();
 }
 
+// Same audit fix as chat.js: a textContent round-trip does not escape either
+// quote, and this value is interpolated into quoted `title="..."` attributes
+// with server-supplied usernames. Escape all five characters.
 function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 function truncate(str, len) {
@@ -901,7 +908,7 @@ function renderUsers(users) {
                 ? '<td><span class="u-481b67c4" >ON</span> <button class="btn-delete-sm" data-2fa-uid="' + escapeHtml(u.id) + '" data-2fa-uname="' + escapeHtml(u.username) + '">Disable</button></td>'
                 : '<td class="u-6a8c41db" >Off</td>') +
             '<td class="blob-cell">' + escapeHtml(truncate(u.encrypted_profile_data || '', 30)) + '</td>' +
-            '<td class="blob-cell">' + escapeHtml(truncate(u.friend_code_hash || '', 20)) + '</td>' +
+            '<td class="blob-cell">' + escapeHtml(truncate(u.code_token || '', 20)) + '</td>' +
             '<td class="blob-cell">' + escapeHtml(truncate(u.encrypted_hash_key || '', 20)) + '</td>' +
             '<td class="blob-cell">' + escapeHtml(truncate(u.hash_key_salt || '', 20)) + '</td>' +
             '<td class="blob-cell">' + escapeHtml(truncate(u.hash_key_nonce || '', 20)) + '</td>'
@@ -946,7 +953,7 @@ function renderServers(servers) {
                 '<td class="id-cell" title="' + escapeHtml(s.id) + '">' + escapeHtml(truncate(s.id, 12)) + '</td>' +
                 '<td class="id-cell" title="' + escapeHtml(s.owner_id) + '">' + escapeHtml(truncate(s.owner_id, 12)) + '</td>' +
                 '<td class="ts-cell">' + escapeHtml(s.created_at || '') + '</td>' +
-                '<td class="blob-cell">' + escapeHtml(truncate(s.invite_code_hash || '', 20)) + '</td>' +
+                '<td class="blob-cell">' + escapeHtml(truncate(s.code_token || '', 20)) + '</td>' +
                 '<td>' + (s.joins_disabled ? 'Yes' : 'No') + '</td>' +
                 '<td class="blob-cell">' + escapeHtml(truncate(s.encrypted_name || '', 20)) + '</td>' +
                 '<td class="blob-cell">' + escapeHtml(truncate(s.name_nonce || '', 20)) + '</td>' +
@@ -1725,14 +1732,6 @@ async function confirmWipeAll() {
     }
 }
 
-// Derive AES-256-GCM key from password+salt using SHA-256
-async function deriveAESKey(password, salt) {
-    const enc = new TextEncoder();
-    const material = salt ? password + ':' + salt : password;
-    const pwHash = await crypto.subtle.digest('SHA-256', enc.encode(material));
-    return await crypto.subtle.importKey('raw', pwHash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-}
-
 // Chunked base64 for large files (avoids the spread-argument limit).
 function bytesToB64(u8) {
     let s = '';
@@ -1826,26 +1825,16 @@ async function doExport(password) {
 async function doImport(buffer, password, dryRun, validateFirst) {
     setBusy('Decrypting the backup file…');
     try {
-        const magic = new Uint8Array(buffer, 0, 1)[0];
-        let decrypted;
-        if (magic === 0x02) {
-            // v2 (Argon2id + AEAD): salt(16) + nonce(24) + ciphertext
-            if (buffer.byteLength < 41) throw new Error('Corrupted encrypted file.');
-            const saltB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(1, 17));
-            const nonceB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(17, 41));
-            const ctB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(41));
-            const plainB64 = E2ECrypto.decryptWithPassword(ctB64, password, saltB64, nonceB64);
-            if (!plainB64) throw new Error('Wrong password or corrupted file');
-            decrypted = b64ToBytes(plainB64).buffer;
-        } else {
-            // v1 (legacy SHA-256 + AES-GCM): salt(16) + nonce(12) + ciphertext
-            const saltBytes = new Uint8Array(buffer, 1, 16);
-            const salt = Array.from(saltBytes).map(b => b.toString(16).padStart(2, '0')).join('');
-            const key = await deriveAESKey(password, salt);
-            const nonce = new Uint8Array(buffer, 17, 12);
-            const ciphertext = new Uint8Array(buffer, 29);
-            decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ciphertext);
-        }
+        // The password prompt is only shown for a v2 (0x02) payload, and its
+        // magic byte and minimum length were validated before the prompt, so
+        // the bytes here are already known to be that format.
+        // v2 (Argon2id + AEAD): salt(16) + nonce(24) + ciphertext
+        const saltB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(1, 17));
+        const nonceB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(17, 41));
+        const ctB64 = E2ECrypto.arrayBufferToBase64(buffer.slice(41));
+        const plainB64 = E2ECrypto.decryptWithPassword(ctB64, password, saltB64, nonceB64);
+        if (!plainB64) throw new Error('Wrong password or corrupted file');
+        const decrypted = b64ToBytes(plainB64).buffer;
 
         await uploadImport(decrypted, dryRun, validateFirst);
     } catch (err) {
@@ -1860,7 +1849,8 @@ async function doImport(buffer, password, dryRun, validateFirst) {
 // “Import this backup” without re-decrypting.
 async function uploadImport(decrypted, dryRun, validateFirst) {
     setBusy('Preparing the backup…');
-    // Split DB + uploaded-file bytes (legacy DB-only backups have no bundle).
+    // Split the mandatory bundle header off the decrypted payload; a payload
+    // without it is refused rather than uploaded as a raw database.
     const { dbBytes, uploadsBundle } = unpackBackup(decrypted);
     const adminToken = sessionStorage.getItem('admin_token') || '';
     let uploadsData = null;
@@ -1977,9 +1967,9 @@ async function continueImportConfirm() {
 async function continueImportWithBuffer(buffer, dryRun, validateFirst) {
     try {
         const magic = new Uint8Array(buffer, 0, 1)[0];
-        if (magic === 0x01 || magic === 0x02) {
-            // Encrypted (v1 SHA-256+AES-GCM or v2 Argon2id): ask for the password.
-            if ((magic === 0x01 && buffer.byteLength < 29) || (magic === 0x02 && buffer.byteLength < 41)) {
+        if (magic === 0x02) {
+            // Encrypted (v2 Argon2id + AEAD): ask for the password.
+            if (buffer.byteLength < 41) {
                 alert('Corrupted encrypted file.');
                 return;
             }
@@ -1988,9 +1978,11 @@ async function continueImportWithBuffer(buffer, dryRun, validateFirst) {
             pendingDryRun = dryRun;
             pendingValidateFirst = validateFirst;
             showImportModal();
-        } else {
+        } else if (magic === 0x00) {
             // Unencrypted: strip the magic byte and upload directly
             await uploadImport(buffer.slice(1), dryRun, validateFirst);
+        } else {
+            alert('Unsupported or corrupted backup file.');
         }
     } catch (err) {
         alert('Import failed: ' + err.message);

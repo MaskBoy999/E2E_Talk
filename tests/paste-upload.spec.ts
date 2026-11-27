@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -36,7 +37,7 @@ async function registerAndSetupServer(page: any): Promise<{ token: string; user:
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${body.token}` },
-        data: { name: 'Paste Test Server ' + ts, invite_code: inviteCode },
+        data: { name: 'Paste Test Server ' + ts, invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
 
@@ -136,7 +137,7 @@ test.describe('Paste to upload', () => {
         const tokenB = await pageB.evaluate(() => localStorage.getItem('token'));
         const joinRes = await pageB.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${tokenB}`, 'Content-Type': 'application/json' },
-            data: { code: setupA.inviteCode },
+            data: { code_token: codeToken(setupA.inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

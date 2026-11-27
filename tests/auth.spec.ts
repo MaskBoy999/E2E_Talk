@@ -95,8 +95,8 @@ test.describe('Step 3: Auth, Escrow & Friend Code Fixes', () => {
         expect(meRes.ok()).toBeTruthy();
         const me = await meRes.json();
 
-        // Check that friend_code_hash exists and is not a plaintext 8-char code
-        // We can't directly query the DB, but we can check the friend-code endpoint
+        // The friend-code endpoint exposes only what the page needs: the
+        // password-encrypted copy and whether the lookup token exists.
         const fcRes = await request.get(`${BASE}/api/friend-code`, {
             headers: { 'Authorization': `Bearer ${token}` }
         });
@@ -106,10 +106,12 @@ test.describe('Step 3: Auth, Escrow & Friend Code Fixes', () => {
         // The encrypted_friend_code should be a base64 string (not an 8-char plaintext code)
         expect(fcData.encrypted_friend_code).toBeTruthy();
         expect(fcData.encrypted_friend_code.length).toBeGreaterThan(20);
-        // The hash should NOT look like a plaintext code (8 chars of ALPHABET)
-        if (fcData.friend_code_hash) {
-            expect(fcData.friend_code_hash.length).not.toBe(8);
-        }
+        // No code or hash of one is returned — only the password-encrypted copy.
+        expect(fcData.friend_code).toBeUndefined();
+        expect(fcData.friend_code_hash).toBeUndefined();
+        expect(fcData.code_token).toBeUndefined();
+        // A newly registered account always has its token stored.
+        expect(fcData.has_code_token).toBe(true);
     });
 
     test('login works and recovers identity from escrow', async ({ browser }) => {

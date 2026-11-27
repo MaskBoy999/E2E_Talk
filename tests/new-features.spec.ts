@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const unique = (prefix: string) => `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -471,7 +472,7 @@ test.describe('Owner Soundboard Controls', () => {
                 const r = await fetch('/api/invites/join', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('token') },
-                    body: JSON.stringify({ invite_code: c })
+                    body: JSON.stringify({ invite_code_token: E2ECrypto.codeToken(c)})
                 });
                 const txt = await r.text();
                 try { return JSON.parse(txt); } catch(_) { return { error: txt, status: r.status }; }
@@ -553,7 +554,7 @@ test.describe('Owner Soundboard Controls', () => {
                 await fetch('/api/invites/join', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('token') },
-                    body: JSON.stringify({ invite_code: c })
+                    body: JSON.stringify({ invite_code_token: E2ECrypto.codeToken(c)})
                 });
             }, code);
             await page2.waitForTimeout(1000);

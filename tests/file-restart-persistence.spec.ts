@@ -139,7 +139,7 @@ test.describe('File persistence across server restart', () => {
             const { file_id } = await init.json();
             const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
             const fileKey = E2ECrypto.generateFileKey();
-            const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+            const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, file_id, 1);
             const blob = new Blob([encrypted], { type: 'application/octet-stream' });
             await fetch(`/api/files/${file_id}/chunk/0`, {
                 method: 'POST',

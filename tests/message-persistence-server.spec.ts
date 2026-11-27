@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -36,7 +37,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {
@@ -83,12 +84,15 @@ test.describe('Server Channel Message Persistence', () => {
         await expect(input).toBeEnabled({ timeout: 15000 });
         await input.fill(testMessage);
         await page.click('#send-btn');
-        await page.waitForTimeout(4000);
 
-        // Verify message appears in UI
-        let msgTexts = await page.locator('.message .text').allTextContents();
-        console.log('Before reload msg texts:', JSON.stringify(msgTexts));
-        expect(msgTexts.some(t => t && t.includes(testMessage))).toBeTruthy();
+        // The sender must see the message without reloading. Rendering follows
+        // the encrypt+send round trip, so poll instead of betting on one sleep.
+        let msgTexts: string[] = [];
+        await expect(async () => {
+            msgTexts = await page.locator('.message .text').allTextContents();
+            console.log('Before reload msg texts:', JSON.stringify(msgTexts));
+            expect(msgTexts.some(t => t && t.includes(testMessage))).toBeTruthy();
+        }).toPass({ timeout: 30000, intervals: [500, 1000, 2000] });
 
         // FULL PAGE RELOAD
         await page.reload();

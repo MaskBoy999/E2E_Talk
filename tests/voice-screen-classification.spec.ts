@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 // Verifies the track-classification fix: a screen share must land in the
 // receiver's `screen` slot (and the camera in `camera`) regardless of the
@@ -90,7 +91,7 @@ async function becomeFriends(page1: any, page2: any, token1: string, token2: str
     expect(friendCode2).toBeTruthy();
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: friendCode2 },
+        data: { friend_code_token: codeToken(friendCode2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -36,7 +37,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
     const inviteCode = generateCode(8);
     const srv = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { invite_code: inviteCode },
+        data: { invite_code_token: codeToken(inviteCode)},
     });
     const server = await srv.json();
     await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {
@@ -149,7 +150,7 @@ test.describe('Sticker + live edit regressions', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -193,7 +194,7 @@ test.describe('Sticker + live edit regressions', () => {
         await page.evaluate(async ({ dmChannelId, msg }: { dmChannelId: string; msg: string }) => {
             for (let i = 0; i < 50; i++) { if (ws && ws.readyState === WebSocket.OPEN) break; await new Promise(r => setTimeout(r, 100)); }
             const kp = E2ECrypto.getIdentityKeyPair();
-            const res = await fetch('/api/identity/' + currentDmOtherUser.id, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
+            const res = await authFetch('/api/identity/' + currentDmOtherUser.id, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
             const data = await res.json();
             const otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
             const encrypted = E2ECrypto.encryptDm(msg, dmChannelId, kp.privateKey, otherPubKey);

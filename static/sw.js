@@ -52,7 +52,14 @@
 // `style.css?v=37`). Read-back properties (`display`, `opacity`, the drag/crop
 // geometry, `backgroundImage`/`backgroundPosition`) and dynamic values stayed
 // inline.
-const CACHE_NAME = 'e2e-chat-v28';
+// v29: `chat.js?v=89` — the friend-code strip draws the QR glyph (not a camera)
+// like the invite modal, and both reveal toggles swap the eye for a crossed-out
+// eye while the code is on screen.
+// v30: `crypto.js?v=17`, `auth.js?v=15` — a restore (any blob pull, pairing or
+// password recovery) and a login both delete keys this build dropped
+// (`e2e_invite_*`), and a restore only writes the bundle's current key set, so
+// an old blob cannot put an invite code back on the device.
+const CACHE_NAME = 'e2e-chat-v30';
 const STATIC_ASSETS = [
     '/',
     '/index.html',

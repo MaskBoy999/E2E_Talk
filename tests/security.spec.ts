@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
 import { dialogLog, resetDialogs } from './_ui-dialogs';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -125,7 +126,7 @@ await page2.click('#register-form button[type="submit"]');
         const inviteCode = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}` },
-            data: { name: 'XSS Test Server', invite_code: inviteCode },
+            data: { name: 'XSS Test Server', invite_code_token: codeToken(inviteCode)},
         });
         const server = await srv.json();
 
@@ -145,13 +146,13 @@ await page2.click('#register-form button[type="submit"]');
         // Set invite code hash
         await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${body.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
 
         // XSS user joins
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 
@@ -268,7 +269,7 @@ await page2.click('#register-form button[type="submit"]');
         const me2_code = await p2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${b1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: me2_code },
+            data: { friend_code_token: codeToken(me2_code)},
         });
         const incoming = await (await p2.request.get(`${BASE}/api/friends/requests/incoming`, {
             headers: { Authorization: `Bearer ${b2.token}` },
@@ -336,7 +337,7 @@ await page.click('#register-form button[type="submit"]');
 
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body.token}` },
-            data: { name: 'Sec CT Test', invite_code: generateCode(8) },
+            data: { name: 'Sec CT Test', invite_code_token: codeToken(generateCode(8))},
         });
         const server = await srv.json();
 

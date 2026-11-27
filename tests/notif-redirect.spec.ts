@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -57,7 +58,7 @@ await page2.click('#register-form button[type="submit"]');
         const inviteCode = generateCode(8);
         const srvRes = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${body1.token}` },
-            data: { name: 'Notif Redirect Test', invite_code: inviteCode },
+            data: { name: 'Notif Redirect Test', invite_code_token: codeToken(inviteCode)},
         });
         const server = await srvRes.json();
         expect(server.id).toBeTruthy();
@@ -86,14 +87,14 @@ await page2.click('#register-form button[type="submit"]');
         // Set up invite
         const invRes = await page.request.post(`${BASE}/api/servers/${server.id}/invite`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
         await invRes.json();
 
         // User B joins
         const joinRes = await page.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${body2.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         await joinRes.json();
 

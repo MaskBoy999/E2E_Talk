@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -50,7 +51,7 @@ test.describe('Profile Picture Rendering Across Message Types', () => {
         expect(code2).toBeTruthy();
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: code2 },
+            data: { friend_code_token: codeToken(code2)},
         });
         expect(fr.ok()).toBeTruthy();
         await page.waitForTimeout(500);
@@ -123,7 +124,7 @@ test.describe('Profile Picture Rendering Across Message Types', () => {
                 if (!token) return 'NO_TOKEN';
                 const kp = (window as any).E2ECrypto.getIdentityKeyPair();
                 if (!kp) return 'NO_IDENTITY';
-                const fetchRes = await fetch('/api/identity/' + otherUserId, {
+                const fetchRes = await authFetch('/api/identity/' + otherUserId, {
                     headers: { Authorization: 'Bearer ' + token }
                 });
                 if (!fetchRes.ok) return 'KEY_FETCH_FAIL';

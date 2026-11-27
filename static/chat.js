@@ -13,11 +13,43 @@ window.showToast = function showToast(msg) {
 };
 
 function generateCode(len) {
-    const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const rnd = crypto.getRandomValues(new Uint8Array(len));
-    let code = '';
-    for (let i = 0; i < len; i++) code += ALPHABET[rnd[i] % ALPHABET.length];
-    return code;
+    return E2ECrypto.randomCode(len);
+}
+
+// A code is an index key (two accounts/servers can never share one), and these
+// codes are drawn at random rather than chosen by the user. So when a draw is
+// already taken the server answers `code_taken` and we simply draw again: the
+// user never learns that someone else's code happens to be A B C..., and never
+// sees an error for a collision that is not their problem.
+const CODE_DRAW_ATTEMPTS = 8;
+function isCodeTaken(body) {
+    return !!body && body.code === 'code_taken';
+}
+
+// Draw a friend code and store its password-encrypted copy. A draw that is
+// already another account's is discarded and redrawn without telling the user.
+async function storeFreshFriendCode(rawPassword, authPassword) {
+    for (var attempt = 0; attempt < CODE_DRAW_ATTEMPTS; attempt++) {
+        var code = generateCode(16);
+        var encrypted = E2ECrypto.encryptWithPassword(code, rawPassword);
+        if (!encrypted || !encrypted.encrypted_private_key || !encrypted.salt || !encrypted.nonce) {
+            return { res: null, data: null, code: null, cryptoFailed: true };
+        }
+        var res = await authFetch('/api/friend-code/regen-with-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                password: authPassword,
+                friend_code_token: E2ECrypto.codeToken(code),
+                encrypted_friend_code: encrypted.encrypted_private_key,
+                salt: encrypted.salt,
+                nonce: encrypted.nonce
+            })
+        });
+        var data = await res.json().catch(function () { return {}; });
+        if (res.ok || !isCodeTaken(data)) return { res: res, data: data, code: code };
+    }
+    return { res: null, data: null, code: null, exhausted: true };
 }
 
 // Bump when the server changes how /api/hmac-key derives its value. The server
@@ -1396,6 +1428,41 @@ const authFetch = (url, opts = {}) => {
     });
 };
 window.authFetch = authFetch;
+
+// Read a response body once, whatever it is. A body that is not JSON is never a
+// normal API error: it is a body-extractor rejection (axum answers those in
+// plain text), an intercepting proxy page, or a server build whose request
+// fields do not match this client. Turning that text into `{error}` keeps a
+// version mismatch from surfacing as a generic "Server error" / "Failed to
+// create server" — the message the user needs is in the body.
+async function readApiBody(res) {
+    let text = '';
+    try { text = await res.text(); } catch (_) { return null; }
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (_) { return { error: text.trim().slice(0, 300) }; }
+}
+
+// Audit E1 — attribute-safe escaping. `escapeHtml` (auth.js) escapes <, > and &
+// but NOT quotes, so it is unsafe inside `src="..."`: a URL carrying a `"`
+// would break out of the attribute. Every value interpolated into a quoted
+// attribute goes through this instead.
+function escapeAttr(value) {
+    return escapeHtml(String(value == null ? '' : value)).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Audit E1 — display-name colors are user-chosen profile data that lands inside
+// a quoted `style="color:…"` attribute in a dozen render paths. A value like
+// `red" onmouseover="…` closes the attribute and adds an event handler, so the
+// color is validated, not merely escaped: only `#rgb/#rgba/#rrggbb/#rrggbbaa`
+// and `rgb()/rgba()` with numeric components survive. Anything else becomes
+// "" and the element just renders with the default color.
+function sanitizeCssColor(value) {
+    if (!value) return '';
+    var s = String(value).trim();
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+    if (/^rgba?\(\s*[0-9.%]+(?:\s*,\s*[0-9.%]+){2,3}\s*\)$/.test(s)) return s;
+    return '';
+}
 
 // JWT helpers
 function decodeJwtPayload(t) {
@@ -2776,8 +2843,8 @@ function statusMemberRowHtml(userId) {
     var avatarHtml = picUrl
         ? '<img class="mst-avatar-img" src="' + escapeAttr(picUrl) + '" alt="">'
         : '<span class="mst-avatar-initial">' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</span>';
-    var nameStyle = color
-        ? ' style="color:' + escapeAttr(color) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(color, borderColor)) + '"'
+    var nameStyle = sanitizeCssColor(color)
+        ? ' style="color:' + escapeAttr(sanitizeCssColor(color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(color, borderColor)) + '"'
         : '';
     return '<div class="mst-row">' +
         '<span class="mst-avatar">' + avatarHtml + '</span>' +
@@ -4226,9 +4293,13 @@ document.addEventListener('DOMContentLoaded', () => {
             _showVaultProgress('Encrypting...', 30);
             await new Promise(r => setTimeout(r, 0));
             const CHUNK = 65536;
+            // The file id is chosen here, before encrypting, so the vault binds it
+            // and the chunk count into every chunk exactly like /api/files uploads.
+            const fileId = crypto.randomUUID();
+            const totalChunks = Math.ceil(compressed.length / CHUNK);
             const chunks = [];
             for (let i = 0; i < compressed.length; i += CHUNK) {
-                chunks.push(E2ECrypto.encryptFileChunk(fileKey, compressed.slice(i, i + CHUNK), chunks.length));
+                chunks.push(E2ECrypto.encryptFileChunk(fileKey, compressed.slice(i, i + CHUNK), chunks.length, fileId, totalChunks));
             }
             let totalLen = 0;
             for (const c of chunks) totalLen += c.length;
@@ -4254,7 +4325,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 encFileKey = fkEnc.ciphertext;
                 fkNonce = fkEnc.nonce;
             }
-            const fileId = crypto.randomUUID();
             _showVaultProgress('Hashing...', 70);
             const contentHash = await E2ECrypto.sha256Hex(E2ECrypto.arrayBufferToBase64(encryptedData));
             _showVaultProgress('Uploading to vault...', 80);
@@ -4441,7 +4511,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let blobData;
             if (fileKeyB64) {
                 const fileKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(fileKeyB64));
-                blobData = E2ECrypto.decryptFile(fileKeyBytes, encBytes);
+                blobData = E2ECrypto.decryptFile(fileKeyBytes, encBytes, fileId);
             } else {
                 blobData = encBytes;
             }
@@ -4636,7 +4706,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let decryptedData;
             if (fileKeyB64) {
                 const fileKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(fileKeyB64));
-                decryptedData = E2ECrypto.decryptFile(fileKeyBytes, encBytes);
+                decryptedData = E2ECrypto.decryptFile(fileKeyBytes, encBytes, fileId);
             } else {
                 decryptedData = encBytes;
             }
@@ -5023,7 +5093,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     else timeStr = Math.floor(diff / 86400000) + 'd ago';
                 } catch (_) { timeStr = data.updated_at; }
             }
-            el.innerHTML = icon('check') + ' Key backup exists on server' + (timeStr ? ' <span class="u-3dc3cf7f" >(last saved ' + timeStr + ')</span>' : '');
+            el.innerHTML = icon('check') + ' Key backup exists on server' + (timeStr ? ' <span class="u-3dc3cf7f" >(last saved ' + escapeHtml(timeStr) + ')</span>' : '');
             el.style.color = '#43b581';
             // Show age warning if backup is over 30 days old
             var ageEl = document.getElementById('backup-age-warning');
@@ -5075,14 +5145,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!profilePicsAutoLoadEnabled()) setProfilePicsAutoLoad(false);
 
     // Show-message-timestamps setting: 'always' | 'hover' | 'off' (default
-    // 'always', matching the original on-by-default behavior). Controls body
-    // classes that reveal the .time-hover spans (rendered at the END of each
+    // 'hover'). Controls body classes that reveal the .time-hover spans (rendered at the END of each
     // message) either always, only on message hover, or never.
     function getMsgTimesMode() {
         var stored = localStorage.getItem('show_msg_times');
-        // Backwards-compat: the old checkbox stored 'true'/'false'.
         // Default is 'hover' (show on hover only).
-        var mode = stored === 'true' ? 'always' : (stored === 'false' ? 'off' : (stored || 'hover'));
+        var mode = stored || 'hover';
         if (['always', 'hover', 'off'].indexOf(mode) === -1) mode = 'hover';
         return mode;
     }
@@ -8875,6 +8943,19 @@ document.addEventListener('DOMContentLoaded', () => {
             payload.friend_code_salt = fcEnc.salt;
             payload.friend_code_nonce = fcEnc.nonce;
         }
+        // Invite codes of servers this account owns are stored encrypted with
+        // the OLD password on the server; unlock them now and re-wrap them after
+        // the change so the owner can still read every code afterwards.
+        var ownedInviteCodes = [];
+        try {
+            var ownedServers = (servers || []).filter(function (s) { return s.is_owner; });
+            for (var oi = 0; oi < ownedServers.length; oi++) {
+                try {
+                    var ownedCode = await fetchInviteCode(ownedServers[oi].id);
+                    if (ownedCode) ownedInviteCodes.push({ id: ownedServers[oi].id, code: ownedCode });
+                } catch (_) {}
+            }
+        } catch (_) {}
         // Key blob (identity + message keys) — sent in the SAME request so the
         // server can never end up with a blob encrypted by a different password.
         if (typeof E2ECrypto.buildKeyBundle === 'function' && typeof E2ECrypto.encryptKeyBundle === 'function') {
@@ -8900,6 +8981,19 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Password change failed');
+
+        // 4b. Re-wrap every owned server's invite code under the NEW password.
+        for (var ri = 0; ri < ownedInviteCodes.length; ri++) {
+            try {
+                var ownedItem = ownedInviteCodes[ri];
+                var rw = await authFetch('/api/servers/' + ownedItem.id + '/invite/store-encrypted', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(inviteCodePayload(ownedItem.code, newPw))
+                });
+                if (!rw.ok && window.__DEV_LOGS) console.error('invite code re-wrap failed for', ownedItem.id);
+            } catch (_) {}
+        }
 
         // 5. Local housekeeping — swap the stored password and re-key the
         //    at-rest secure storage to the new password-derived key, so this
@@ -10195,7 +10289,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         } else if (_msg.dmChannelId && _msg.dmOtherUserId) {
                             var kp = E2ECrypto.getIdentityKeyPair();
                             if (!kp) return;
-                            fetch('/api/identity/' + _msg.dmOtherUserId).then(function (r) { return r.json(); }).then(function (data) {
+                            authFetch('/api/identity/' + encodeURIComponent(_msg.dmOtherUserId)).then(function (r) { return r.json(); }).then(function (data) {
                                 var otherPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
                                 var encrypted = E2ECrypto.encryptDm(_msg.text, _msg.dmChannelId, kp.privateKey, otherPub);
                                 var payload = {
@@ -13098,7 +13192,7 @@ function showMissedActivityNotification(newDms, newServerMsgs) {
     // Show the toast
     var toast = document.getElementById('mention-toast');
     if (toast) {
-        toast.innerHTML = icon('send') + ' ' + msg;
+        toast.innerHTML = icon('send') + ' ' + escapeHtml(msg);
         toast.style.display = 'block';
         toast.style.background = '', toast.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), toast.classList.add('u-b57bdb15');
         toast.onclick = function () {
@@ -13267,7 +13361,7 @@ async function syncNotificationSoundToServer(file) {
         var rawFileName = file.name || 'notification.mp3';
         var fileNameKey = new Uint8Array(sodium.crypto_hash_sha256(identity.publicKey));
         var encFileNameData = E2ECrypto.aeadEncrypt(rawFileName, fileNameKey);
-        var encrypted = E2ECrypto.envelopeEncrypt(soundBytes, identity.publicKey, identity.privateKey);
+        var encrypted = E2ECrypto.envelopeEncrypt(soundBytes, identity.publicKey, identity.privateKey, null, 'media-key');
         var uploadRes = await authFetch('/api/notification-sound', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -13355,7 +13449,7 @@ async function syncRingtoneToServer(file) {
         var rawFileName = file.name || 'ringtone.mp3';
         var fileNameKey = new Uint8Array(sodium.crypto_hash_sha256(identity.publicKey));
         var encFileNameData = E2ECrypto.aeadEncrypt(rawFileName, fileNameKey);
-        var encrypted = E2ECrypto.envelopeEncrypt(soundBytes, identity.publicKey, identity.privateKey);
+        var encrypted = E2ECrypto.envelopeEncrypt(soundBytes, identity.publicKey, identity.privateKey, null, 'media-key');
         var uploadRes = await authFetch('/api/ringtone', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -14132,14 +14226,17 @@ function setupMentionAutocomplete() {
             
             // Avatar wrapper with status dot
             var avatarHtml = '<span class="mention-item-avatar-wrap">' +
-                (picUrl ? '<img class="mention-item-avatar" src="' + picUrl + '" alt="">' : '<span class="mention-item-avatar"' + (mentionPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(mentionPicCacheKey) + '"' : '') + '>' + initial + '</span>') +
+                (picUrl ? '<img class="mention-item-avatar" src="' + escapeAttr(picUrl) + '" alt="">' : '<span class="mention-item-avatar"' + (mentionPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(mentionPicCacheKey) + '"' : '') + '>' + escapeHtml(initial) + '</span>') +
                 statusDot + '</span>';
             
             // Display name with color and glow
             var nameStyle = '';
-            if (m.color) {
-                var shadow = m.border_color ? getDisplayNameTextShadow(m.color, m.border_color) : getDisplayNameTextShadow(m.color, null);
-                nameStyle = ' style="color:' + m.color + ';text-shadow:' + shadow + '"';
+            // Only emit a style attribute for a color that validated: a rejected
+            // value must leave no `color:;` shell (and no attribute to break).
+            var mentionColor = sanitizeCssColor(m.color);
+            if (mentionColor) {
+                var shadow = m.border_color ? getDisplayNameTextShadow(mentionColor, m.border_color) : getDisplayNameTextShadow(mentionColor, null);
+                nameStyle = ' style="color:' + escapeAttr(mentionColor) + ';text-shadow:' + escapeAttr(shadow) + '"';
             }
             var nameHtml = '<span class="mention-item-name"' + nameStyle + '>' + escapeHtml(m.display_name) + '</span>';
             
@@ -14567,7 +14664,9 @@ function connectWebSocket(t) {
         }
         const data = JSON.parse(event.data);
 
-        // Voice calls / voice channels — handled by VoiceManager
+        // Voice calls / voice channels — handled by VoiceManager. Take-the-wheel
+        // is not here at all: it never touches the socket, only the peer data
+        // channel the voice manager owns.
         if (window.VoiceManager && data.type && (
             data.type.indexOf('voice_') === 0 || data.type.indexOf('dm_call_') === 0 || data.type.indexOf('dm_waiting_') === 0
         )) {
@@ -14892,6 +14991,27 @@ function connectWebSocket(t) {
                     handleForwardedNotification(data.message_id, data.channel_id, data.dm_channel_id);
                 }
                 break;
+            case 'server_key_available':
+                // A member answered our key_needed request. Pull it now instead of
+                // waiting for the next heartbeat or reconnect — this is the whole
+                // "join while nobody is online, get the key when someone is" path.
+                if (data.server_id) {
+                    await ensureServerKey(data.server_id, true);
+                    if (E2ECrypto.getServerKey(data.server_id)) {
+                        try { await refreshServerListData(); } catch (_) {}
+                        if (data.server_id === currentServerId) {
+                            var _kSrv = servers.find(function(s) { return s.id === data.server_id; });
+                            if (_kSrv && _kSrv.encrypted_name && _kSrv.name_nonce) {
+                                var _kNm = tryDecryptWithAllKeys(data.server_id, _kSrv.encrypted_name, _kSrv.name_nonce);
+                                if (_kNm) document.getElementById('server-name').textContent = _kNm;
+                            }
+                            await loadChannels(data.server_id);
+                            await loadMembers(data.server_id);
+                            try { await uploadCurrentProfileToConversations(); } catch (_) {}
+                        }
+                    }
+                }
+                break;
             case 'server_key_rotated':
                 if (data.server_id) {
                     // Fetch the new server key (other member rotated it)
@@ -14924,7 +15044,10 @@ function connectWebSocket(t) {
                     // Check ownership from the servers list (not the isOwner global,
                     // which only reflects the currently selected server)
                     const ownedByMe = servers.some(s => s.id === data.server_id && s.is_owner);
-                    if (ownedByMe) {
+                    // Any member who holds the key answers, not just the owner. A
+                    // joiner whose owner is offline is then served by whoever comes
+                    // online first, instead of waiting for that one account.
+                    if (E2ECrypto.getServerKey(data.server_id)) {
                         // Share the FULL key history with the new member instead of rotating.
                         // This is deliberate: a server is Discord-style shared history — a new
                         // member should be able to read what was said before they joined, so
@@ -15245,6 +15368,21 @@ function connectWebSocket(t) {
                 }
                 break;
             case 'pong':
+                break;
+            case 'ownership_changed':
+                if (data.server_id) {
+                    await loadServers();
+                    if (data.server_id === currentServerId) selectServer(data.server_id);
+                    // The new owner takes the handed-off invite code and
+                    // re-wraps it with their own password.
+                    var nowOwned = (servers || []).some(function (s) { return s.id === data.server_id && s.is_owner; });
+                    if (nowOwned) {
+                        await adoptInviteHandoff(data.server_id);
+                        if (data.server_id === currentServerId) {
+                            currentInviteCode = await fetchInviteCode(data.server_id);
+                        }
+                    }
+                }
                 break;
             case 'friend_request_received':
                 loadFriendRequestBadge();
@@ -16144,37 +16282,59 @@ async function fetchAndDecryptServerKey(serverId) {
         const identity = E2ECrypto.getIdentityKeyPair();
         if (!identity) return false;
 
-        var anySuccess = false;
+        var decrypted = [];
         for (const entry of keys) {
+            var serverKey = null;
             // Try authenticated envelopeDecrypt first (new streamlined format)
             try {
-                const serverKey = E2ECrypto.envelopeDecrypt(
+                serverKey = E2ECrypto.envelopeDecrypt(
                     entry.encrypted_key,
                     identity.privateKey,
                     new Uint8Array(E2ECrypto.base64ToArrayBuffer(entry.sender_public_key)),
                     entry.nonce
                 );
-                // saveServerKey pushes the current key to history before overwriting,
-                // preserving all versions the client can decrypt
-                E2ECrypto.saveServerKey(serverId, serverKey);
-                anySuccess = true;
             } catch (_) {
                 // Fallback: try old ephemeral envelopeDecryptRaw
                 try {
-                    const serverKey = E2ECrypto.envelopeDecryptRaw(
+                    serverKey = E2ECrypto.envelopeDecryptRaw(
                         entry.encrypted_key,
                         entry.nonce,
                         entry.sender_public_key,
                         identity.privateKey
                     );
-                    E2ECrypto.saveServerKey(serverId, serverKey);
-                    anySuccess = true;
                 } catch (_) {}
             }
+            if (serverKey) decrypted.push(serverKey);
         }
+        if (!decrypted.length) return false;
+
+        // The server name is encrypted with the server's CURRENT key, so it is a
+        // canary: any member may answer a key request now, and a wrong key must not
+        // be allowed to become "current" just because its row carries the highest
+        // version. Keep the rows up to the newest one that opens the canary — but
+        // when none does, our copy of the name predates a rotation, so the newest
+        // row is still the right answer and the old behaviour is kept.
+        var srv = servers && servers.find(function(s) { return s.id === serverId; });
+        var openCanary = null;
+        if (srv && srv.encrypted_name && srv.name_nonce) {
+            openCanary = function(k) {
+                try { return !!E2ECrypto.aeadDecrypt(srv.encrypted_name, k, srv.name_nonce); } catch (_) { return false; }
+            };
+        }
+        var lastGood = decrypted.length - 1;
+        if (openCanary) {
+            var found = -1;
+            for (var di = decrypted.length - 1; di >= 0; di--) {
+                if (openCanary(decrypted[di])) { found = di; break; }
+            }
+            if (found >= 0) lastGood = found;
+        }
+        // saveServerKey pushes the current key to history before overwriting,
+        // preserving all versions the client can decrypt
+        for (var dj = 0; dj <= lastGood; dj++) E2ECrypto.saveServerKey(serverId, decrypted[dj]);
         // Immediate blob save — crash-resilient: server key just written.
-        if (anySuccess) { try { saveKeyBlobToServer(); } catch (_) {} }
-        return anySuccess;
+        try { saveKeyBlobToServer(); } catch (_) {}
+        return true;
     } catch (err) {
         console.error('Failed to fetch server key:', err);
         return false;
@@ -16331,7 +16491,7 @@ async function rotateServerKey(serverId) {
                 const recipientData = await recipientRes.json();
                 if (!recipientData.identity_public_key) continue;
                 const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                const encrypted = E2ECrypto.envelopeEncrypt(keyToUpload, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
+                const encrypted = E2ECrypto.envelopeEncrypt(keyToUpload, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
                 const keyRes = await authFetch(`/api/servers/${serverId}/keys`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -16439,11 +16599,14 @@ async function uploadServerKeyForUser(serverId, targetUserId) {
     const allKeys = E2ECrypto.getAllServerKeys(serverId);
     if (!allKeys || allKeys.length === 0) return false;
 
-    // Upload ALL known key versions for the new member so they can decrypt old messages
+    // Upload ALL known key versions for the new member so they can decrypt old messages.
+    // getAllServerKeys() lists the current key first and then the history oldest-first,
+    // and the server numbers each new row MAX(version)+1, so the loop runs backwards:
+    // oldest history first, the current key last (and therefore as the newest row).
     var anySuccess = false;
-    for (var vi = 0; vi < allKeys.length; vi++) {
+    for (var vi = allKeys.length - 1; vi >= 0; vi--) {
         try {
-            const encrypted = E2ECrypto.envelopeEncrypt(allKeys[vi], recipientPubKey, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
+            const encrypted = E2ECrypto.envelopeEncrypt(allKeys[vi], recipientPubKey, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
             const res = await authFetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -16491,7 +16654,7 @@ async function uploadServerKeysForOwnedServers() {
                     const recipientData = await recipientRes.json();
                     if (!recipientData.identity_public_key) continue;
                     const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key));
+                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
                     await authFetch(`/api/servers/${s.id}/keys`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -16528,15 +16691,9 @@ async function loadServers() {
                     if (!localIds[g.id]) serverGroups.push(g);
                 });
             }
-            // Sync group_id assignments
-            var localAssign = {};
-            try { localAssign = JSON.parse(localStorage.getItem('e2e_server_group_assignments') || '{}'); } catch (_) {}
-            servers.forEach(function(s) {
-                if (s.group_id && !localAssign[s.id]) localAssign[s.id] = s.group_id;
-            });
-            servers.forEach(function(s) {
-                if (localAssign[s.id]) s.group_id = localAssign[s.id];
-            });
+            // Assignments were already applied by loadServerGroupsLocal() from
+            // the account-scoped store; servers with none keep the API's
+            // group_id. Persist the merged view back to that one store.
             saveServerGroupsLocal();
         } catch (_) { serverGroups = []; }
         renderServerList();
@@ -16965,6 +17122,12 @@ function renderServerList() {
         var div = document.createElement('div');
         div.className = 'server-icon' + (s.id === currentServerId ? ' active' : '');
         var dn = decryptServerName(s);
+        // No key yet (joined while every member was offline): the name is
+        // unreadable, so say what is being waited for instead of showing a blank icon.
+        if (!dn) {
+            div.title = 'Waiting for a member to come online and share this server\'s key';
+            div.classList.add('server-icon-pending');
+        }
         var pic = serverPicHtml(s);
         if (pic) { div.innerHTML = pic; } else { div.textContent = dn ? dn.charAt(0).toUpperCase() : ''; }
         div.title = dn;
@@ -17972,7 +18135,19 @@ async function selectServer(serverId) {
 
     const server = servers.find(s => s.id === serverId);
     isOwner = server && server.is_owner;
-    currentInviteCode = isOwner ? localStorage.getItem('e2e_invite_' + serverId) : null;
+    // The invite code is stored password-encrypted on the server; only the
+    // owner's password opens it. Never a localStorage copy.
+    currentInviteCode = null;
+    if (isOwner) {
+        try { currentInviteCode = await fetchInviteCode(serverId); } catch (_) {}
+        if (!currentInviteCode) {
+            // A fresh ownership handoff has no password-encrypted copy yet:
+            // adopt it (identity-key envelope) and re-wrap it under our password.
+            try {
+                if (await adoptInviteHandoff(serverId)) currentInviteCode = await fetchInviteCode(serverId);
+            } catch (_) {}
+        }
+    }
 
     // Roles are the only source of permissions. Load the role table + the
     // caller's computed permissions before any permission-driven UI is built.
@@ -18018,7 +18193,11 @@ async function selectServer(serverId) {
     if (!E2ECrypto.getServerKey(serverId) || !serverDisplayName) {
         var hbDisabled = localStorage.getItem('key_heartbeat_interval') === '0';
         var ok = false;
-        var maxAttempts = hbDisabled ? 1 : 10;
+        // A member who holds no key at all waits for someone else to upload it, so
+        // a long local retry only delays the waiting state (and the key arrival is
+        // pushed as server_key_available). A key that is present but cannot open
+        // the name is stale instead, and deserves the full retry budget.
+        var maxAttempts = hbDisabled ? 1 : (E2ECrypto.getServerKey(serverId) ? 10 : 2);
         for (var attempt = 0; attempt < maxAttempts; attempt++) {
             ok = await fetchAndDecryptServerKey(serverId);
             if (ok) {
@@ -18049,7 +18228,7 @@ async function selectServer(serverId) {
                     }
                 });
             } else {
-                document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Cannot decrypt server key <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
+                document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Waiting for a member to come online and share this server\'s key. <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
                 document.getElementById('retry-server-key-btn').addEventListener('click', async function retryKeyFn(e) {
                     e.preventDefault();
                     document.getElementById('channel-list').innerHTML = '<div class="channel-item u-aff4273c" >Retrying...</div>';
@@ -18065,7 +18244,7 @@ async function selectServer(serverId) {
                         await loadChannels(serverId);
                         loadMembers(serverId);
                     } else {
-                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Cannot decrypt server key <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
+                        document.getElementById('channel-list').innerHTML = '<div class="channel-item u-720fd595" >Waiting for a member to come online and share this server\'s key. <a class="u-9ba877cd" href="#" id="retry-server-key-btn" >Retry now</a></div>';
                         document.getElementById('retry-server-key-btn').addEventListener('click', retryKeyFn);
                     }
                 });
@@ -19257,7 +19436,7 @@ async function appendMessage(msg) {
     if (replyTo) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
-                    (replyTo.sender_color ? ' style="color:' + replyTo.sender_color + ';text-shadow:' + getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color) + '"' : '') + '>' +
+                    (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
                     (replyPicUrl ? '<img class="reply-author-pic" src="' + escapeAttr(replyPicUrl) + '" alt="" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
@@ -19415,7 +19594,7 @@ async function appendMessage(msg) {
                 '<div class="avatar">' + initial + '</div>')) +
         '<div class="content">' +
             '<div class="header">' +
-                '<span class="display-name"' + (senderColor ? ' style="color:' + senderColor + ';text-shadow:' + getDisplayNameTextShadow(senderColor, senderBorderColor) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
+                '<span class="display-name"' + (sanitizeCssColor(senderColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(senderColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(senderColor, senderBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
                 (isPinned ? '<span class="pin-badge" title="Pinned message">' + icon('pin') + '</span>' : '') +
             '</div>' +
             wrappedContent +
@@ -21567,7 +21746,7 @@ function refreshDmSidebarItem(userId) {
         var avatarEl = dmItem.querySelector('.dm-avatar');
         if (picUrl) {
             if (avatarEl) {
-                avatarEl.innerHTML = '<img class="avatar-img" src="' + picUrl + '" alt="">';
+                avatarEl.innerHTML = '<img class="avatar-img" src="' + escapeAttr(picUrl) + '" alt="">';
                 avatarEl.removeAttribute('data-profile-pic-load');
             }
         } else {
@@ -21599,7 +21778,7 @@ function renderDmSidebar() {
     html += '<span class="key-value" id="my-friend-code">••••••••••••••••</span>';
     html += '<button class="key-action-btn" id="toggle-friend-code-btn" title="Show/Hide">' + icon('eye') + '</button>';
     html += '<button class="key-action-btn" id="copy-friend-code-btn" title="Copy">' + icon('copy') + '</button>';
-    html += '<button class="key-action-btn" id="friend-qr-btn" title="Show QR Code">' + icon('camera') + '</button>';
+    html += '<button class="key-action-btn" id="friend-qr-btn" title="Show QR Code">' + icon('qrcode') + '</button>';
     html += '<button class="key-action-btn" id="get-friend-code-btn" title="Get friend code from server">' + icon('lock') + '</button>';
     html += '<button class="key-action-btn u-886a61a0" id="regen-friend-code-btn" title="Generate new friend code" >' + icon('refresh') + '</button>';
     html += '</div>';
@@ -21725,7 +21904,7 @@ function renderDmSidebar() {
             // (it would keep a stale loading pulse over the rendered image).
             '<div class="dm-avatar' + (dmPicCacheKey ? ' profile-pic-target' : '') + '"' + (dmPicCacheKey && !dmPicUrl ? ' data-profile-pic-load="' + dmPicCacheKey + '"' : '') + '>' + dmAvatarHtml + '</div>' +
             '<div class="dm-info">' +
-                '<div class="dm-name' + (dmColor ? ' has-glow' : '') + '"' + (dmColor ? ' style="color:' + dmColor + ';text-shadow:' + getDisplayNameTextShadow(dmColor, dmBorderColor) + '"' : '') + '>' + escapeHtml(displayName) + '</div>' +
+                '<div class="dm-name' + (dmColor ? ' has-glow' : '') + '"' + (sanitizeCssColor(dmColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(dmColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(dmColor, dmBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</div>' +
                 '<div class="dm-preview' + (streamerMode ? ' streamer-hidden-preview' : '') + '">' + escapeHtml(preview) + '</div>' +
             '</div>' +
             callBadge +
@@ -22219,7 +22398,7 @@ function updateDmWaitingBanner() {
         var wUid = wc.waitingUserId || (currentDmOtherUser && currentDmOtherUser.id);
         var wCache = wUid && userDisplayNameCache[wUid];
         if (wCache && wCache.username_color) {
-            var wStyle = 'color:' + wCache.username_color + ';text-shadow:' + getDisplayNameTextShadow(wCache.username_color, wCache.username_border_color) + ';';
+            var wStyle = 'color:' + sanitizeCssColor(wCache.username_color) + ';text-shadow:' + getDisplayNameTextShadow(wCache.username_color, wCache.username_border_color) + ';';
             wName = '<span style="' + wStyle + '">' + wName + '</span>';
         }
         text.innerHTML = wName + ' is waiting for you to join the call';
@@ -22338,7 +22517,7 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
                     var _picIdEmpty = dmConv && (dmConv.other_profile_picture_file_id || (_cacheEmpty && _cacheEmpty.profile_picture_file_id));
                     var _picUrlEmpty = _picIdEmpty ? getProfilePicUrl(_picIdEmpty, otherUserId) : null;
                     var _headerPicEmpty = _picUrlEmpty ? '<div class="dm-header-pic-wrap"><img class="dm-chat-header-pic" src="' + _picUrlEmpty + '" alt=""></div>' : (_picIdEmpty ? '<div class="dm-header-pic-wrap"><div class="dm-chat-header-pic dm-chat-header-pic-load" data-profile-pic-load="' + otherUserId + ':' + _picIdEmpty + '">' + _dnEmpty.charAt(0).toUpperCase() + '</div></div>' : '');
-                    document.getElementById('channel-name').innerHTML = _headerPicEmpty + '<span' + (_colorEmpty ? ' style="color:' + _colorEmpty + ';text-shadow:' + getDisplayNameTextShadow(_colorEmpty, _borderEmpty) + '"' : '') + '>' + escapeHtml(_dnEmpty) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
+                    document.getElementById('channel-name').innerHTML = _headerPicEmpty + '<span' + (sanitizeCssColor(_colorEmpty) ? ' style="color:' + escapeAttr(sanitizeCssColor(_colorEmpty)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(_colorEmpty, _borderEmpty)) + '"' : '') + '>' + escapeHtml(_dnEmpty) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
                     document.getElementById('unfriend-btn').addEventListener('click', function() { unfriend(otherUserId, dmConv ? dmConv.other_username : ''); });
                 }
                 return;
@@ -22352,7 +22531,7 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
             var _picId2 = dmConv && (dmConv.other_profile_picture_file_id || (_cache2 && _cache2.profile_picture_file_id));
             var _picUrl2 = _picId2 ? getProfilePicUrl(_picId2, otherUserId) : null;
             var _headerPicHtml2 = _picUrl2 ? '<div class="dm-header-pic-wrap"><img class="dm-chat-header-pic" src="' + _picUrl2 + '" alt=""></div>' : (_picId2 ? '<div class="dm-header-pic-wrap"><div class="dm-chat-header-pic dm-chat-header-pic-load" data-profile-pic-load="' + otherUserId + ':' + _picId2 + '">' + _dn2.charAt(0).toUpperCase() + '</div></div>' : '');
-            var _headerHtml2 = _headerPicHtml2 + '<span' + (_color2 ? ' style="color:' + _color2 + ';text-shadow:' + getDisplayNameTextShadow(_color2, _border2) + '"' : '') + '>' + escapeHtml(_dn2) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
+            var _headerHtml2 = _headerPicHtml2 + '<span' + (sanitizeCssColor(_color2) ? ' style="color:' + escapeAttr(sanitizeCssColor(_color2)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(_color2, _border2)) + '"' : '') + '>' + escapeHtml(_dn2) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
             document.getElementById('channel-name').innerHTML = _headerHtml2;
             // Add presence dot to header pic
             var _hw2 = document.querySelector('#channel-name .dm-header-pic-wrap');
@@ -22687,7 +22866,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     if (replyTo) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
-                    (replyTo.sender_color ? ' style="color:' + replyTo.sender_color + ';text-shadow:' + getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color) + '"' : '') + '>' +
+                    (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
                     (replyPicUrl ? '<img class="reply-author-pic" src="' + escapeAttr(replyPicUrl) + '" alt="" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
@@ -22822,7 +23001,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
                 '<div class="avatar">' + initial + '</div>')) +
         '<div class="content">' +
             '<div class="header">' +
-                '<span class="display-name"' + (senderColor ? ' style="color:' + senderColor + ';text-shadow:' + getDisplayNameTextShadow(senderColor, senderBorderColor) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
+                '<span class="display-name"' + (sanitizeCssColor(senderColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(senderColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(senderColor, senderBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
                 (isPinned ? '<span class="pin-badge" title="Pinned message">' + icon('pin') + '</span>' : '') +
             '</div>' +
             wrappedContent +
@@ -23207,7 +23386,7 @@ async function loadMembers(serverId) {
                     '<div class="member-avatar' + (isMemberOwner ? ' owner' : '') + '" data-profile-pic-load="' + memberPicCacheKey + '">' + memberInitial + '</div>' :
                     '<div class="member-avatar' + (isMemberOwner ? ' owner' : '') + '">' + memberInitial + '</div>');
             var memberNameClass = 'member-name' + (memberColor ? ' has-glow' : '');
-            var memberNameStyle = memberColor ? ' style="color:' + memberColor + ';text-shadow:' + getDisplayNameTextShadow(memberColor, memberBorderColor) + '"' : '';
+            var memberNameStyle = sanitizeCssColor(memberColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(memberColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(memberColor, memberBorderColor)) + '"' : '';
             div.innerHTML =
                 memberAvatarHtml +
                 roleCircle +
@@ -23298,7 +23477,7 @@ function updateMemberListItem(userId) {
         if (avatarEl && cache.profile_picture_file_id) {
             var picUrl = getProfilePicUrl(cache.profile_picture_file_id, userId);
             if (picUrl) {
-                avatarEl.innerHTML = '<img src="' + picUrl + '" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">';
+                avatarEl.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">';
                 avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
             } else if (!avatarEl.hasAttribute('data-profile-pic-load')) {
                 avatarEl.setAttribute('data-profile-pic-load', userId + ':' + cache.profile_picture_file_id);
@@ -23472,6 +23651,8 @@ async function openServerSettings() {
         await loadServerSettings();
         updateServerSettingsPreview();
     }
+    sec('server-ownership-section', !!isOwner);
+    if (isOwner) await loadOwnershipSection();
     if (hasServerPerm('BAN_MEMBERS')) await loadBannedUsers();
     if (window.ServerRoles && (hasServerPerm('MANAGE_ROLES') || isOwner)) {
         ServerRoles.initSettingsUI();
@@ -23584,58 +23765,78 @@ async function createServer() {
         // Encrypt the default voice channel name "General Voice" with the same channel key
         const encVoiceChName = E2ECrypto.aeadEncrypt('General Voice', channelKey);
 
-        // Generate invite code client-side, send raw code (server salts & hashes)
-        const inviteCode = generateCode(16);
-
-        const res = await authFetch('/api/servers', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                name,
-                encrypted_name: encName.ciphertext,
-                name_nonce: encName.nonce,
-                channel_encrypted_name: encChName.ciphertext,
-                channel_name_nonce: encChName.nonce,
-                voice_channel_encrypted_name: encVoiceChName.ciphertext,
-                voice_channel_name_nonce: encVoiceChName.nonce,
-                invite_code: inviteCode,
-            }),
-        });
-
-        if (res.ok) {
-            const serverData = await res.json();
-            localStorage.setItem('e2e_invite_' + serverData.id, inviteCode);
-
-            // Save the channel key locally
-            E2ECrypto.saveServerKey(serverData.id, channelKey);
-            // Immediate blob save — crash-resilient: server key + invite code just created.
-            try { saveKeyBlobToServer(); } catch (_) {}
-
-            const identity = E2ECrypto.getIdentityKeyPair();
-            if (identity) {
-                // Wrap channelKey for self using AUTHENTICATED envelopeEncrypt
-                const encrypted = E2ECrypto.envelopeEncrypt(channelKey, identity.publicKey, identity.privateKey);
-                const keyRes = await authFetch(`/api/servers/${serverData.id}/keys`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        user_id: user.id,
-                        encrypted_key: encrypted.ciphertext,
-                        sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
-                        nonce: encrypted.nonce,
-                    }),
-                });
-                if (!keyRes.ok) {
-                    console.error('Server key upload failed');
-                }
-            }
-
-            hideModal('create-server-modal');
-            await loadServers();
-        } else {
-            const err = await res.json();
-            alert(err.error || 'Failed to create server');
+        // The invite code never leaves this device in plaintext: the server gets
+        // its deterministic token plus a copy encrypted with this account's
+        // password, so only the owner can read it back.
+        const password = loadDecryptedPassword();
+        if (!password) {
+            alert('Unlock the app before creating a server so its invite code can be encrypted.');
+            return;
         }
+
+        // Draw an invite code, and quietly draw another if that one is taken.
+        let serverData = null;
+        for (let attempt = 0; attempt < CODE_DRAW_ATTEMPTS && !serverData; attempt++) {
+            const inviteCode = generateCode(16);
+            const inviteEnc = E2ECrypto.encryptWithPassword(inviteCode, password);
+            const res = await authFetch('/api/servers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name,
+                    encrypted_name: encName.ciphertext,
+                    name_nonce: encName.nonce,
+                    channel_encrypted_name: encChName.ciphertext,
+                    channel_name_nonce: encChName.nonce,
+                    voice_channel_encrypted_name: encVoiceChName.ciphertext,
+                    voice_channel_name_nonce: encVoiceChName.nonce,
+                    invite_code_token: E2ECrypto.codeToken(inviteCode),
+                    encrypted_invite_code: inviteEnc.encrypted_private_key,
+                    invite_code_salt: inviteEnc.salt,
+                    invite_code_nonce: inviteEnc.nonce,
+                }),
+            });
+            if (res.ok) {
+                serverData = await res.json();
+                break;
+            }
+            const err = (await readApiBody(res)) || {};
+            if (!isCodeTaken(err)) {
+                alert(err.error || 'Failed to create server');
+                return;
+            }
+        }
+        if (!serverData) {
+            alert('Could not allocate an invite code. Please try again.');
+            return;
+        }
+
+        // Save the channel key locally
+        E2ECrypto.saveServerKey(serverData.id, channelKey);
+        // Immediate blob save — crash-resilient: server key + invite code just created.
+        try { saveKeyBlobToServer(); } catch (_) {}
+
+        const identity = E2ECrypto.getIdentityKeyPair();
+        if (identity) {
+            // Wrap channelKey for self using AUTHENTICATED envelopeEncrypt
+            const encrypted = E2ECrypto.envelopeEncrypt(channelKey, identity.publicKey, identity.privateKey, null, 'channel-key');
+            const keyRes = await authFetch(`/api/servers/${serverData.id}/keys`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    user_id: user.id,
+                    encrypted_key: encrypted.ciphertext,
+                    sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
+                    nonce: encrypted.nonce,
+                }),
+            });
+            if (!keyRes.ok) {
+                console.error('Server key upload failed');
+            }
+        }
+
+        hideModal('create-server-modal');
+        await loadServers();
     } catch (err) {
         console.error('Create server failed:', err);
     } finally {
@@ -23649,11 +23850,11 @@ async function joinServer() {
     if (!code) return;
 
     try {
-        // Send raw code; server salts & hashes before lookup
+        // Only the token travels; the server matches it in one indexed lookup.
         const res = await authFetch('/api/invites/join', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: code }),
+            body: JSON.stringify({ code_token: E2ECrypto.codeToken(code) }),
         });
 
         if (res.ok) {
@@ -23677,7 +23878,7 @@ async function joinServer() {
 
             selectServer(serverData.id);
         } else {
-            const err = await res.json();
+            const err = (await readApiBody(res)) || {};
             alert(err.error || 'Invalid invite code');
         }
     } catch (err) {
@@ -23685,31 +23886,45 @@ async function joinServer() {
     }
 }
 
+// Fetch and decrypt the server's invite code with this account's password.
+// Returns null when the caller is not the owner (their password cannot open it)
+// or when the code is not stored yet.
+async function fetchInviteCode(serverId) {
+    const res = await authFetch(`/api/servers/${serverId}/invite`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.encrypted_invite_code) return null;
+    const password = loadDecryptedPassword();
+    if (!password) return null;
+    try {
+        return E2ECrypto.decryptWithPassword(data.encrypted_invite_code, password, data.salt, data.nonce);
+    } catch (_) {
+        return null;
+    }
+}
+
+// Body for every write of an invite code: token + owner-password ciphertext.
+function inviteCodePayload(inviteCode, password) {
+    const enc = E2ECrypto.encryptWithPassword(inviteCode, password);
+    return {
+        invite_code_token: E2ECrypto.codeToken(inviteCode),
+        encrypted_invite_code: enc.encrypted_private_key,
+        invite_code_salt: enc.salt,
+        invite_code_nonce: enc.nonce,
+    };
+}
+
 async function showInviteModal() {
     if (!currentServerId) return;
     if (!currentInviteCode && isOwner) {
-        // Silently generate a new invite code if missing from localStorage
-        try {
-            const inviteCode = generateCode(16);
-            const res = await authFetch(`/api/servers/${currentServerId}/invite`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ invite_code: inviteCode }),
-            });
-            if (res.ok) {
-                currentInviteCode = inviteCode;
-                localStorage.setItem('e2e_invite_' + currentServerId, inviteCode);
-                // Immediate blob save — crash-resilient: invite code just generated.
-                try { saveKeyBlobToServer(); } catch (_) {}
-            } else {
-                return; // Failed to create invite, can't open modal
-            }
-        } catch (e) {
-            console.error('Failed to auto-generate invite code:', e);
-            return;
-        }
+        currentInviteCode = await fetchInviteCode(currentServerId);
     }
-    if (!currentInviteCode) return;
+    if (!currentInviteCode) {
+        alert(isOwner
+            ? 'The invite code could not be unlocked on this device. Unlock the app and try again.'
+            : 'Only the server owner can reveal the invite code.');
+        return;
+    }
     const display = document.getElementById('invite-code-display');
     display.textContent = '••••••••••••••••';
     display.dataset.value = currentInviteCode;
@@ -23722,11 +23937,13 @@ async function showInviteModal() {
     const toggleBtn = document.getElementById('toggle-invite-btn');
     const copyBtn = document.getElementById('copy-invite-btn');
     const qrBtn = document.getElementById('invite-qr-btn');
+    if (toggleBtn) toggleBtn.innerHTML = icon('eye');
 
     toggleBtn.onclick = () => {
         const vis = display.dataset.visible === '1';
         display.dataset.visible = vis ? '0' : '1';
         display.textContent = vis ? '••••••••••••••••' : display.dataset.value;
+        toggleBtn.innerHTML = vis ? icon('eye') : icon('eye-off');
     };
     copyBtn.onclick = () => {
         copyToClipboard(display.dataset.value).then((copied) => {
@@ -23792,35 +24009,186 @@ async function showInviteModal() {
     document.getElementById('invite-modal').style.display = 'flex';
 }
 
+// --- Ownership transfer (server settings) ---
+// The member picker lists every other member with their avatar, name and role
+// — the same "everything visible" shape as the mentions tab, not a blind code.
+var _ownershipTarget = null;
+var _ownershipMembers = [];
+
+async function loadOwnershipSection() {
+    var list = document.getElementById('ownership-member-list');
+    if (!list || !currentServerId) return;
+    list.innerHTML = '<div class="settings-hint u-8494ee64">Loading members…</div>';
+    _ownershipTarget = null;
+    _ownershipMembers = [];
+    var confirmRow = document.getElementById('ownership-confirm-row');
+    if (confirmRow) confirmRow.style.display = 'none';
+    var confirmBtn = document.getElementById('ownership-confirm-btn');
+    if (confirmBtn) confirmBtn.onclick = transferOwnership;
+    var cancelBtn = document.getElementById('ownership-cancel-btn');
+    if (cancelBtn) cancelBtn.onclick = function () {
+        _ownershipTarget = null;
+        renderOwnershipMembers();
+        if (confirmRow) confirmRow.style.display = 'none';
+    };
+    try {
+        var res = await authFetch(`/api/servers/${currentServerId}/members`);
+        if (!res.ok) {
+            list.innerHTML = '<div class="settings-hint u-8494ee64">Failed to load members</div>';
+            return;
+        }
+        var members = await res.json();
+        _ownershipMembers = (Array.isArray(members) ? members : []).filter(function (m) { return m.role !== 'owner'; });
+        renderOwnershipMembers();
+    } catch (_) {
+        list.innerHTML = '<div class="settings-hint u-8494ee64">Failed to load members</div>';
+    }
+    var search = document.getElementById('ownership-search-input');
+    if (search) search.oninput = renderOwnershipMembers;
+}
+
+function renderOwnershipMembers() {
+    var list = document.getElementById('ownership-member-list');
+    if (!list) return;
+    var searchEl = document.getElementById('ownership-search-input');
+    var q = (searchEl && searchEl.value ? searchEl.value : '').trim().toLowerCase();
+    var rows = _ownershipMembers.filter(function (m) {
+        return !q || String(m.username || '').toLowerCase().indexOf(q) !== -1;
+    });
+    if (!rows.length) {
+        list.innerHTML = '<div class="settings-hint u-8494ee64">No other members</div>';
+        return;
+    }
+    list.innerHTML = '';
+    rows.forEach(function (m) {
+        var row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'ownership-member' + (_ownershipTarget && _ownershipTarget.id === m.id ? ' selected' : '');
+        row.dataset.userId = m.id;
+        var color = m.role_color || 'var(--accent)';
+        row.innerHTML =
+            '<span class="ownership-avatar" style="background:' + escapeAttr(color) + '">' + escapeHtml(String(m.username || '?').charAt(0).toUpperCase()) + '</span>' +
+            '<span class="ownership-name">' + escapeHtml(m.username || m.id) + '</span>' +
+            '<span class="ownership-role">Member</span>';
+        row.onclick = function () {
+            _ownershipTarget = m;
+            renderOwnershipMembers();
+            var nameEl = document.getElementById('ownership-target-name');
+            if (nameEl) nameEl.textContent = 'New owner: ' + (m.username || m.id);
+            var confirmRow = document.getElementById('ownership-confirm-row');
+            if (confirmRow) confirmRow.style.display = 'flex';
+        };
+        list.appendChild(row);
+    });
+}
+
+async function transferOwnership() {
+    if (!currentServerId || !isOwner || !_ownershipTarget) return;
+    var target = _ownershipTarget;
+    if (!(await uiConfirm('Make ' + (target.username || 'this member') + ' the owner? You become a regular member and lose every owner-only permission.'))) return;
+    var inviteCode = await fetchInviteCode(currentServerId);
+    if (!inviteCode) {
+        alert('The invite code could not be unlocked on this device, so it cannot be handed over. Unlock the app and try again.');
+        return;
+    }
+    try {
+        var idRes = await authFetch('/api/identity/' + target.id);
+        if (!idRes.ok) { alert('Could not load the new owner\'s public key.'); return; }
+        var idData = await idRes.json();
+        if (!idData.identity_public_key) { alert('The new owner has no published identity key yet.'); return; }
+        var identity = E2ECrypto.getIdentityKeyPair();
+        if (!identity) { alert('Identity key unavailable on this device.'); return; }
+        var recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idData.identity_public_key));
+        var recipientPq = idData.identity_pq_public_key ? E2ECrypto.pqPublicKeyFromB64(idData.identity_pq_public_key) : null;
+        var env = E2ECrypto.envelopeEncrypt(inviteCode, recipientPub, identity.privateKey, recipientPq, 'invite-handoff');
+        var res = await authFetch('/api/servers/' + currentServerId + '/transfer-ownership', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                new_owner_id: target.id,
+                handoff_ciphertext: env.ciphertext,
+                handoff_nonce: env.nonce,
+                handoff_sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
+            }),
+        });
+        var data = await res.json();
+        if (!res.ok) { alert(data.error || 'Transfer failed'); return; }
+        currentInviteCode = null;
+        hideModal('server-settings-modal');
+        await loadServers();
+        if (currentServerId) selectServer(currentServerId);
+    } catch (e) {
+        alert('Transfer failed: ' + (e && e.message ? e.message : 'unknown error'));
+    }
+}
+
+// Take the invite code the previous owner wrapped to this account's identity
+// key, then store it encrypted under this account's password.
+async function adoptInviteHandoff(serverId) {
+    try {
+        var res = await authFetch('/api/servers/' + serverId + '/invite-handoff');
+        if (!res.ok) return false;
+        var data = await res.json();
+        var identity = E2ECrypto.getIdentityKeyPair();
+        if (!identity || !data.ciphertext || !data.sender_public_key) return false;
+        var senderPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.sender_public_key));
+        var plain = E2ECrypto.envelopeDecrypt(data.ciphertext, identity.privateKey, senderPub, data.nonce);
+        var code = new TextDecoder().decode(plain);
+        var password = loadDecryptedPassword();
+        if (!password) return false;
+        var put = await authFetch('/api/servers/' + serverId + '/invite/store-encrypted', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(inviteCodePayload(code, password)),
+        });
+        if (!put.ok) return false;
+        if (serverId === currentServerId) currentInviteCode = code;
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
 async function regenerateInvite() {
     if (!currentServerId) return;
     if (!(await uiConfirm('Regenerate invite code? The old code will stop working immediately.'))) return;
 
     try {
-        const inviteCode = generateCode(16);
-
-        const res = await authFetch(`/api/servers/${currentServerId}/invite`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ invite_code: inviteCode }),
-        });
-
-        if (res.ok) {
-            currentInviteCode = inviteCode;
-            localStorage.setItem('e2e_invite_' + currentServerId, inviteCode);
-            // Immediate blob save — crash-resilient: invite code just regenerated.
-            try { saveKeyBlobToServer(); } catch (_) {}
-            const display = document.getElementById('invite-code-display');
-            display.dataset.value = inviteCode;
-            display.dataset.visible = '0';
-            display.textContent = '••••••••••••••••';
-            // Hide QR container since the code changed
-            const inviteQrContainer = document.getElementById('invite-qr-container');
-            if (inviteQrContainer) inviteQrContainer.style.display = 'none';
-        } else {
-            const err = await res.json();
-            alert(err.error || 'Failed to regenerate invite');
+        const password = loadDecryptedPassword();
+        if (!password) {
+            alert('Unlock the app before regenerating the invite code.');
+            return;
         }
+        // Draw an invite code, redrawing silently while a draw is taken.
+        let inviteCode = null;
+        for (let attempt = 0; attempt < CODE_DRAW_ATTEMPTS && !inviteCode; attempt++) {
+            const drawn = generateCode(16);
+            const res = await authFetch(`/api/servers/${currentServerId}/invite`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(inviteCodePayload(drawn, password)),
+            });
+            if (res.ok) { inviteCode = drawn; break; }
+            const err = await res.json().catch(() => ({}));
+            if (!isCodeTaken(err)) {
+                alert(err.error || 'Failed to regenerate invite');
+                return;
+            }
+        }
+        if (!inviteCode) {
+            alert('Could not allocate an invite code. Please try again.');
+            return;
+        }
+        currentInviteCode = inviteCode;
+        const display = document.getElementById('invite-code-display');
+        display.dataset.value = inviteCode;
+        display.dataset.visible = '0';
+        display.textContent = '••••••••••••••••';
+        const toggleBtn = document.getElementById('toggle-invite-btn');
+        if (toggleBtn) toggleBtn.innerHTML = icon('eye');
+        // Hide QR container since the code changed
+        const inviteQrContainer = document.getElementById('invite-qr-container');
+        if (inviteQrContainer) inviteQrContainer.style.display = 'none';
     } catch (err) {
         console.error('Regenerate invite failed:', err);
     }
@@ -23873,11 +24241,47 @@ async function createChannel(targetCategoryId) {
 
 let myFriendCode = '';
 
+// The migration that replaced the salted friend-code hashes with one
+// `code_token` had nothing to backfill: the plaintext code only ever existed on
+// the owner's device, so an account from before it keeps showing a code that
+// resolves to nobody. This device still holds both halves (the code and the
+// password to seal it), so it re-publishes the pair through the same endpoint a
+// regeneration uses — one write path, and the server still never sees the code.
+let _friendCodeTokenRepublished = false;
+async function republishFriendCodeTokenIfMissing() {
+    if (_friendCodeTokenRepublished) return;
+    const code = localStorage.getItem('e2e_friend_code') || '';
+    if (!code) { _friendCodeTokenRepublished = true; return; }
+    const password = loadDecryptedPassword();
+    if (!password) return;
+    try {
+        const res = await authFetch('/api/friend-code');
+        if (!res.ok) return;
+        const data = await res.json().catch(function () { return null; });
+        if (!data || data.has_code_token !== false) { _friendCodeTokenRepublished = true; return; }
+        const sealed = E2ECrypto.encryptWithPassword(code, password);
+        if (!sealed || !sealed.encrypted_private_key || !sealed.salt || !sealed.nonce) return;
+        const put = await authFetch('/api/friend-code/store-encrypted', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                friend_code_token: E2ECrypto.codeToken(code),
+                encrypted_friend_code: sealed.encrypted_private_key,
+                salt: sealed.salt,
+                nonce: sealed.nonce,
+            }),
+        });
+        if (put.ok) _friendCodeTokenRepublished = true;
+    } catch (_) {}
+}
+
 async function loadMyFriendCode() {
     var statusEl = document.getElementById('friend-code-status');
     try {
         // Try localStorage first
         myFriendCode = localStorage.getItem('e2e_friend_code') || '';
+        // A code this device holds but the server has no token for is re-published.
+        republishFriendCodeTokenIfMissing();
         // If missing locally, try auto-recovery with stored password
         if (!myFriendCode) {
             if (statusEl) { statusEl.textContent = '⏳ Fetching from server...'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-8b490eb6'); }
@@ -23915,6 +24319,7 @@ async function loadMyFriendCode() {
                 const vis = el.dataset.visible === '1';
                 el.dataset.visible = vis ? '0' : '1';
                 el.textContent = vis ? '••••••••••••••••' : (el.dataset.value || '(not available - log in again)');
+                toggleBtn.innerHTML = vis ? icon('eye') : icon('eye-off');
             };
             copyBtn.onclick = () => {
                 if (!el.dataset.value) return;
@@ -24276,39 +24681,23 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
     // Show loading state
     if (regenStatusEl) { regenStatusEl.textContent = '⏳ Generating new friend code...'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-8b490eb6'); }
     try {
-        // Generate a new friend code client-side
-        var newCode = generateCode(16);
-        if (regenStatusEl) { regenStatusEl.textContent = '⏳ Encrypting...'; }
-        // Encrypt it with the password (same as key escrow encryption)
-        if (typeof E2ECrypto === 'undefined' || !E2ECrypto.encryptWithPassword) {
-            if (regenStatusEl) { regenStatusEl.textContent = '❌ Crypto module missing'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'Crypto module not loaded. Please refresh the page.'; errorEl.style.display = 'block'; }
-            if (!errorEl) { alert('Crypto module not loaded. Please refresh the page.'); }
-            return;
-        }
-        var encrypted = E2ECrypto.encryptWithPassword(newCode, rawPw);
-        if (!encrypted || !encrypted.encrypted_private_key || !encrypted.salt || !encrypted.nonce) {
+        // Draw a friend code (silently redrawn while a draw is taken) and
+        // upload its password-encrypted copy.
+        var regen = await storeFreshFriendCode(rawPw, password);
+        if (regen.cryptoFailed) {
             if (regenStatusEl) { regenStatusEl.textContent = '❌ Encryption failed'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = 'Encryption failed. Please try again.'; errorEl.style.display = 'block'; }
             if (!errorEl) { alert('Encryption failed. Please try again.'); }
             return;
         }
-        if (regenStatusEl) { regenStatusEl.textContent = '⏳ Uploading to server...'; }
-        // Send to server with password for verification
-        // Password is already client-hashed (HMAC-SHA256) above — use it directly
-        var regenPassword = password;
-        const res = await authFetch('/api/friend-code/regen-with-password', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                password: regenPassword,
-                friend_code: newCode,
-                encrypted_friend_code: encrypted.encrypted_private_key,
-                salt: encrypted.salt,
-                nonce: encrypted.nonce
-            })
-        });
-        const data = await res.json();
+        if (!regen.res) {
+            if (errorEl) { errorEl.textContent = 'Could not allocate a friend code. Please try again.'; errorEl.style.display = 'block'; }
+            if (!errorEl) { alert('Could not allocate a friend code. Please try again.'); }
+            return;
+        }
+        var res = regen.res;
+        var data = regen.data;
+        var newCode = regen.code;
         if (!res.ok) {
             if (regenStatusEl) { regenStatusEl.textContent = '❌ ' + (data.error || 'Server rejected'); regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
             if (errorEl) { errorEl.textContent = data.error || 'Failed to regenerate friend code. Wrong password?'; errorEl.style.display = 'block'; }
@@ -24421,9 +24810,9 @@ async function sendFriendRequest() {
         const res = await authFetch('/api/friends/request', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ friend_code: code }),
+            body: JSON.stringify({ friend_code_token: E2ECrypto.codeToken(code) }),
         });
-        const data = await res.json();
+        const data = (await readApiBody(res)) || {};
         if (res.ok) {
             hideModal('add-friend-modal');
             loadFriendRequestBadge();
@@ -24545,14 +24934,24 @@ function showModal(id) {
     if (el) {
         el.style.display = 'flex';
     }
-}function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
 }
 
-function escapeAttr(str) {
-    return escapeHtml(str).replace(/"/g, '&quot;');
+// Audit E1/F9 — the ONE app-page escaper. `auth.js` (which also defines one) is
+// only loaded on login.html; this file is the only definition on index.html, and
+// function declarations hoist so the last one in the file wins. A later copy
+// used to override the hardened version with a textContent round-trip (which
+// escapes neither quote), and a second escapeAttr escaped `"` only — every
+// `escapeHtml(...)` inside a quoted attribute was one crafted filename/GIF URL
+// away from attribute injection. Keep exactly ONE definition of each, escape all
+// five characters here, and let the escapeAttr above (:1404) — which handles
+// both quote characters — be the only attribute helper.
+function escapeHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 // Get a contrasting glow color that ensures the display name is always visible
@@ -24612,7 +25011,11 @@ function getContrastGlowColor(hexColor) {
 // Generate a CSS text-shadow value for the airbrush-like glow effect
 // If borderColor is provided, use it directly; otherwise auto-calculate from hexColor
 function getDisplayNameTextShadow(hexColor, borderColor) {
-    var glowColor = borderColor || getContrastGlowColor(hexColor);
+    // Both inputs end up inside a style attribute; reject anything that is not
+    // a plain color so the shadow can never carry an attribute breakout.
+    var safeColor = sanitizeCssColor(hexColor);
+    var glowColor = sanitizeCssColor(borderColor) || getContrastGlowColor(safeColor || '#4fc3f7');
+    if (!safeColor) return '';
     // Multi-layer shadow for a soft airbrush-like glow
     return '0 0 4px ' + glowColor + ', 0 0 8px ' + glowColor + ', 0 0 16px ' + glowColor;
 }
@@ -24943,7 +25346,7 @@ function updateExistingMessageStyles(userId) {
                 // Replace avatar content with img
                 avatarEl.setAttribute('data-profile-pic', cacheKey);
                 avatarEl.removeAttribute('data-profile-pic-load');
-                avatarEl.innerHTML = '<img class="avatar-img" src="' + existingPic + '" alt="" data-profile-pic="' + cacheKey + '">';
+                avatarEl.innerHTML = '<img class="avatar-img" src="' + escapeAttr(existingPic) + '" alt="" data-profile-pic="' + escapeAttr(cacheKey) + '">';
                 avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe'); // hide accent color behind rounded image edges
             } else {
                 // Set up async loading
@@ -29100,7 +29503,7 @@ async function uploadFileToServer(file) {
             const start = i * CHUNK_SIZE;
             const end = Math.min(start + CHUNK_SIZE, file.size);
             const chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
-            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, file_id, totalChunks);
             const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
@@ -29896,7 +30299,7 @@ async function downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize) {
             ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
             : data.subarray(start);
         if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
-        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
+        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
         result.set(decrypted, offset);
         offset += decrypted.length;
     }
@@ -29926,7 +30329,7 @@ async function downloadAndDecryptStickerData(fileId, fileKey, mimeType) {
             ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
             : data.subarray(start);
         if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
-        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
+        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
         result.set(decrypted, offset);
         offset += decrypted.length;
     }
@@ -32333,7 +32736,7 @@ async function sendStickerMessage(sticker) {
                 const start = i * CHUNK_SIZE;
                 const end = Math.min(start + CHUNK_SIZE, decrypted.length);
                 const chunkData = decrypted.slice(start, end);
-                const encryptedChunk = E2ECrypto.encryptFileChunk(freshKey, chunkData, i);
+                const encryptedChunk = E2ECrypto.encryptFileChunk(freshKey, chunkData, i, newFileId, totalChunks);
                 const chunkRes = await authFetch('/api/files/' + newFileId + '/chunk/' + i, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
@@ -32928,7 +33331,7 @@ async function processAndUploadSticker() {
             const start = i * CHUNK_SIZE;
             const end = Math.min(start + CHUNK_SIZE, fileData.length);
             const chunkData = fileData.slice(start, end);
-            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, file_id, totalChunks);
             if (progressText) progressText.textContent = 'Uploading... (' + (i + 1) + '/' + totalChunks + ')';
             if (progressFill) progressFill.style.width = (15 + Math.round(75 * (i + 1) / totalChunks)) + '%';
             const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
@@ -33258,7 +33661,7 @@ async function executeDmForward(targetUserId, targetUsername, dmChannelId) {
 
 // Fetch profile image from server and cache it as a blob URL
 // Decrypt profile pic data using same pattern as downloadAndDecryptStickerData
-async function decryptProfilePicData(fileKey, data) {
+async function decryptProfilePicData(fileKey, data, fileId) {
     const CHUNK_PLAINTEXT = 65536;
     const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
     const totalChunks = Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
@@ -33277,7 +33680,7 @@ async function decryptProfilePicData(fileKey, data) {
             return null;
         }
         try {
-            const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i);
+            const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
             result.set(decrypted, offset);
             offset += decrypted.length;
         } catch (e) {
@@ -33621,7 +34024,9 @@ function getProfilePicUrl(fileId, userId, opts) {
                 }
                 if (actualKeyB64.indexOf(':') > 0) return;
                 var fileKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(actualKeyB64));
-                var decrypted = await decryptProfilePicData(fileKey, encryptedArray);
+                // Bind to the id actually fetched: the preview is a different file
+                // from the full-size original and its chunks are AAD-bound to it.
+                var decrypted = await decryptProfilePicData(fileKey, encryptedArray, fetchId);
                 if (!decrypted) {
                     retryWithFullSize();
                     return;
@@ -33641,14 +34046,14 @@ function getProfilePicUrl(fileId, userId, opts) {
             });
             // Update fallback avatars (initial-letter placeholders)
             document.querySelectorAll('[data-profile-pic-load="' + cacheKeyForLoad + '"]').forEach(function (el) {
-                el.innerHTML = '<img class="avatar-img" src="' + url + '" alt="" data-profile-pic="' + cacheKeyForLoad + '">';
+                el.innerHTML = '<img class="avatar-img" src="' + escapeAttr(url) + '" alt="" data-profile-pic="' + escapeAttr(cacheKeyForLoad) + '">';
                 el.style.background = 'transparent';
                 el.removeAttribute('data-profile-pic-load');
             });
             // Avatars that were armed as click-to-load (auto-load off) while this
             // fetch was already running: the bytes are here, so show them.
             document.querySelectorAll('[data-profile-pic-manual="' + cacheKeyForLoad + '"]').forEach(function (el) {
-                el.innerHTML = '<img class="avatar-img" src="' + url + '" alt="" data-profile-pic="' + cacheKeyForLoad + '">';
+                el.innerHTML = '<img class="avatar-img" src="' + escapeAttr(url) + '" alt="" data-profile-pic="' + escapeAttr(cacheKeyForLoad) + '">';
                 el.style.background = 'transparent';
                 el.style.cursor = '', el.classList.remove('u-3b6a3a65', 'u-2a9295c3');
                 el.removeAttribute('title');
@@ -33747,7 +34152,7 @@ function updateSidebarFooter() {
         var cacheKey = user.id + ':' + myProfile.profile_picture_file_id;
         var picUrl = getProfilePicUrl(myProfile.profile_picture_file_id, user.id);
         if (picUrl) {
-            avatarEl.innerHTML = '<img class="avatar-img" src="' + picUrl + '" alt="" data-profile-pic="' + cacheKey + '">';
+            avatarEl.innerHTML = '<img class="avatar-img" src="' + escapeAttr(picUrl) + '" alt="" data-profile-pic="' + escapeAttr(cacheKey) + '">';
             avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
         } else {
             avatarEl.innerHTML = initial;
@@ -34044,7 +34449,7 @@ function updateProfileSettingsUI(data) {
     if (data && data.profile_picture_file_id) {
         var picUrl = getProfilePicUrl(data.profile_picture_file_id, user.id);
         if (picUrl) {
-            avatarEl.innerHTML = '<img src="' + picUrl + '" alt="">';
+            avatarEl.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt="">';
             avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
         } else {
             // Async load - show initial while loading
@@ -34055,7 +34460,7 @@ function updateProfileSettingsUI(data) {
             var checkCache = setInterval(function () {
                 var cacheKey = user.id + ':' + data.profile_picture_file_id;
                 if (profilePicCache[cacheKey]) {
-                    avatarEl.innerHTML = '<img src="' + profilePicCache[cacheKey] + '" alt="">';
+                    avatarEl.innerHTML = '<img src="' + escapeAttr(profilePicCache[cacheKey]) + '" alt="">';
                     avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
                     updateSidebarFooter();
                     clearInterval(checkCache);
@@ -34205,7 +34610,7 @@ function handleDecryptedNotification(notifData) {
         // Show in-app toast for immediate visibility
         var toast = document.createElement('div');
         toast.style.cssText = 'position:fixed;top:20px;left:50%;transform:translateX(-50%);z-index:99999;background:#ff4444;color:#fff;padding:12px 24px;border-radius:8px;font-size:14px;box-shadow:0 4px 12px rgba(0,0,0,0.3);max-width:500px;text-align:center;transition:opacity 0.3s;cursor:pointer;';
-        toast.innerHTML = icon('warning') + ' ' + body;
+        toast.innerHTML = icon('warning') + ' ' + escapeHtml(body);
         toast.onclick = function() { toast.style.opacity = '0'; setTimeout(function() { toast.remove(); }, 350); };
         document.body.appendChild(toast);
         setTimeout(function() { toast.style.opacity = '0'; setTimeout(function() { toast.remove(); }, 350); }, 12000);
@@ -34228,10 +34633,23 @@ async function publishIdentityPqKeyIfNeeded() {
             var data = await res.json();
             if (data.identity_pq_public_key === myPqB64) return;
         }
+        // Audit A6 — sign the publication with the account's login key so the
+        // server can tell a legitimate re-publish from a stolen-token swap.
+        // Best effort: without the cached auth key/password the body is sent
+        // unsigned, which the server still accepts for unverified accounts.
+        var publishBody = { identity_pq_public_key: myPqB64 };
+        try {
+            var authKeyB64 = localStorage.getItem('e2e_auth_key');
+            var sessionPw = (typeof loadDecryptedPassword === 'function') ? loadDecryptedPassword() : null;
+            if (authKeyB64 && sessionPw) {
+                var hashKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(authKeyB64));
+                publishBody.pq_key_signature = E2ECrypto.signPqKeyPossession(hashKeyBytes, sessionPw, user.id, myPqB64);
+            }
+        } catch (_) {}
         await authFetch('/api/identity/pq-key', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ identity_pq_public_key: myPqB64 }),
+            body: JSON.stringify(publishBody),
         });
     } catch (_) {}
 }
@@ -34493,7 +34911,7 @@ async function processAndUploadProfilePic() {
             var chunkData = bytes.slice(start, end);
             
             // Encrypt chunk
-            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
             
             var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
                 method: 'POST',
@@ -34639,7 +35057,7 @@ async function processAndUploadServerPicture() {
             var start = i * CHUNK_SIZE;
             var end = Math.min(start + CHUNK_SIZE, bytes.length);
             var chunkData = bytes.slice(start, end);
-            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
             var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
@@ -34893,15 +35311,15 @@ function updateServerSettingsPreview() {
     if (srv.server_picture_file_id) {
         var picUrl = getServerPictureUrl(srv.server_picture_file_id, srv.id);
         if (picUrl) {
-            preview.innerHTML = '<img src="' + picUrl + '" alt="" style="width:100%;height:100%;object-fit:cover;">';
+            preview.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt="" style="width:100%;height:100%;object-fit:cover;">';
         } else {
             // Trigger async fetch; show fallback for now
             getServerPictureUrl(srv.server_picture_file_id, srv.id);
-            preview.innerHTML = '<span class="u-38fd0e12" >' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
+            preview.innerHTML = '<span class="u-38fd0e12" >' + escapeHtml(serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
         }
         if (removeBtn) removeBtn.style.display = '';
     } else {
-        preview.innerHTML = '<span class="u-38fd0e12" >' + (serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
+        preview.innerHTML = '<span class="u-38fd0e12" >' + escapeHtml(serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
         if (removeBtn) removeBtn.style.display = 'none';
     }
 }
@@ -34945,7 +35363,7 @@ function getServerPictureUrl(fileId, serverId) {
         
         // Decrypt file using the file key
         var fileKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(fileKeyB64));
-        var decrypted = E2ECrypto.decryptFile(fileKeyBytes, encryptedArray);
+        var decrypted = E2ECrypto.decryptFile(fileKeyBytes, encryptedArray, fileId);
         if (!decrypted) return;
         
         var blob = new Blob([decrypted], { type: 'image/png' });
@@ -35569,7 +35987,7 @@ function renderProfileView(data, decrypted, uid) {
     if (picFileId) {
         getDecryptedFileUrl(picFileId, picFileKey, function(url) {
             if (url) {
-                avatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
+                avatarEl.innerHTML = '<img src="' + escapeAttr(url) + '" alt="Avatar">';
             } else {
                 avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</div>';
             }
@@ -35642,7 +36060,7 @@ function getDecryptedFileUrl(fileId, fileKey, callback, userId) {
                         return;
                     }
                     var key = new Uint8Array(E2ECrypto.base64ToArrayBuffer(actualKeyB64));
-                    var decrypted = await decryptProfilePicData(key, enc);
+                    var decrypted = await decryptProfilePicData(key, enc, fileId);
                     if (decrypted) {
                         var blob = new Blob([decrypted], { type: 'image/png' });
                         var url = URL.createObjectURL(blob);
@@ -35840,7 +36258,7 @@ function updateProfileEditPreview() {
         if (picFileId) {
             getDecryptedFileUrl(picFileId, picFileKey, function(url) {
                 if (url) {
-                    avatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
+                    avatarEl.innerHTML = '<img src="' + escapeAttr(url) + '" alt="Avatar">';
                 } else {
                     avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
                 }
@@ -35869,7 +36287,7 @@ function updateProfileEditPreview() {
         if (vpFileId) {
             getDecryptedFileUrl(vpFileId, vpFileKey, function(url) {
                 if (url) {
-                    viewAvatarEl.innerHTML = '<img src="' + url + '" alt="Avatar">';
+                    viewAvatarEl.innerHTML = '<img src="' + escapeAttr(url) + '" alt="Avatar">';
                 } else {
                     viewAvatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn2.charAt(0).toUpperCase()) + '</div>';
                 }
@@ -36823,10 +37241,10 @@ function updatePfpLivePreview() {
     ctx.drawImage(s.img, natX, natY, natSize, natSize, 0, 0, natSize, natSize);
     var dataUrl = canvas.toDataURL('image/png');
     var avatarEl = document.getElementById('profile-modal-avatar');
-    avatarEl.innerHTML = '<img src="' + dataUrl + '" alt="Avatar">';
+    avatarEl.innerHTML = '<img src="' + escapeAttr(dataUrl) + '" alt="Avatar">';
     // Also update edit modal preview if editing
     var editAvatar = document.getElementById('profile-edit-avatar');
-    if (editAvatar) editAvatar.innerHTML = '<img src="' + dataUrl + '" alt="Avatar">';
+    if (editAvatar) editAvatar.innerHTML = '<img src="' + escapeAttr(dataUrl) + '" alt="Avatar">';
     canvas.width = 0;
     canvas.height = 0;
 }
@@ -36954,7 +37372,7 @@ async function uploadBannerImage(file) {
         var start = i * CHUNK_SIZE;
         var end = Math.min(start + CHUNK_SIZE, file.size);
         var chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
-        var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i);
+        var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
         var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },

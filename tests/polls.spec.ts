@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execSync } from 'child_process';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -39,7 +40,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
     const res = await page.request.post(`${BASE}/api/servers`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         data: {
-            invite_code: inviteCode,
+            invite_code_token: codeToken(inviteCode),
             encrypted_name: encName.encName.ciphertext,
             name_nonce: encName.encName.nonce,
             channel_encrypted_name: encName.encChName.ciphertext,
@@ -67,7 +68,7 @@ async function createServerAndKey(page: any, token: string, userId: string) {
 async function joinServerAndLoadKey(ownerPage: any, userPage: any, ownerToken: string, serverId: string, inviteCode: string, otherUserId: string) {
     const joinRes = await userPage.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${userPage.token}` },
-        data: { code: inviteCode },
+        data: { code_token: codeToken(inviteCode) },
     });
     expect(joinRes.ok()).toBe(true);
     const otherPub = await userPage.evaluate(() => E2ECrypto.arrayBufferToBase64(E2ECrypto.getIdentityKeyPair().publicKey));
@@ -138,7 +139,7 @@ async function sendDmPollWs(page: any, dmChannelId: string, otherUserId: string,
     return await page.evaluate(async ({ dmChannelId, otherUserId, question, optionTexts }) => {
         const kp = E2ECrypto.getIdentityKeyPair();
         if (!kp) return null;
-        const res = await fetch('/api/identity/' + otherUserId, {
+        const res = await authFetch('/api/identity/' + otherUserId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const data = await res.json();
@@ -182,7 +183,7 @@ async function sendDmPollVote(page: any, dmChannelId: string, otherUserId: strin
     return await page.evaluate(async ({ dmChannelId, otherUserId, messageId, optionId }) => {
         const kp = E2ECrypto.getIdentityKeyPair();
         if (!kp) return 'no_identity';
-        const res = await fetch('/api/identity/' + otherUserId, {
+        const res = await authFetch('/api/identity/' + otherUserId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
         const data = await res.json();
@@ -396,7 +397,7 @@ test.describe('E2E-encrypted polls', () => {
         const codeB = await pageB.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await pageA.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${bodyA.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: codeB },
+            data: { friend_code_token: codeToken(codeB)},
         });
         expect(fr.ok()).toBeTruthy();
         const incoming = await (await pageB.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -433,7 +434,7 @@ test.describe('E2E-encrypted polls', () => {
             });
             const msgs = await res.json();
             const kp = E2ECrypto.getIdentityKeyPair();
-            const kres = await fetch('/api/identity/' + otherUserId, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
+            const kres = await authFetch('/api/identity/' + otherUserId, { headers: { Authorization: 'Bearer ' + localStorage.getItem('token') } });
             const kdata = await kres.json();
             const otherPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(kdata.identity_public_key));
             for (const m of (msgs || []).slice().reverse()) {

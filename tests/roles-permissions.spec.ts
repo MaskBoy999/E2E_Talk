@@ -72,7 +72,7 @@ async function createServer(page: Page, name: string): Promise<{ serverId: strin
     await page.waitForTimeout(2500);
     const serverId = await page.evaluate(() =>
         document.querySelector('.server-icon[data-id]:not(.add-server)')?.getAttribute('data-id') || '');
-    const invite = await page.evaluate((sid) => localStorage.getItem('e2e_invite_' + sid) || '', serverId);
+    const invite = await page.evaluate((sid) => (window as any).fetchInviteCode(sid) || '', serverId);
     expect(serverId).toBeTruthy();
     expect(invite).toBeTruthy();
     return { serverId, invite };
@@ -96,7 +96,7 @@ async function api(page: Page, path: string, init: any = {}) {
 async function join(page: Page, invite: string) {
     return await api(page, '/api/invites/join', {
         method: 'POST',
-        body: JSON.stringify({ code: invite }),
+        body: JSON.stringify({ code_token: codeToken(invite) }),
     });
 }
 

@@ -344,6 +344,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // backup (or the key blob bundle), and loadMyFriendCode shows a
         // 'recover with password' prompt if neither is available.
         localStorage.removeItem('e2e_friend_code');
+        // Same rule for keys this build dropped entirely: an older build kept
+        // invite codes on the device, and logging in must not leave them there.
+        try { E2ECrypto.purgeDroppedKeys(); } catch (_) {}
 
         // Try to restore full key bundle from server (password-encrypted backup)
         let identityKeyPair = E2ECrypto.getIdentityKeyPair(data.user.id);
@@ -620,39 +623,52 @@ document.addEventListener('DOMContentLoaded', () => {
             const privB64 = E2ECrypto.arrayBufferToBase64(keypair.privateKey);
             const identityEscrow = E2ECrypto.encryptWithPassword(privB64, password);
 
-            // Generate friend code client-side, encrypt with password, send raw code (server salts & hashes)
-            const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            const rnd = crypto.getRandomValues(new Uint8Array(16));
-            let friendCode = '';
-            for (let i = 0; i < 16; i++) friendCode += ALPHABET[rnd[i] % ALPHABET.length];
-            const encryptedFC = E2ECrypto.encryptWithPassword(friendCode, password);
-
-            const res = await fetch('/api/register', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    username, password: hashedPassword,
-                    login_public_key: loginPublicKey,
-                    duration_seconds: getSessionDurationSecs(),
-                    device_id: getWsDeviceId(),
-                    device_name: getDeviceName(),
-                    encrypted_hash_key: encryptedHashKey.encrypted_private_key,
-                    hash_key_salt: encryptedHashKey.salt,
-                    hash_key_nonce: encryptedHashKey.nonce,
-                    identity_public_key: publicKeyB64,
-                    identity_pq_public_key: identityPqPublicKey,
-                    friend_code: friendCode,
-                    encrypted_friend_code: encryptedFC.encrypted_private_key,
-                    friend_code_salt: encryptedFC.salt,
-                    friend_code_nonce: encryptedFC.nonce,
-                    // Password-wrapped identity key escrow (Argon2id)
-                    encrypted_identity_priv: identityEscrow.encrypted_private_key,
-                    escrow_salt: identityEscrow.salt,
-                    escrow_nonce: identityEscrow.nonce,
-                })
-            });
-
-            const data = await res.json();
+            // Draw the friend code client-side. A draw that already belongs to
+            // another account is discarded and redrawn silently — the server
+            // answers `code_taken` without saying whose code it was.
+            let friendCode = null;
+            let res = null;
+            let data = null;
+            for (let attempt = 0; attempt < 8 && !res; attempt++) {
+                friendCode = E2ECrypto.randomCode(16);
+                const encryptedFC = E2ECrypto.encryptWithPassword(friendCode, password);
+                const attemptRes = await fetch('/api/register', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username, password: hashedPassword,
+                        login_public_key: loginPublicKey,
+                        duration_seconds: getSessionDurationSecs(),
+                        device_id: getWsDeviceId(),
+                        device_name: getDeviceName(),
+                        encrypted_hash_key: encryptedHashKey.encrypted_private_key,
+                        hash_key_salt: encryptedHashKey.salt,
+                        hash_key_nonce: encryptedHashKey.nonce,
+                        identity_public_key: publicKeyB64,
+                        identity_pq_public_key: identityPqPublicKey,
+                        // Only the deterministic token travels; the plaintext code
+                        // stays on this device (plus its password-encrypted copy).
+                        friend_code_token: E2ECrypto.codeToken(friendCode),
+                        encrypted_friend_code: encryptedFC.encrypted_private_key,
+                        friend_code_salt: encryptedFC.salt,
+                        friend_code_nonce: encryptedFC.nonce,
+                        // Password-wrapped identity key escrow (Argon2id)
+                        encrypted_identity_priv: identityEscrow.encrypted_private_key,
+                        escrow_salt: identityEscrow.salt,
+                        escrow_nonce: identityEscrow.nonce,
+                    }),
+                });
+                const attemptData = await attemptRes.json();
+                if (attemptRes.ok || !attemptData || attemptData.code !== 'code_taken') {
+                    res = attemptRes;
+                    data = attemptData;
+                }
+            }
+            if (!res) {
+                showError('Could not allocate a friend code. Please try again.');
+                setLoading(registerForm, false);
+                return;
+            }
 
             if (!res.ok) {
                 showError(data.error || 'Registration failed');

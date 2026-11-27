@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 /**
  * Two reported bugs, pinned against the real page:
@@ -83,7 +84,7 @@ test.describe('the DM list preview and the upload dialog keys', () => {
         const bobCode = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
-            data: { friend_code: bobCode },
+            data: { friend_code_token: codeToken(bobCode)},
         });
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
             headers: { Authorization: `Bearer ${bobToken}` },
@@ -112,7 +113,7 @@ test.describe('the DM list preview and the upload dialog keys', () => {
             }
             await selectDmChannel(dmChannelId, userId2, name, null);
             const kp = E2ECrypto.getIdentityKeyPair();
-            const res = await fetch('/api/identity/' + userId2, {
+            const res = await authFetch('/api/identity/' + userId2, {
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
             });
             const data = await res.json();

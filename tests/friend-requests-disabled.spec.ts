@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -35,6 +36,47 @@ test.describe('Friend Requests Disabled Setting', () => {
             data: { disabled_hash: disabledHash },
         });
     }
+
+    // The setting as the server reports it.
+    async function getDisabled(page: any, token: string) {
+        const res = await page.request.get(`${BASE}/api/friends/requests/disabled`, {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        return (await res.json()).friend_requests_disabled;
+    }
+
+    test('a disabled_hash that is neither toggle variant is refused, not stored', async ({ page }) => {
+        const ts = Date.now();
+        await registerUser(page, 'frblock_bogus_' + ts);
+        const token = (await page.evaluate(() => localStorage.getItem('token')))!;
+
+        // A hash the client can never produce for this account: the '2' variant.
+        // The server accepts only ':fr_disabled:1' and ':fr_disabled:0', so this
+        // must be refused instead of stored and read back as "enabled".
+        const bogus = await page.evaluate(async () => {
+            const hmacKey = await (window as any).ensureHmacKey();
+            const uid = JSON.parse(localStorage.getItem('user') || '{}').id;
+            return (window as any).E2ECrypto.hmacHex(hmacKey, uid + ':fr_disabled:2');
+        });
+        const post = () => page.request.post(`${BASE}/api/friends/requests/disabled`, {
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            data: { disabled_hash: bogus },
+        });
+
+        // With nothing stored: refused, and the setting still reads "enabled".
+        const first = await post();
+        expect(first.status()).toBe(400);
+        expect((await first.json()).error).toContain('disabled_hash');
+        expect(await getDisabled(page, token)).toBe(false);
+
+        // With the block on: the same bogus value must not clear it (the old
+        // behaviour stored it and reported false).
+        expect((await setDisabled(page, token, true)).ok()).toBeTruthy();
+        expect(await getDisabled(page, token)).toBe(true);
+        const second = await post();
+        expect(second.status()).toBe(400);
+        expect(await getDisabled(page, token)).toBe(true);
+    });
 
     test('toggle block incoming friend requests via settings UI', async ({ page }) => {
         const ts = Date.now();
@@ -101,7 +143,7 @@ test.describe('Friend Requests Disabled Setting', () => {
         const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const sendRes = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
 
         // Should fail with an error
@@ -137,7 +179,7 @@ test.describe('Friend Requests Disabled Setting', () => {
         const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const failRes = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(failRes.ok()).toBeFalsy();
 
@@ -148,7 +190,7 @@ test.describe('Friend Requests Disabled Setting', () => {
         // User1 tries again — should succeed now
         const successRes = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(successRes.ok()).toBeTruthy();
 
@@ -208,7 +250,7 @@ test.describe('Friend Requests Disabled Setting', () => {
         const friendCode2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: friendCode2 },
+            data: { friend_code_token: codeToken(friendCode2)},
         });
         expect(fr.ok()).toBeTruthy();
 

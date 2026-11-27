@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -56,7 +57,7 @@ async function becomeFriendsViaApi(page1: any, page2: any, token1: string, token
     expect(fc2).toBeTruthy();
     const fr = await page1.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fc2 },
+        data: { friend_code_token: codeToken(fc2)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -111,7 +112,7 @@ async function sendDmMessageViaWs(page: any, dmChannelId: string, otherUserId: s
     return await page.evaluate(async ({ dmChannelId, otherUserId, text, snapshot }) => {
         const kp = E2ECrypto.getIdentityKeyPair();
         if (!kp) return 'no_identity';
-        const res = await fetch('/api/identity/' + otherUserId, {
+        const res = await authFetch('/api/identity/' + otherUserId, {
             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
         });
         const data = await res.json();
@@ -180,7 +181,7 @@ async function saveProfileWithConv(page: any, profileData: Record<string, string
                     otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(conv.other_public_key));
                 } else if (conv) {
                     try {
-                        const idRes = await fetch('/api/identity/' + conv.other_user_id, {
+                        const idRes = await authFetch('/api/identity/' + conv.other_user_id, {
                             headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
                         });
                         const idData = await idRes.json();
@@ -441,7 +442,7 @@ test.describe('Verify infinite-scroll profile color/glow rendering', () => {
         const inviteCode = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${ownerBody.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
         expect(srv.ok()).toBeTruthy();
         const server = await srv.json();
@@ -466,7 +467,7 @@ test.describe('Verify infinite-scroll profile color/glow rendering', () => {
         // Sender joins the server
         const joinRes = await pageS.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${senderBody.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 
@@ -706,7 +707,7 @@ test.describe('Verify infinite-scroll profile color/glow rendering', () => {
         const inviteCode = generateCode(8);
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${ownerBody.token}`, 'Content-Type': 'application/json' },
-            data: { invite_code: inviteCode },
+            data: { invite_code_token: codeToken(inviteCode)},
         });
         expect(srv.ok()).toBeTruthy();
         const server = await srv.json();
@@ -731,7 +732,7 @@ test.describe('Verify infinite-scroll profile color/glow rendering', () => {
         // Sender joins the server
         const joinRes = await pageS.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${senderBody.token}`, 'Content-Type': 'application/json' },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

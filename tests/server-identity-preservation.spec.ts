@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'crypto';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -47,7 +48,7 @@ test.describe('Server Channel Identity Preservation After Reload', () => {
         // Owner creates a server
         const srv = await page.request.post(`${BASE}/api/servers`, {
             headers: { Authorization: `Bearer ${ownerBody.token}`, 'Content-Type': 'application/json' },
-            data: { name: serverName, invite_code: inviteCode },
+            data: { name: serverName, invite_code_token: codeToken(inviteCode)},
         });
         const server = await srv.json();
         expect(server.id).toBeTruthy();
@@ -68,7 +69,7 @@ test.describe('Server Channel Identity Preservation After Reload', () => {
         // Member joins via invite
         const joinRes = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${memberBody.token}` },
-            data: { code: inviteCode },
+            data: { code_token: codeToken(inviteCode) },
         });
         expect(joinRes.ok()).toBeTruthy();
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 const BASE = 'https://localhost:3443';
 
 async function registerUser(page: any, username: string) {
@@ -59,7 +60,7 @@ test.describe('DM Message Persistence', () => {
         const fc2 = await page2.evaluate(() => localStorage.getItem('e2e_friend_code'));
         const fr = await page.request.post(`${BASE}/api/friends/request`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: { friend_code: fc2 },
+            data: { friend_code_token: codeToken(fc2)},
         });
         expect(fr.ok()).toBeTruthy();
 
@@ -99,7 +100,7 @@ test.describe('DM Message Persistence', () => {
             try {
                 const kp = E2ECrypto.getIdentityKeyPair();
                 if (!kp) return 'NO_IDENTITY_KEY';
-                const res = await fetch('/api/identity/' + otherUserId, {
+                const res = await authFetch('/api/identity/' + otherUserId, {
                     headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
                 });
                 if (!res.ok) return 'IDENTITY_FETCH_FAILED: ' + res.status;

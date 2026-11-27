@@ -1,4 +1,5 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 /**
  * Reordering with real data.
@@ -61,7 +62,7 @@ async function makeFriends(pageA: Page, pageB: Page) {
         await fetch('/api/friends/request', {
             method: 'POST',
             headers: { 'Authorization': 'Bearer ' + t, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ friend_code: code }),
+            body: JSON.stringify({ friend_code_token: E2ECrypto.codeToken(code)}),
         });
     }, codeA);
     await pageA.evaluate(async () => {

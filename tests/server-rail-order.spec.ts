@@ -92,12 +92,23 @@ async function centerOf(page: Page, selector: string) {
 
 async function dragOnto(page: Page, fromSelector: string, toSelector: string) {
     const from = await centerOf(page, fromSelector);
-    const to = await centerOf(page, toSelector);
     await page.mouse.move(from.x, from.y);
     await page.mouse.down();
     // A few px first: Chromium only starts a native drag past its own threshold.
     await page.mouse.move(from.x + 8, from.y + 8, { steps: 3 });
+    // Pick-up opens the rail: every slot grows from 6px to 12px
+    // (`.server-list-dragging .server-drop-gap`), so the at-rest geometry of a
+    // slot is stale by the time the pointer arrives at it — aiming there lands
+    // a few pixels above the band, on the icon it follows, whose drop handler
+    // ignores its own icon and lets the list's fallback append the item at the
+    // end. Re-measure the slot now that it has its drag-time size, which is
+    // what a user does by eye.
+    await page.waitForFunction(() => {
+        const list = document.getElementById('server-list');
+        return !!list && list.classList.contains('server-list-dragging');
+    }, undefined, { timeout: 5000 });
     await page.waitForTimeout(120);
+    const to = await centerOf(page, toSelector);
     const steps = 6;
     for (let i = 1; i <= steps; i++) {
         await page.mouse.move(

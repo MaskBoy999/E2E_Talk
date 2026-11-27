@@ -1,4 +1,5 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 const PASSWORD = 'testpass1234';
@@ -78,7 +79,7 @@ test('PROBE: role names in the DB and API', async ({ browser }) => {
                 encrypted_name: enc.ciphertext, name_nonce: enc.nonce,
                 channel_encrypted_name: enc.ciphertext, channel_name_nonce: enc.nonce,
                 voice_channel_encrypted_name: enc.ciphertext, voice_channel_name_nonce: enc.nonce,
-                invite_code: 'PROBE' + Math.random().toString(36).slice(2, 10).toUpperCase(),
+                invite_code_token: E2ECrypto.codeToken('PROBE' + Math.random().toString(36).slice(2, 10).toUpperCase()),
             }),
         });
         if (!res.ok) return { error: 'server create ' + res.status };

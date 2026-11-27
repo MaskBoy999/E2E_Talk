@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { codeToken } from './code-helpers';
 
 const BASE = 'https://localhost:3443';
 
@@ -66,7 +67,7 @@ async function uploadFileAndSet(page: any, token: string, pngBytes: Buffer, fiel
     const fileKeyB64: string = await page.evaluate(async ({ fileId, pngBase64 }) => {
         const rawBytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
         const fileKey = E2ECrypto.generateFileKey();
-        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes);
+        const encrypted = E2ECrypto.encryptFileChunk(fileKey, rawBytes, 0, fileId, 1);
         const blob = new Blob([encrypted], { type: 'application/octet-stream' });
         await fetch(`/api/files/${fileId}/chunk/0`, {
             method: 'POST',
@@ -132,7 +133,7 @@ test('stale-device auto-upload no longer wipes the banner from conversation prof
     const fcA = await page.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await pageB.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyB.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcA },
+        data: { friend_code_token: codeToken(fcA)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -199,7 +200,7 @@ test('banner survives on a fresh device after the owner auto-heals a corrupted c
     const fcA = await page.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await pageB.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyB.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcA },
+        data: { friend_code_token: codeToken(fcA)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page.request.get(`${BASE}/api/friends/requests/incoming`, {
@@ -320,7 +321,7 @@ test('server rejects a non-authoritative upload that would drop the banner, and 
     const fcA = await page.evaluate(() => localStorage.getItem('e2e_friend_code'));
     const fr = await pageB.request.post(`${BASE}/api/friends/request`, {
         headers: { Authorization: `Bearer ${bodyB.token}`, 'Content-Type': 'application/json' },
-        data: { friend_code: fcA },
+        data: { friend_code_token: codeToken(fcA)},
     });
     expect(fr.ok()).toBeTruthy();
     const incoming = await (await page.request.get(`${BASE}/api/friends/requests/incoming`, {
