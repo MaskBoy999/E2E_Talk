@@ -708,6 +708,23 @@ mod tests {
         );
     }
 
+    /// The take-the-wheel kill switch is the owner's one local stop, and it
+    /// must not collide with push-to-talk: stopping remote control would key
+    /// the microphone if the two shared an accelerator.
+    #[cfg(desktop)]
+    #[test]
+    fn the_take_the_wheel_kill_switch_parses_and_is_not_push_to_talk() {
+        let stop = TW_STOP_SHORTCUT
+            .parse::<tauri_plugin_global_shortcut::Shortcut>()
+            .expect("the kill switch must be registerable");
+        assert_ne!(
+            stop,
+            DEFAULT_PTT_SHORTCUT
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .unwrap()
+        );
+    }
+
     /// Regression guard for the "Save & Launch closes the app" bug.
     ///
     /// Mirrors save_config's TOFU re-check: it runs *on* tauri's async runtime
@@ -913,6 +930,19 @@ fn grant_remote_ipc(app: &tauri::AppHandle, server_url: &str) {
         .permission("box-shell:default");
     if let Err(e) = app.add_capability(box_shell) {
         eprintln!("grant_remote_ipc: box-shell for {origin} failed: {e}");
+    }
+
+    // Take the wheel: OS-level pointer/keyboard injection. Its own capability,
+    // for the same containment reason as the two above — a failure to resolve
+    // it must never take notifications or calls down with it. Arming is local
+    // and per-session (see the plugin's docs); this grant only makes the
+    // commands reachable from the page that already holds the page's own keys.
+    let desktop_control = CapabilityBuilder::new("remote-desktop-control")
+        .remote(origin.clone())
+        .window(MAIN_LABEL)
+        .permission("desktop-control:default");
+    if let Err(e) = app.add_capability(desktop_control) {
+        eprintln!("grant_remote_ipc: desktop-control for {origin} failed: {e}");
     }
 }
 
@@ -1570,6 +1600,9 @@ fn show_setup(app: tauri::AppHandle) -> Result<(), String> {
 /// Quit the app (used by the setup screen's Quit button).
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    // A live wheel is stopped first: `exit` skips the plugin's destructor, and
+    // that destructor is what releases keys a driver is still holding.
+    tauri_plugin_desktop_control::stop(&app);
     app.exit(0);
 }
 
@@ -1662,6 +1695,34 @@ fn forget_connection(app: &tauri::AppHandle) {
 
 // ── Desktop tray ─────────────────────────────────────────────────────────
 
+/// Take the wheel's kill switch: an OS-wide chord, so the owner can end a
+/// session even while the remote pointer owns the mouse. Deliberately not
+/// tray-only — a tray menu needs the pointer the driver is holding.
+#[cfg(desktop)]
+const TW_STOP_SHORTCUT: &str = "Ctrl+Alt+Shift+Escape";
+
+#[cfg(desktop)]
+fn tw_stop_key() -> Option<tauri_plugin_global_shortcut::Shortcut> {
+    TW_STOP_SHORTCUT.parse().ok()
+}
+
+/// (Re-)register the kill switch. The page owns the push-to-talk accelerator
+/// and unregisters *all* shortcuts when it changes, so this runs again after
+/// that — otherwise a settings sync would quietly take away the owner's local
+/// stop while a session is live.
+#[cfg(desktop)]
+fn register_tw_stop(app: &tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    match tw_stop_key() {
+        Some(key) => {
+            if let Err(e) = app.global_shortcut().register(key) {
+                eprintln!("take the wheel: could not register {TW_STOP_SHORTCUT}: {e}");
+            }
+        }
+        None => eprintln!("take the wheel: {TW_STOP_SHORTCUT} is not a usable shortcut"),
+    }
+}
+
 #[cfg(desktop)]
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show E2E Chat", true, None::<&str>)?;
@@ -1669,13 +1730,18 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     // says the same thing, but a tooltip is easy to miss (and some shells do
     // not draw it at all), so the menu carries it too.
     let status = MenuItem::with_id(app, "status", "Not in a call", false, None::<&str>)?;
+    // Take the wheel's second kill switch. The global chord is the fast one;
+    // this is the one that still works where a key grab is unavailable (a
+    // Wayland session) and for an owner who does not remember the chord.
+    let stop_control =
+        MenuItem::with_id(app, "stop-control", "Stop remote control", true, None::<&str>)?;
     let change = MenuItem::with_id(app, "change", "Change Server Address…", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let separator2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&status, &separator, &show, &change, &separator2, &quit],
+        &[&status, &separator, &show, &stop_control, &change, &separator2, &quit],
     )?;
 
     // Hand the status line to the state listener (see TRAY_STATE_EVENT).
@@ -1705,10 +1771,20 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     }
                 }
             }
+            "stop-control" => {
+                if tauri_plugin_desktop_control::stop(app) {
+                    eprintln!("take the wheel stopped from the tray");
+                }
+            }
             "change" => {
                 let _ = open_setup(app);
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                // Same reason as `quit_app`: release whatever a driver is holding
+                // before the process goes, because `exit` skips destructors.
+                tauri_plugin_desktop_control::stop(app);
+                app.exit(0)
+            }
             _ => {}
         });
 
@@ -1800,6 +1876,10 @@ pub fn run() {
         // Android foreground-service keepalive for voice calls. Registered on
         // every platform so the ACL is identical; on desktop it does nothing.
         .plugin(tauri_plugin_call_service::init())
+        // Native dialogs. take-the-wheel's `arm` uses it as its consent gate, so
+        // it is registered before that plugin's setup installs the prompt.
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_desktop_control::init())
         // Android shell behaviour: immersive system bars, and Back closing the
         // current layer instead of the app. Also registered everywhere so the
         // ACL is identical; inert on desktop.
@@ -1818,9 +1898,18 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(
         tauri_plugin_global_shortcut::Builder::new()
-            .with_handler(|app, _shortcut, event| {
+            .with_handler(|app, shortcut, event| {
                 use tauri_plugin_global_shortcut::ShortcutState;
                 let down = event.state == ShortcutState::Pressed;
+                // Take the wheel's kill switch is not push-to-talk: it must never
+                // reach the page as one, or stopping remote control would key
+                // the microphone on the way out.
+                if tw_stop_key().is_some_and(|key| key == *shortcut) {
+                    if down && tauri_plugin_desktop_control::stop(app) {
+                        eprintln!("take the wheel stopped from {TW_STOP_SHORTCUT}");
+                    }
+                    return;
+                }
                 if let Err(e) = app.emit(PTT_EVENT, PttPayload { down }) {
                     eprintln!("{PTT_EVENT}: could not reach the page: {e}");
                 }
@@ -2152,6 +2241,9 @@ pub fn run() {
                         serde_json::from_str::<PttShortcut>(event.payload()).unwrap_or_default();
                     let shortcuts = for_ptt.global_shortcut();
                     let _ = shortcuts.unregister_all();
+                    // ...which also dropped the take-the-wheel kill switch. It is
+                    // not the page's to unregister, so put it back.
+                    register_tw_stop(&for_ptt);
                     if !cfg.enabled {
                         return;
                     }
@@ -2175,6 +2267,8 @@ pub fn run() {
                 });
             }
 
+            #[cfg(desktop)]
+            register_tw_stop(&handle);
             #[cfg(desktop)]
             handle.manage(TrayUi::default());
             #[cfg(desktop)]

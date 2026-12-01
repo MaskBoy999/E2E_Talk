@@ -16,10 +16,16 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "dynamic-acl"] }
 tauri-plugin-notification = "2"
+# The native consent dialog for take the wheel: arming must be answered by
+# someone at this machine, never by the page that asked.
+tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"
 # Android foreground-service keepalive for voice calls (inert on desktop).
 tauri-plugin-call-service = { path = "plugins/call-service" }
+# OS-level input injection for take the wheel (desktop only; reports
+# "needs the desktop app" everywhere else).
+tauri-plugin-desktop-control = { path = "plugins/desktop-control" }
 # Android shell behaviour: immersive system bars + a Back button that closes the
 # current layer instead of the app (inert on desktop).
 tauri-plugin-box-shell = { path = "plugins/box-shell" }

@@ -1,0 +1,40 @@
+[package]
+name = "tauri-plugin-desktop-control"
+version = "0.1.0"
+description = "OS-level pointer and keyboard injection for take the wheel"
+authors = ["E2E Chat"]
+edition = "2021"
+rust-version = "1.77"
+# Required by tauri-plugin's build script (it keys permission generation off it).
+links = "tauri-plugin-desktop-control"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+# The capture channel carries untyped JSON messages ({type, mime, jpeg, …}), so
+# the page and the Android half agree on one shape without a second struct.
+serde_json = "1"
+# The consent gate: a native OS dialog, so arming is a local decision rather
+# than something the requesting page can answer for itself.
+tauri-plugin-dialog = "2"
+
+# enigo is the injection backend: `SendInput` on Windows, XTest on X11. It is
+# deliberately desktop-only — Android injects through an AccessibilityService
+# (a later phase), and the plugin reports "needs the desktop app" there.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+enigo = "0.6"
+
+# X11 only. enigo injects through XTest but reports a single "main" display, so
+# `displays` asks XRandR itself: every monitor's real origin, which is what makes
+# a click on the second screen land on the second screen. Already in the tree as
+# enigo's own dependency; the direct edge only adds the monitor query.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["randr"] }
+# Whole-screen capture for a session with no ScreenCast portal: XGetImage for the
+# pixels, PNG for the wire (the page paints frames with an <img>), base64 for the
+# JSON channel. All three are already in the tree.
+png = "0.17"
+base64 = "0.22"

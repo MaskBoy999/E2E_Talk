@@ -4,6 +4,54 @@
 > requirements that must not be dropped. This file is the historical record.
 
 
+## Take the wheel drives the machine, not the page (0.2.51)
+
+**The wheel now moves the real pointer.** Until this change, "take the wheel" was
+page-level theatre: `twApplyEvent` dispatched synthetic `MouseEvent`/`KeyboardEvent`
+at `elementFromPoint()`, so the friend holding it could click this app's own DOM
+and nothing else — the desktop behind the window, another application, the
+compositor's own menus were all out of reach, and a browser tab could never be
+driven because a page has no OS input behind it.
+
+The host half is now native: `src-tauri/plugins/desktop-control` (modelled on
+`call-service` — `build.rs` command list → `allow-*` permissions →
+`permissions/default.toml` → its own `remote-desktop-control` capability in
+`grant_remote_ipc`) injects through enigo: `SendInput` on Windows, XTest on X11.
+`arm(session, driver)` is the owner's grant and the only way a session becomes
+real; it returns a token that every `inject` batch must carry alongside the
+session id, so a stale page or a replayed message cannot move anything. Native
+state is in memory only: `disarm`, a 10 s silence timeout (the page heartbeats
+every 2 s) and process exit all end it. Coordinates stay normalised 0..1 on the
+wire and are mapped onto the armed display's pixels natively, which is what makes
+a phone driver and a 4K owner agree, and what lets one display be pinned per
+session.
+
+The page side shrank instead of growing: `twPoint`, the `#tw-cursor` overlay,
+`twMouse`, `twInsertText` and the whole DOM-application path are deleted, replaced
+by a rAF-batched forwarder (moves coalesced) and a heartbeat. `twAccept` arms
+before it tells the requester it has control, and refuses when there is no bridge.
+A browser owner is told the truth — the bar says handing over control needs the
+desktop app — and cannot arm at all; a browser can still *drive*, because driving
+only sends events.
+
+Verified: `cargo test -p tauri-plugin-desktop-control` (10 unit tests over the
+recording backend: mapping/clamping, arm+token gate, idle expiry, heartbeat,
+move coalescing, click/key ordering, flood cap, disarm), `cargo build --release`
+for the app, `node --check`, and `tests/take-wheel.spec.ts` rewritten against a
+fake `__TAURI__` bridge — 4 passing tests in 54 s: desktop owner + browser
+driver (moves, press/release, wheel, text, named keys, Stop disarms), phone-shaped
+owner driven from a desktop, desktop owner driven from a phone-shaped client, and
+a browser-only owner refusing to arm. Real OS injection was not exercised here
+(no Xvfb/headless display on this machine, and moving a real pointer is not a
+test). Not yet built: native desktop capture and the wheel's own peer connection
+(the session still lives on the call's data channel and still ends with the
+share), Wayland libei injection, the Android AccessibilityService, tray/global
+shortcut kill switch, multi-monitor selection.
+
+Files: `src-tauri/plugins/desktop-control/**`, `src-tauri/Cargo.toml`,
+`src-tauri/src/lib.rs`, `static/voice.js`, `static/style.css`,
+`tests/take-wheel.spec.ts`.
+
 ## Hybrid PQ envelopes and logins, IP-hash rate-limit keys, every remaining limit on the panel (0.2.44)
 
 **Post-quantum phases 0–2 shipped: hybrid envelopes, hybrid escrow, hybrid logins.**

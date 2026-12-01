@@ -576,6 +576,9 @@
             twState: function () {
                 return {
                     enabled: TW.enabled,
+                    monitors: JSON.parse(JSON.stringify(TW.monitors || [])),
+                    displayId: TW.displayId,
+                    cooldownUntil: TW.cooldownUntil,
                     session: TW.session ? JSON.parse(JSON.stringify(TW.session)) : null,
                     pending: JSON.parse(JSON.stringify(TW.pending || [])),
                     driving: twIsDriver(),
@@ -585,6 +588,17 @@
                         var ch = TW.channels[k];
                         return ch ? ch.readyState : 'none';
                     }),
+                    // The native grant. `armed` is only true once the shell
+                    // accepted the session, so a test can tell "the page queued
+                    // events" from "this machine can really be driven".
+                    native: {
+                        available: twIsNative(),
+                        armed: !!TW.native.token,
+                        display: TW.native.display,
+                        sent: TW.native.sent,
+                        errors: TW.native.errors,
+                        lastError: TW.native.lastError,
+                    },
                 };
             },
             lastAudioMode: function () { return S._lastAudioMode; },
@@ -1654,6 +1668,10 @@
         // Any path out of a room (leave, hangup, kick, replace) ends the call,
         // so release the foreground service here rather than only in leaveVoice.
         _boxCallService('stop');
+        // ...and it ends take-the-wheel too. leaveVoice() already did this, but a
+        // PEER hanging up reaches here directly: the screen track stops and the
+        // machine would otherwise stay armed until the native idle timeout.
+        twOnShareStopped();
         // 6.2: the screen may sleep again once no call is up.
         _boxKeepScreenOn(false);
         // 1.6: no call, no held talk button.
@@ -2162,24 +2180,29 @@
         // pipeline and produce decoder artifacts.
         var scrH = S.settings.sendScreenRes || 480;
         var scrFps = sendVideoFps();
+        if (_screenCaptureIsNative()) {
+            // ── the app captures its own screen ───────────────────────────
+            //
+            // Android's WebView has never implemented `getDisplayMedia` (only
+            // `navigator.mediaDevices` and the camera/mic APIs), and a Linux
+            // desktop's WebKitGTK answers it only through the XDG portal's
+            // ScreenCast interface, which a plain X11 session does not have.
+            // Either way the app captures natively — Android through
+            // MediaProjection, a desktop through X11 (see the
+            // `desktop-control` plugin's `capture` module) — and pushes frames
+            // over a Tauri channel that this page paints onto a canvas. That
+            // canvas becomes a real MediaStream, so everything downstream
+            // (relay encode + encrypt, tiles, per-member volume) is unchanged.
+            return _startNativeScreenCapture(scrH, scrFps, _shareSource);
+        }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-            // ── Android WebView has no Screen Capture API ──────────────────
-            //
-            // `getDisplayMedia()` is a *Chrome* feature; the Android system
-            // WebView (which is what the box renders in) has never implemented
-            // it — `navigator.mediaDevices` exists (camera and mic work) but
-            // `getDisplayMedia` is simply undefined. That is exactly the "screen
-            // sharing is not supported on this device" the box used to show,
-            // and it is why Discord's Android app captures natively instead of
-            // through the WebView.
-            //
-            // So on Android we go through the native MediaProjection path: the
-            // Kotlin side shows the system picker, captures the display to a
-            // VirtualDisplay and streams JPEG frames back over a Tauri channel;
-            // we paint them onto a canvas and expose that canvas as a real
-            // MediaStream, so the rest of the pipeline (relay encode + encrypt,
-            // tiles, per-member volume) is completely unchanged.
-            return _startNativeScreenCapture(scrH, scrFps);
+            // Neither a browser capture API nor the app's native one: there is
+            // no screen to share here, and pretending otherwise only produces a
+            // tile that never fills.
+            _screenDiag.state = 'error';
+            _screenDiag.blockedBy = 'no capture source in this page (no getDisplayMedia, no native capture)';
+            showToast('Screen sharing is not supported on this device.');
+            return Promise.resolve();
         }
         _screenDiag.path = 'browser';
         _screenDiag.state = 'requested';
@@ -2335,20 +2358,35 @@
             hasInvoke: !!(core && typeof core.invoke === 'function'),
             hasChannel: !!(core && typeof core.Channel === 'function'),
             isAndroid: /Android/i.test(navigator.userAgent || ''),
+            isLinux: /Linux/i.test(navigator.userAgent || '') && !/Android/i.test(navigator.userAgent || ''),
             hasGetDisplayMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia),
         };
     }
 
-    function _boxNativeScreenSupported() {
+    // Which capture path a share uses. Android has no `getDisplayMedia` at all;
+    // a Linux desktop app has one but no ScreenCast backend behind it on a plain
+    // X11 session, so its share would never start there. Both are captured by the
+    // app itself, which is also what gives them a source picker of their own (the
+    // desktop's lists the screen and every window). A browser keeps its own
+    // picker.
+    function _screenCaptureIsNative() {
         var p = _screenProbe();
-        return p.hasInvoke && p.hasChannel;
+        return p.hasInvoke && p.hasChannel && (p.isAndroid || p.isLinux);
+    }
+
+    // Which native plugin owns capture. Android's is the Kotlin half of
+    // `call-service` (no getDisplayMedia in the system WebView); a desktop's is
+    // `desktop-control`, next to the X11 monitor model. The command names and
+    // the channel protocol are identical, so everything below is one path.
+    function _nativeScreenBase() {
+        return _screenProbe().isAndroid ? 'plugin:call-service|' : 'plugin:desktop-control|';
     }
 
     function getScreenDiag() {
         return JSON.parse(JSON.stringify(_screenDiag));
     }
 
-    function _startNativeScreenCapture(scrH, scrFps) {
+    function _startNativeScreenCapture(scrH, scrFps, source) {
         var probe = _screenProbe();
         _screenDiag.path = 'native';
         _screenDiag.state = 'requested';
@@ -2366,7 +2404,7 @@
         _screenDiag.startedAt = Date.now();
         _screenDiag.lastFrameAt = 0;
 
-        if (!_boxNativeScreenSupported()) {
+        if (!probe.hasInvoke || !probe.hasChannel) {
             // Two very different failures used to wear the same words in the
             // UI, so they are kept apart here: "this page has no bridge at all"
             // (a plain browser, or a box predating native capture) genuinely is
@@ -2385,7 +2423,10 @@
         var pending = [];
         var attached = false;
         var stopped = false;
-        var state = { canvas: canvas, ctx: ctx, stream: null, track: null };
+        // The picker's answer travels with the capture: a canvas stream has no
+        // `displaySurface`, and it is the one thing that decides whether this
+        // share can be handed to the wheel.
+        var state = { canvas: canvas, ctx: ctx, stream: null, track: null, surface: 'monitor' };
         _nativeScreen = state;
 
         // App audio is prepared BEFORE the picker: the AudioContext has to be
@@ -2393,7 +2434,12 @@
         // gesture (Chrome starts one created outside a gesture suspended), and
         // the worklet module it needs loads asynchronously. Whether it is
         // wanted is the sheet's answer, persisted in S.settings.
-        var wantAudio = S.settings.shareScreenAudio !== false;
+        //
+        // Only the Android half has a PCM source (AudioRecord); a desktop
+        // capture is video, so asking for audio there would put a permanently
+        // silent track on the stream and make peers show a volume control for
+        // sound that does not exist.
+        var wantAudio = _screenProbe().isAndroid && S.settings.shareScreenAudio !== false;
         _screenDiag.audioState = wantAudio ? 'starting' : 'off';
         _screenDiag.audioRate = 0;
         _screenDiag.audioFrames = 0;
@@ -2422,6 +2468,7 @@
                 // The user approved the picker and the native side owns the
                 // display. Frames follow from here.
                 _screenDiag.state = 'capturing';
+                state.surface = msg.surface === 'window' ? 'window' : 'monitor';
                 _screenDiag.w = msg.w || 0;
                 _screenDiag.h = msg.h || 0;
                 _screenDiag.fps = msg.fps || 10;
@@ -2500,7 +2547,7 @@
             // saying "failed" for it reads like a bug.
             if (/denied|cancel/i.test(String(why))) showToast('Screen sharing cancelled.');
             else showToast('Screen share failed: ' + why);
-            try { tauri.core.invoke('plugin:call-service|stopScreenCapture'); } catch (_) {}
+            try { tauri.core.invoke(_nativeScreenBase() + 'stopScreenCapture'); } catch (_) {}
         }
 
         var decoding = false;
@@ -2537,7 +2584,7 @@
                 decoding = false;
                 _drainNativeFrames();
             };
-            img.src = 'data:image/jpeg;base64,' + frame.jpeg;
+            img.src = 'data:' + (frame.mime || 'image/jpeg') + ';base64,' + frame.jpeg;
         }
 
         function _attachCanvasStream() {
@@ -2598,7 +2645,7 @@
         // nothing like the cause.
         return Promise.resolve(_boxSyncCallServiceTypes())
             .then(function () {
-                return tauri.core.invoke('plugin:call-service|startScreenCapture', {
+                var args = {
                     onFrame: ch,
                     maxHeight: scrH,
                     // The same Settings frame rate every other capture uses.
@@ -2606,7 +2653,12 @@
                     // The sheet's "Share app audio" answer. Older pages that do
                     // not send it get video only — see ScreenCaptureArgs.
                     withAudio: wantAudio,
-                });
+                };
+                // Only the desktop capture has a choice of source; Android's
+                // system picker decides for itself, and its command knows nothing
+                // about this argument.
+                if (!_screenProbe().isAndroid) args.source = source || 'screen';
+                return tauri.core.invoke(_nativeScreenBase() + 'startScreenCapture', args);
             })
             .catch(function (e) {
                 _abortNativeScreen((e && e.message) || String(e));
@@ -2736,7 +2788,7 @@
         }
         var tauri = window.__TAURI__;
         if (tauri && tauri.core && tauri.core.invoke) {
-            try { tauri.core.invoke('plugin:call-service|stopScreenCapture'); } catch (_) {}
+            try { tauri.core.invoke(_nativeScreenBase() + 'stopScreenCapture'); } catch (_) {}
         }
         if (S.screenOn) {
             S.screenOn = false;
@@ -2831,18 +2883,18 @@
     // Take the wheel
     // ------------------------------------------------------------------
     //
-    // A friend watching your screen share can be handed the wheel: their
-    // pointer, wheel and key events drive YOUR window. Nothing here touches a
-    // server — the handshake and the session live on the peer connection the
-    // call already has (the `take-wheel` data channel created in createPeer),
-    // so no input, and no record of who is driving whom, ever leaves the two
-    // machines.
+    // A friend who was handed the wheel drives the REAL machine: the OS
+    // pointer, the wheel, the keyboard, whatever window is focused — not this
+    // page, and not only this app. That half lives in the app
+    // (`src-tauri/plugins/desktop-control`), because no web page can move an
+    // operating-system pointer. The page is the transport and the UI.
     //
-    // The owner is the only authority. Arming is opt-in (the switch beside the
-    // share) and dies with the share. An input event is applied only when this
-    // client is the accepted OWNER of a live session and the message arrived
-    // from the accepted requester on that peer's own channel, so a stray,
-    // replayed or misrouted message cannot drive anyone. Driving is therefore a
+    // The owner is the only authority. Arming is an explicit opt-in (the switch
+    // beside the share) and is only real once the native side accepts it: arm()
+    // returns a token that every injected batch must carry. An event is
+    // forwarded only while this client is the accepted OWNER of a live session,
+    // the message arrived from the accepted requester on that peer's own
+    // channel, and the native side still holds the same token. Driving is a
     // strict two-party relation: A→B and B→A can never be live at once, because
     // a client with a live session ignores new requests.
     var TW = {
@@ -2851,9 +2903,26 @@
         pending: [],      // requests waiting on me, as owner
         channels: {},     // peer uid -> RTCDataChannel
         ticker: null,
-        lastX: 0,
-        lastY: 0,
+        monitors: [],     // native displays, primary first
+        displayId: null,  // which of them the share is mapped onto
+        cooldownUntil: 0, // a refusal stands; the driver cannot re-ask at once
+        // The native half of an accepted session. `token` is the only thing that
+        // can move this machine's pointer, so it is kept here and nowhere else.
+        native: {
+            token: null,
+            display: null,
+            queue: [],       // events waiting for the next frame
+            frame: null,     // rAF handle
+            heartbeat: null,
+            sent: 0,
+            errors: 0,
+            lastError: null,
+        },
     };
+
+    // How long a refusal stands. The shell enforces the same pause natively; the
+    // page mirrors it so the driver is told before a request is even sent.
+    var TW_DECLINE_COOLDOWN = 30000;
 
     // The wire carries client-keyed HMACs, not user ids, so every comparison
     // between a raw uid and an id from the API goes through here.
@@ -2881,22 +2950,268 @@
         return 'tw-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     }
 
+    // Four digits the driver reads out loud on the call. The owner's native
+    // dialog shows the same digits, so the owner matches a voice they can hear
+    // rather than a name this page chose — a page that is not on the call has no
+    // way to show them a code they were told to expect.
+    function twNewCode() {
+        var digits = '';
+        var buf = new Uint32Array(4);
+        try { crypto.getRandomValues(buf); } catch (_) {}
+        for (var i = 0; i < 4; i++) {
+            digits += (buf[i] || Math.floor(Math.random() * 1e9)) % 10;
+        }
+        return digits;
+    }
+
     function twPeerUid() {
         return (S.dmCallPartner && S.dmCallPartner.id) || null;
     }
 
-    // The owner of the share is the only side allowed to arm or grant.
+    function twPeerName() {
+        var p = S.dmCallPartner;
+        return p ? (memberDisplayName(p.id, p) || p.username || null) : null;
+    }
+
+    // ---- native bridge ---------------------------------------------------
+    //
+    // Only the app has one. A browser tab can WATCH a share and can DRIVE
+    // someone (it only sends events), but it can never BE driven: there is no
+    // OS input behind a page, and handing over control there would be a lie.
+    function twNativeBridge() {
+        var t = window.__TAURI__;
+        return (t && t.core && t.core.invoke) ? t : null;
+    }
+
+    function twIsNative() {
+        return !!twNativeBridge();
+    }
+
+    function twInvoke(cmd, args) {
+        var t = twNativeBridge();
+        if (!t) {
+            return Promise.reject(new Error('the desktop app is required to hand over control'));
+        }
+        return t.core.invoke('plugin:desktop-control|' + cmd, args || {});
+    }
+
+    // ---- which screen the wheel drives ----------------------------------
+    //
+    // Coordinates are normalised to the shared frame and mapped natively onto a
+    // WHOLE monitor, so the two have to be the same monitor: driving a window
+    // share would put every click on the desktop behind it. Chrome reports what
+    // its picker answered ('monitor', 'window' or 'browser'); the native Android
+    // capture reports nothing, so only an explicitly smaller surface is refused.
+    function twScreenSettings() {
+        var s = S.localStreams.screen;
+        var t = s && s.getVideoTracks ? s.getVideoTracks()[0] : null;
+        if (!t || !t.getSettings) return null;
+        try { return t.getSettings() || null; } catch (_) { return null; }
+    }
+
+    function twShareIsMonitor() {
+        // A native capture knows its surface from the picker, because its track
+        // is a canvas stream and carries no `displaySurface` of its own.
+        if (_nativeScreen && _nativeScreen.surface === 'window') return false;
+        var st = twScreenSettings();
+        var surface = st && st.displaySurface;
+        return !(surface === 'window' || surface === 'browser');
+    }
+
+    // Every monitor the shell can drive, primary first. The share's own shape
+    // picks the default: the capture is downscaled to the send height, so its
+    // aspect ratio is the only part of the picker's answer that survives.
+    function twLoadDisplays() {
+        TW.monitors = [];
+        TW.displayId = null;
+        if (!twIsNative() || !S.screenOn) return;
+        twInvoke('displays', {}).then(function (list) {
+            if (!Array.isArray(list) || !S.screenOn) return;
+            TW.monitors = list.filter(function (d) {
+                return d && d.id && d.width > 0 && d.height > 0;
+            });
+            TW.displayId = twPickDisplay();
+            renderDmPanel();
+        }).catch(function () { TW.monitors = []; });
+    }
+
+    function twPickDisplay() {
+        var list = TW.monitors;
+        if (!list.length) return null;
+        var st = twScreenSettings();
+        if (st && st.width > 0 && st.height > 0) {
+            var want = st.width / st.height;
+            var best = null, bestErr = 0;
+            for (var i = 0; i < list.length; i++) {
+                var err = Math.abs((list[i].width / list[i].height) - want);
+                if (best === null || err < bestErr) { best = list[i]; bestErr = err; }
+            }
+            // The same shape to within a rounding error is the shared one.
+            if (best && bestErr <= 0.02) return best.id;
+        }
+        return list[0].id; // the primary
+    }
+
+    // The owner of the share is the only side allowed to arm or grant, and only
+    // from the app, with a whole screen on show — the page alone cannot make
+    // this machine driveable.
     function twIsOwnerCapable() {
-        return S.roomType === 'dm' && !!S.screenOn && !!twPeerUid();
+        return S.roomType === 'dm' && !!twPeerUid() && twIsNative() && twShareIsMonitor();
+    }
+
+    // ---- arming (owner) --------------------------------------------------
+
+    function twArmNative(code) {
+        var session = TW.session;
+        if (!session) return Promise.resolve();
+        return twInvoke('arm', {
+            session: session.id,
+            // What the NATIVE consent dialog shows the owner. A name they
+            // recognise is the difference between a prompt they can answer and
+            // one showing a hash; the HMAC is only a fallback. The shell reduces
+            // it to one bounded line, and a name is peer-chosen either way — the
+            // dialog proves someone here said yes, not who asked.
+            driver: twPeerName() || session.requester || '',
+            // Which monitor this share is on. Null lets the shell pick its
+            // primary, which is also what a single-screen machine reports.
+            display: TW.displayId || null,
+            // The digits the driver read out; the native dialog shows them and
+            // the shell refuses anything that is not four digits.
+            code: String(code || ''),
+        }).then(function (res) {
+            TW.native.token = res.token;
+            TW.native.display = res.display || null;
+            TW.native.lastError = null;
+            twStartHeartbeat();
+            return res;
+        });
+    }
+
+    function twDisarmNative(session) {
+        // The grant to drop is normally the current one; a caller that knows the
+        // id (the arm race in twAccept) must be able to drop that instead.
+        var sid = (session !== undefined) ? session : (TW.session && TW.session.id);
+        twStopHeartbeat();
+        TW.native.token = null;
+        TW.native.queue = [];
+        if (!twIsNative()) return Promise.resolve();
+        // Fire and forget: the session is over locally whatever the shell says.
+        return twInvoke('disarm', { session: sid || null }).catch(function () {});
+    }
+
+    function twStartHeartbeat() {
+        twStopHeartbeat();
+        // Five of these fit in the native idle timeout (10 s), so a stalled send
+        // survives but a dead driver cannot leave the machine armed.
+        TW.native.heartbeat = setInterval(function () {
+            if (TW.native.token) twFlush(true);
+        }, 2000);
+    }
+
+    function twStopHeartbeat() {
+        if (TW.native.heartbeat) {
+            clearInterval(TW.native.heartbeat);
+            TW.native.heartbeat = null;
+        }
+    }
+
+    // ---- forwarding (owner) ----------------------------------------------
+    //
+    // Coordinates stay normalised 0..1 across the wire; the native side maps
+    // them onto the display the session was armed on, so a phone driver and a
+    // 4K owner land on the same spot.
+
+    function twQueueEvent(ev) {
+        var q = TW.native.queue;
+        // Only the last pointer move in a frame can matter.
+        if (ev.k === 'm' && q.length && q[q.length - 1].k === 'm') {
+            q[q.length - 1] = ev;
+        } else {
+            q.push(ev);
+        }
+        if (q.length > 240) q.splice(0, q.length - 240);
+        twScheduleFlush();
+    }
+
+    function twScheduleFlush() {
+        if (TW.native.frame) return;
+        var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
+        TW.native.frame = raf(function () {
+            TW.native.frame = null;
+            twFlush(false);
+        });
+    }
+
+    function twFlush(heartbeat) {
+        var session = TW.session;
+        var token = TW.native.token;
+        if (!session || !token) return;
+        var events = TW.native.queue;
+        if (!events.length && !heartbeat) return;
+        TW.native.queue = [];
+        twInvoke('inject', { session: session.id, token: token, events: events })
+            .then(function (r) {
+                TW.native.sent += (r && r.applied) || 0;
+            })
+            .catch(function (e) {
+                // Native refused (expired token, idle timeout, no display): the
+                // session is over. Say so instead of leaving a bar that claims
+                // someone is driving when nothing is.
+                TW.native.errors++;
+                TW.native.lastError = (e && e.message) || String(e);
+                var why = TW.native.lastError;
+                twStopHeartbeat();
+                TW.native.token = null;
+                if (TW.session) {
+                    twSendRaw(twPeerUid(), { t: 'tw-end' });
+                    twDropSession();
+                    showToast('Take the wheel ended: ' + why);
+                }
+            });
+    }
+
+    // Wire events → native batches. `click` is deliberately not forwarded: the
+    // OS generates a click from the press and release that already went out, and
+    // sending both would double every click.
+    function twNativeEvent(ev) {
+        if (ev.t === 'move') return { k: 'm', x: +ev.x, y: +ev.y };
+        if (ev.t === 'down') return { k: 'd', x: +ev.x, y: +ev.y, b: ev.button ? +ev.button : 0 };
+        if (ev.t === 'up') return { k: 'u', b: ev.button ? +ev.button : 0 };
+        if (ev.t === 'wheel') return { k: 'w', dx: +(ev.dx || 0), dy: +(ev.dy || 0) };
+        if (ev.t === 'key') {
+            // A real press or release, carrying the driver's PHYSICAL key: the
+            // owner's layout, not the driver's, decides what is typed. There is
+            // no chord here — the driver's own modifier events travel already.
+            return {
+                k: 'key',
+                code: String(ev.code || ''),
+                key: String(ev.key || ''),
+                down: !!ev.down,
+            };
+        }
+        return null;
+    }
+
+    function twApplyEvent(fromUid, ev) {
+        // Strict gate: accepted owner, live session, the accepted requester, and
+        // a native grant still in hand. Anything else is dropped silently.
+        if (!twIsOwner() || !twActive() || !ev) return;
+        if (twHmac(fromUid) !== TW.session.requester) return;
+        if (!TW.native.token) return;
+        var nativeEv = twNativeEvent(ev);
+        if (nativeEv) twQueueEvent(nativeEv);
     }
 
     function twSetEnabled(on) {
-        if (on && !twIsOwnerCapable()) return;
+        // Only while a share is live: a wheel handed over with no screen to
+        // watch is blind control, and the native arm would outlive the share.
+        if (on && (!twIsOwnerCapable() || !S.screenOn)) return;
         TW.enabled = !!on;
         if (!on) {
-            // Disarming drops whoever is driving: "stop letting them drive"
-            // has to end the session, not just hide the switch.
+            // Disarming drops whoever is driving: "stop letting them drive" has
+            // to end the session and the native grant, not just hide the switch.
             if (TW.session) twSendRaw(twPeerUid(), { t: 'tw-end' });
+            twDisarmNative();
             twDropSession();
         }
         twSyncTicker();
@@ -2907,14 +3222,21 @@
         if (TW.session) return;
         var uid = twPeerUid();
         if (!uid) return;
+        var wait = TW.cooldownUntil - Date.now();
+        if (wait > 0) {
+            showToast('They said no a moment ago — try again in '
+                + Math.ceil(wait / 1000) + 's');
+            return;
+        }
         // Only while their share is actually on screen in this tab.
         var pm = S.members[uid];
         if (!pm || !pm.screen) return;
-        if (!twSendRaw(uid, { t: 'tw-req' })) {
+        var code = twNewCode();
+        if (!twSendRaw(uid, { t: 'tw-req', code: code })) {
             showToast('Take the wheel: no direct link to them yet');
             return;
         }
-        TW.session = { id: 'pending', role: 'requester', status: 'pending', started_at: null };
+        TW.session = { id: 'pending', role: 'requester', status: 'pending', started_at: null, code: code };
         twSyncTicker();
         renderDmPanel();
     }
@@ -2922,17 +3244,40 @@
     function twAccept() {
         var p = TW.pending && TW.pending[0];
         if (!p) return;
-        TW.session = {
-            id: twNewId(),
-            role: 'owner',
-            status: 'active',
-            requester: p.requester,
-            started_at: new Date().toISOString(),
-        };
+        if (!twIsNative()) {
+            showToast('Handing over control needs the desktop app');
+            twDecline();
+            return;
+        }
+        var id = twNewId();
+        var requester = p.requester;
         TW.pending = [];
-        twSendRaw(twPeerUid(), { t: 'tw-accept', id: TW.session.id });
+        // Pending until the shell has actually armed: the requester must not be
+        // told it has control before the machine can be driven.
+        TW.session = { id: id, role: 'owner', status: 'pending', requester: requester, started_at: null };
         twSyncTicker();
         renderDmPanel();
+        twArmNative(p.code).then(function () {
+            if (!TW.session || TW.session.id !== id) {
+                // The request went away while the owner was still deciding. The
+                // dialog may have granted it, so hand the grant straight back
+                // rather than leave a machine armed for a session nobody holds.
+                twDisarmNative(id);
+                return;
+            }
+            TW.session.status = 'active';
+            TW.session.started_at = new Date().toISOString();
+            twSendRaw(twPeerUid(), { t: 'tw-accept', id: id });
+            twSyncTicker();
+            renderDmPanel();
+        }).catch(function (e) {
+            var why = (e && e.message) || String(e);
+            TW.native.lastError = why;
+            twSendRaw(twPeerUid(), { t: 'tw-decline' });
+            if (TW.session && TW.session.id === id) twDropSession();
+            showToast('Cannot hand over control: ' + why);
+            renderDmPanel();
+        });
     }
 
     function twDecline() {
@@ -2942,13 +3287,15 @@
         renderDmPanel();
     }
 
-    // Clear local session state. renderDmPanel rebuilds the tiles, which is
-    // also what unbinds the driver's capturing tile (the new element has no
-    // handlers and no .tw-driving).
+    // Clear local session state. renderDmPanel rebuilds the tiles, which is also
+    // what unbinds the driver's capturing tile (the new element has no handlers
+    // and no .tw-driving).
     function twDropSession() {
+        twStopHeartbeat();
+        TW.native.token = null;
+        TW.native.queue = [];
         TW.session = null;
         TW.pending = [];
-        twHideCursor();
         twSyncTicker();
         renderDmPanel();
     }
@@ -2958,25 +3305,32 @@
         var wasOwner = twIsOwner();
         if (wasOwner) TW.enabled = false;
         twSendRaw(twPeerUid(), { t: 'tw-end' });
+        twDisarmNative();
         twDropSession();
     }
 
     // ---- screen-share coupling -----------------------------------------
     //
-    // The switch only exists while a share does. Starting a share offers the
-    // control surface; ending one takes it away and drops whoever holds it,
-    // because their view of the screen is gone with it.
+    // The switch only exists while a share does: a wheel handed over with no
+    // screen to watch is blind control. Ending the share therefore ends the
+    // native grant too — the same reason the share ends the session.
     function twOnShareStarted() {
         if (S.roomType !== 'dm') return;
         // Sharing does NOT offer control by itself. A fresh share always starts
         // disarmed, so the owner makes the hand-over decision every time rather
         // than inheriting a switch left on by an earlier share.
         twSetEnabled(false);
+        // Which monitor can be driven is only knowable now that there is a share
+        // to map onto one.
+        twLoadDisplays();
     }
     function twOnShareStopped() {
-        if (TW.enabled || TW.session) {
+        TW.monitors = [];
+        TW.displayId = null;
+        if (TW.enabled || TW.session || TW.native.token) {
             if (TW.session && twIsOwner()) twSendRaw(twPeerUid(), { t: 'tw-end' });
             TW.enabled = false;
+            twDisarmNative();
             twDropSession();
         }
     }
@@ -3014,23 +3368,28 @@
 
     function twOnChannel(uid, msg) {
         if (!msg || typeof msg.t !== 'string') return;
-        // The control channel is per-peer, but check the sender anyway: the
-        // only peer this surface ever talks to is the DM partner.
+        // The control channel is per-peer, but check the sender anyway: the only
+        // peer this surface ever talks to is the DM partner.
         var partner = twPeerUid();
         if (!partner || twHmac(partner) !== twHmac(uid)) return;
         var from = twHmac(uid),
             i;
 
         if (msg.t === 'tw-req') {
-            // Owner only, armed only, and never while something is live.
+            // Owner only, armed only, and never while something is live. `why`
+            // says this was not offered at all, so the driver is not told they
+            // were refused and is not put on a cooldown for asking.
             if (!twIsOwnerCapable() || !TW.enabled || TW.session) {
-                twSendRaw(uid, { t: 'tw-decline' });
+                twSendRaw(uid, { t: 'tw-decline', why: 'off' });
                 return;
             }
             for (i = 0; i < TW.pending.length; i++) {
                 if (TW.pending[i].requester === from) return;
             }
-            TW.pending = [{ id: twNewId(), requester: from }];
+            // Digits only, four of them: this value ends up in the OS dialog
+            // and in the bar, so the peer cannot write either of them.
+            var code = String(msg.code || '').replace(/\D/g, '').slice(0, 4);
+            TW.pending = [{ id: twNewId(), requester: from, code: code }];
             renderDmPanel();
             return;
         }
@@ -3049,12 +3408,22 @@
 
         if (msg.t === 'tw-decline') {
             if (TW.session && TW.session.role === 'requester' && TW.session.status === 'pending') {
+                if (msg.why === 'off') {
+                    showToast('They are not offering control right now');
+                } else {
+                    // A no stands for a while: re-asking at once is how a prompt
+                    // turns into something to click past.
+                    TW.cooldownUntil = Date.now() + TW_DECLINE_COOLDOWN;
+                    showToast('They said no. You can ask again in '
+                        + Math.round(TW_DECLINE_COOLDOWN / 1000) + 's.');
+                }
                 twDropSession();
             }
             return;
         }
 
         if (msg.t === 'tw-end') {
+            twDisarmNative();
             twDropSession();
             return;
         }
@@ -3062,128 +3431,30 @@
         twApplyEvent(uid, msg);
     }
 
-    // ---- applying events (owner side) -----------------------------------
-    //
-    // Coordinates are normalised to the shared frame, so the driver's window
-    // size never has to match the owner's.
-
-    function twPoint(nx, ny) {
-        var x = Math.round(Math.max(0, Math.min(1, nx)) * (window.innerWidth - 1));
-        var y = Math.round(Math.max(0, Math.min(1, ny)) * (window.innerHeight - 1));
-        TW.lastX = x;
-        TW.lastY = y;
-        return { x: x, y: y, target: document.elementFromPoint(x, y) };
-    }
-
-    // The driver's pointer, drawn where it lands on the owner's window so the
-    // person being driven can see what is happening.
-    function twShowCursor(x, y) {
-        var c = el('tw-cursor');
-        if (!c) {
-            c = document.createElement('div');
-            c.id = 'tw-cursor';
-            c.setAttribute('aria-hidden', 'true');
-            document.body.appendChild(c);
-        }
-        c.style.left = x + 'px';
-        c.style.top = y + 'px';
-        c.dataset.x = String(x);
-        c.dataset.y = String(y);
-        // A press is visible as well as felt: the ring tightens while held.
-        c.dataset.down = '0';
-    }
-    function twCursorDown(down) {
-        var c = el('tw-cursor');
-        if (c) c.dataset.down = down ? '1' : '0';
-    }
-    function twHideCursor() {
-        var c = el('tw-cursor');
-        if (c) c.remove();
-    }
-
-    function twMouse(target, type, x, y, extra) {
-        if (!target) return;
-        var init = Object.assign({
-            bubbles: true, cancelable: true, composed: true, view: window,
-            clientX: x, clientY: y, button: 0,
-        }, extra || {});
-        try { target.dispatchEvent(new MouseEvent(type, init)); } catch (_) {}
-    }
-
-    function twInsertText(target, text) {
-        if (!target) return;
-        var tag = (target.tagName || '').toLowerCase();
-        if (tag === 'input' || tag === 'textarea') {
-            // Insert at the caret so a remote driver can edit what is typed
-            // instead of replacing the whole field.
-            var start = target.selectionStart == null ? target.value.length : target.selectionStart;
-            var end = target.selectionEnd == null ? target.value.length : target.selectionEnd;
-            target.value = target.value.slice(0, start) + text + target.value.slice(end);
-            var caret = start + text.length;
-            try { target.setSelectionRange(caret, caret); } catch (_) {}
-            target.dispatchEvent(new Event('input', { bubbles: true }));
-            return;
-        }
-        if (target.isContentEditable) {
-            try { document.execCommand('insertText', false, text); } catch (_) {}
-        }
-    }
-
-    function twApplyEvent(fromUid, ev) {
-        // Strict gate: only the accepted owner applies events, only while the
-        // session is live, and only for messages from the accepted requester.
-        if (!twIsOwner() || !twActive() || !ev) return;
-        if (twHmac(fromUid) !== TW.session.requester) return;
-
-        if (ev.t === 'move') {
-            var m = twPoint(ev.x, ev.y);
-            twShowCursor(m.x, m.y);
-            twMouse(m.target, 'mousemove', m.x, m.y, { buttons: 0 });
-            return;
-        }
-        if (ev.t === 'down' || ev.t === 'up' || ev.t === 'click') {
-            var p = twPoint(ev.x, ev.y);
-            twShowCursor(p.x, p.y);
-            twCursorDown(ev.t !== 'up');
-            twMouse(p.target, 'pointer' + ev.t, p.x, p.y, { pointerId: 1, isPrimary: true, pointerType: 'mouse', buttons: ev.t === 'up' ? 0 : 1 });
-            twMouse(p.target, 'mouse' + ev.t, p.x, p.y, { buttons: ev.t === 'up' ? 0 : 1 });
-            if (ev.t === 'click') {
-                // A real click needs down+up+click on the same element for app
-                // handlers that listen on 'click' only — and the press has to
-                // reach the element at the point, not the tile the driver saw.
-                twMouse(p.target, 'mousedown', p.x, p.y, { buttons: 1 });
-                twMouse(p.target, 'mouseup', p.x, p.y, { buttons: 0 });
-                twMouse(p.target, 'click', p.x, p.y, { buttons: 0, detail: 1 });
-                var focusable = p.target && p.target.closest ? p.target.closest('input,textarea,button,[contenteditable="true"]') : null;
-                if (focusable && focusable.focus) { try { focusable.focus(); } catch (_) {} }
-                twCursorDown(false);
-            }
-            return;
-        }
-        if (ev.t === 'wheel') {
-            var w = twPoint(ev.x, ev.y);
-            twShowCursor(w.x, w.y);
-            twMouse(w.target, 'wheel', w.x, w.y, { deltaX: ev.dx || 0, deltaY: ev.dy || 0, buttons: 0 });
-            return;
-        }
-        if (ev.t === 'key') {
-            // Keys go where the wheel left the caret: the focused field after a
-            // forwarded click, otherwise whatever sits under the cursor.
-            var target = document.activeElement;
-            if (!target || target === document.body) {
-                target = document.elementFromPoint(TW.lastX, TW.lastY) || document.body;
-            }
-            if (ev.ch) { twInsertText(target, ev.ch); return; }
-            var kev = {
-                bubbles: true, cancelable: true, composed: true,
-                key: ev.key || '', code: ev.code || '',
-                ctrlKey: !!ev.ctrl, shiftKey: !!ev.shift, altKey: !!ev.alt, metaKey: !!ev.meta,
-            };
-            try { target.dispatchEvent(new KeyboardEvent(ev.down ? 'keydown' : 'keyup', kev)); } catch (_) {}
-        }
-    }
-
     // ---- capturing events (driver side) ---------------------------------
+
+    // The feed is drawn with `object-fit: contain`, so a tile whose box does
+    // not match the video's aspect shows black bands. Normalising against the
+    // tile's own box put every click in those bands and missed the picture;
+    // this is the rect the picture actually occupies.
+    function twContentRect(tile) {
+        var r = tile.getBoundingClientRect();
+        if (!r.width || !r.height) return null;
+        var vw = tile.videoWidth || tile.naturalWidth || 0;
+        var vh = tile.videoHeight || tile.naturalHeight || 0;
+        if (vw > 0 && vh > 0) {
+            var mediaAspect = vw / vh;
+            if (mediaAspect > r.width / r.height) {
+                // Wider than the box: full width, bars above and below.
+                var h = r.width / mediaAspect;
+                return { left: r.left, top: r.top + (r.height - h) / 2, width: r.width, height: h };
+            }
+            // Taller than the box: full height, bars left and right.
+            var w = r.height * mediaAspect;
+            return { left: r.left + (r.width - w) / 2, top: r.top, width: w, height: r.height };
+        }
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
 
     function twBindTile(tile) {
         if (!twIsDriver() || !tile || tile._twBound) return;
@@ -3192,11 +3463,13 @@
         // The driver's own pointer must not also act on the tile locally.
         tile.classList.add('tw-driving');
         var norm = function (e) {
-            var r = tile.getBoundingClientRect();
-            if (!r.width || !r.height) return null;
+            var r = twContentRect(tile);
+            if (!r || !r.width || !r.height) return null;
+            // Touching the black frame clamps to the nearest edge instead of
+            // driving the owner's far corner.
             return {
-                x: (e.clientX - r.left) / r.width,
-                y: (e.clientY - r.top) / r.height,
+                x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+                y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
             };
         };
         var send = function (ev, e) {
@@ -3215,8 +3488,9 @@
         });
         tile.addEventListener('pointerup', function (e) {
             e.preventDefault();
+            // No `click`: the OS derives it from the press and release above,
+            // and a third event would double it.
             send('up', e);
-            send('click', e);
         });
         tile.addEventListener('wheel', function (e) {
             e.preventDefault();
@@ -3224,17 +3498,23 @@
             if (!n) return;
             twSendEvent({ t: 'wheel', x: n.x, y: n.y, dx: e.deltaX, dy: e.deltaY });
         }, { passive: false });
-        tile.addEventListener('keydown', function (e) {
+        // Press AND release: without the release the owner's key is stuck down
+        // the moment the driver stops mid-chord.
+        var sendKey = function (e, down) {
             if (!twIsDriver()) return;
             // Keys aimed at this window belong to the owner's window while the
             // wheel is held; forwarding them locally would double-fire.
             e.preventDefault();
             e.stopPropagation();
-            twSendEvent({
-                t: 'key', down: true, key: e.key, code: e.code,
-                ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey,
-                ch: (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : undefined,
-            });
+            if (e.isComposing) return; // IME text is not a physical key
+            twSendEvent({ t: 'key', down: down, key: e.key || '', code: e.code || '' });
+        };
+        tile.addEventListener('keydown', function (e) { sendKey(e, true); });
+        tile.addEventListener('keyup', function (e) { sendKey(e, false); });
+        // Right-click belongs to the owner's window while the wheel is held.
+        tile.addEventListener('contextmenu', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
         });
         // Focus the tile so keystrokes land here rather than in the composer.
         tile.tabIndex = 0;
@@ -3269,6 +3549,7 @@
                 ? partnerName : 'Someone';
             return '<div class="tw-bar pending" id="tw-bar">'
                 + '<span class="tw-label">' + asker + ' wants the wheel</span>'
+                + '<span class="tw-code">Their code: ' + esc(TW.pending[0].code || '') + '</span>'
                 + '<button class="tw-btn" id="tw-accept">Give control</button>'
                 + '<button class="tw-btn danger" id="tw-decline">No</button>'
                 + '</div>';
@@ -3277,17 +3558,48 @@
         if (TW.session && TW.session.status === 'pending') {
             return '<div class="tw-bar pending" id="tw-bar">'
                 + '<span class="tw-label">Waiting for ' + partnerName + '…</span>'
+                + '<span class="tw-code">Read out: ' + esc(TW.session.code || '') + '</span>'
                 + '<button class="tw-btn danger" id="tw-end">Cancel</button>'
                 + '</div>';
         }
 
-        // I am sharing: offer the switch.
+        // I am sharing: offer the switch — but only in the app, because only
+        // the app can drive this machine. A browser says so instead of showing
+        // a switch that could never do anything.
+        if (S.screenOn && !twIsNative()) {
+            return '<div class="tw-bar" id="tw-bar">'
+                + '<span class="tw-label">Handing over control needs the desktop app</span>'
+                + '</div>';
+        }
+        // A window or tab share is not a screen: the driver would be mapped onto
+        // a monitor while looking at a window on it.
+        if (S.screenOn && !twShareIsMonitor()) {
+            return '<div class="tw-bar" id="tw-bar">'
+                + '<span class="tw-label">Share a whole screen to hand over control</span>'
+                + '</div>';
+        }
         if (S.screenOn) {
+            // On a multi-screen machine which monitor is handed over is a real
+            // choice, and the wrong one puts every click on the display the
+            // driver is not looking at. The share's shape picks the default.
+            var picker = '';
+            if (TW.monitors.length > 1) {
+                picker = '<select class="tw-screen" id="tw-screen"'
+                    + (TW.enabled ? ' disabled' : '') + '>'
+                    + TW.monitors.map(function (d) {
+                        return '<option value="' + esc(d.id) + '"'
+                            + (d.id === TW.displayId ? ' selected' : '') + '>'
+                            + esc(d.id + ' · ' + d.width + '×' + d.height)
+                            + '</option>';
+                    }).join('')
+                    + '</select>';
+            }
             return '<div class="tw-bar" id="tw-bar">'
                 + '<label class="tw-switch">'
                 + '<input type="checkbox" id="tw-toggle"' + (TW.enabled ? ' checked' : '') + '>'
                 + '<span>Let ' + partnerName + ' take the wheel</span>'
                 + '</label>'
+                + picker
                 + '</div>';
         }
 
@@ -3309,6 +3621,12 @@
         var toggle = root.querySelector('#tw-toggle');
         if (toggle) {
             toggle.addEventListener('change', function () { twSetEnabled(toggle.checked); });
+        }
+        var screen = root.querySelector('#tw-screen');
+        if (screen) {
+            screen.addEventListener('change', function () {
+                TW.displayId = screen.value || null;
+            });
         }
         var request = root.querySelector('#tw-request');
         if (request) {
@@ -3337,11 +3655,42 @@
         }
     }
 
-    // Session timer: "m:ss" since the wheel was handed over.
+    // The armed state has to be visible with the DM call panel closed too: an
+    // armed machine with no indicator and no Stop is exactly the invisible
+    // state this control exists to prevent. The mini bar is always present, so
+    // the copy lives there and is refreshed from the same places the panel is.
+    function twSyncMiniBar() {
+        var box = el('dm-mini-bar-tw');
+        if (!box) return;
+        if (!twActive() || !TW.session) {
+            box.style.display = 'none';
+            return;
+        }
+        box.style.display = 'flex';
+        // Never invisible while armed: with the call panel closed this bar is
+        // the only thing showing that this machine can be driven, and the only
+        // Stop outside the panel. (hideMiniBar leaves it alone while live.)
+        var bar = el('dm-mini-bar');
+        if (bar && bar.style.display !== 'flex') {
+            bar.style.display = 'flex';
+            syncOverlayBounds();
+        }
+        box.classList.toggle('active', !twIsOwner());
+        var label = el('dm-mini-bar-tw-label');
+        if (!label) return;
+        var partner = S.dmCallPartner;
+        var name = partner ? memberDisplayName(partner.id, partner) : 'They';
+        label.textContent = twIsOwner() ? name + ' has control' : 'You have control';
+    }
+
+    // Session timer: "m:ss" since the wheel was handed over. Also the slow
+    // refresh for the mini-bar copy of the armed state.
     function twSyncTicker() {
         if (TW.ticker) { clearInterval(TW.ticker); TW.ticker = null; }
+        twSyncMiniBar();
         if (!TW.session || TW.session.status !== 'active') return;
         TW.ticker = setInterval(function () {
+            twSyncMiniBar();
             var node = el('tw-timer');
             if (!node) return;
             var started = TW.session && TW.session.started_at ? Date.parse(TW.session.started_at) : NaN;
@@ -7000,15 +7349,15 @@
     function toggleScreen() {
         ensureAudioCtx();
         if (S.screenOn) { stopScreen(); return; }
-        // Native (Android) capture asks about AUDIO first: the system picker is
-        // one-shot, so "share app audio" has to be answered before the
-        // MediaProjection token exists. The resolution is NOT asked — it comes
-        // from Settings → Voice → Video Quality, like every other capture in the
-        // app, and the sheet showing its own resolution picker meant the stored
-        // setting was silently overwritten every time a phone started a share.
-        // A browser share needs none of that: Chrome's own picker asks about
-        // tab audio and the capture size comes from the same setting.
-        if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) && _boxNativeScreenSupported()) {
+        // When the app captures for itself the sheet is where the share is set
+        // up: Android asks about app audio (the MediaProjection token is
+        // one-shot, so the answer has to exist before it is minted), a desktop
+        // picks what to share (the whole screen, or one window). The capture size
+        // is NOT asked — it comes from Settings → Voice → Video Quality, like
+        // every other capture in the app. A browser share needs none of this:
+        // Chrome's own picker asks which surface, and its size comes from the
+        // same setting.
+        if (_screenCaptureIsNative()) {
             openScreenShareSheet();
             return;
         }
@@ -7032,26 +7381,40 @@
     // values the app actually captured at.
     var _shareSheet = null;
     var _shareSheetKey = null;
+    // What the desktop picker last chose. The whole screen by default, because
+    // that is the only surface the wheel can drive — and the one a "share my
+    // screen" click means before anything else.
+    var _shareSource = 'screen';
 
     function openScreenShareSheet() {
         if (_shareSheet) return;
+        var android = _screenProbe().isAndroid;
         var audioOn = S.settings.shareScreenAudio !== false;
 
         var overlay = document.createElement('div');
         overlay.className = 'share-sheet-overlay';
         overlay.id = 'screen-share-sheet';
-        overlay.innerHTML =
-            '<div class="share-sheet" role="dialog" aria-modal="true" aria-label="Stream settings">'
-            + '<h3 class="share-sheet-title">Stream settings</h3>'
-            + '<div class="share-sheet-section">Audio stream</div>'
-            + '<label class="share-sheet-switch">'
-            + '<span class="share-sheet-switch-label">Share app audio</span>'
-            + '<input type="checkbox" id="share-sheet-audio"' + (audioOn ? ' checked' : '') + '>'
-            + '<span class="share-sheet-track"><span class="share-sheet-knob"></span></span>'
-            + '</label>'
-            + '<p class="share-sheet-hint">Others hear the sound from the app you are streaming (Android). Apps that opt out of capture, and copy-protected playback, stay silent.</p>'
-            + '<button type="button" class="share-sheet-start" id="share-sheet-start">Start streaming</button>'
-            + '</div>';
+        overlay.innerHTML = android
+            ? '<div class="share-sheet" role="dialog" aria-modal="true" aria-label="Stream settings">'
+                + '<h3 class="share-sheet-title">Stream settings</h3>'
+                + '<div class="share-sheet-section">Audio stream</div>'
+                + '<label class="share-sheet-switch">'
+                + '<span class="share-sheet-switch-label">Share app audio</span>'
+                + '<input type="checkbox" id="share-sheet-audio"' + (audioOn ? ' checked' : '') + '>'
+                + '<span class="share-sheet-track"><span class="share-sheet-knob"></span></span>'
+                + '</label>'
+                + '<p class="share-sheet-hint">Others hear the sound from the app you are streaming (Android). Apps that opt out of capture, and copy-protected playback, stay silent.</p>'
+                + '<button type="button" class="share-sheet-start" id="share-sheet-start">Start streaming</button>'
+                + '</div>'
+            : '<div class="share-sheet" role="dialog" aria-modal="true" aria-label="What to share">'
+                + '<h3 class="share-sheet-title">What to share</h3>'
+                + '<div class="share-sheet-section">Sources</div>'
+                + '<div class="share-sources" id="share-sources">'
+                + '<p class="share-sheet-hint">Looking for windows…</p>'
+                + '</div>'
+                + '<p class="share-sheet-hint">A friend can only take the wheel while you share the entire screen — a window share is watch-only.</p>'
+                + '<button type="button" class="share-sheet-start" id="share-sheet-start" disabled>Start streaming</button>'
+                + '</div>';
 
         function onKey(ev) {
             if (ev.key === 'Escape') { ev.preventDefault(); closeScreenShareSheet(); }
@@ -7065,6 +7428,45 @@
         document.addEventListener('keydown', onKey, true);
         _shareSheet = overlay;
         _shareSheetKey = onKey;
+        if (!android) _fillShareSources(overlay);
+    }
+
+    // The desktop's picker: the screen itself, then every window the shell can
+    // see (front-most first). Only `screen` keeps the wheel offerable, which the
+    // sheet says in words rather than hiding the other rows — sharing a window is
+    // a real thing to want.
+    function _fillShareSources(overlay) {
+        var box = overlay.querySelector('#share-sources');
+        var start = overlay.querySelector('#share-sheet-start');
+        twInvoke('sources', {}).then(function (list) {
+            if (!box || !overlay.isConnected) return;
+            if (!Array.isArray(list) || !list.length) {
+                box.innerHTML = '<p class="share-sheet-hint">Nothing on this desktop can be shared.</p>';
+                return;
+            }
+            box.innerHTML = list.map(function (src) {
+                var on = src.id === _shareSource;
+                return '<label class="share-source">'
+                    + '<input type="radio" name="share-source" value="' + esc(src.id) + '"'
+                    + (on ? ' checked' : '') + '>'
+                    + '<span class="share-source-name">' + esc(src.name) + '</span>'
+                    + (src.width && src.height
+                        ? '<span class="share-source-size">' + src.width + '×' + src.height + '</span>'
+                        : '')
+                    + '</label>';
+            }).join('');
+            // The remembered choice may be a window that has since closed: fall
+            // back to the whole screen rather than starting with nothing selected.
+            if (!box.querySelector('input:checked')) {
+                var first = box.querySelector('input');
+                if (first) { first.checked = true; }
+            }
+            if (start) start.disabled = false;
+        }).catch(function (e) {
+            if (!box || !overlay.isConnected) return;
+            box.innerHTML = '<p class="share-sheet-hint">This desktop could not list what to share ('
+                + esc(String((e && e.message) || e)) + ').</p>';
+        });
     }
 
     function closeScreenShareSheet() {
@@ -7081,8 +7483,14 @@
     // them up from S.settings and passes them to the native side).
     function confirmScreenShare() {
         var audio = _shareSheet && _shareSheet.querySelector('#share-sheet-audio');
-        S.settings.shareScreenAudio = audio ? !!audio.checked : true;
-        saveSettings();
+        // Only the Android sheet asks about audio; a desktop capture is video, so
+        // its answer must not overwrite the phone's stored choice.
+        if (audio) {
+            S.settings.shareScreenAudio = !!audio.checked;
+            saveSettings();
+        }
+        var picked = _shareSheet && _shareSheet.querySelector('input[name="share-source"]:checked');
+        if (picked && picked.value) _shareSource = picked.value;
         closeScreenShareSheet();
         startScreen();
     }
@@ -8724,6 +9132,14 @@
             tile = visibleFeedIn(host);
             if (!tile) return;
         }
+        // A right-click on the wheel-held feed is the driver's input, not a
+        // request for this window's menu (this listener is capture-phase, so it
+        // would otherwise win before the tile's own handler sees it).
+        if (tile.classList && tile.classList.contains('tw-driving')) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
         var uid = tile.dataset ? tile.dataset.uid : null;
         var kind = tile.dataset ? tile.dataset.kind : null;
         if (!uid) return;
@@ -8742,7 +9158,13 @@
         node._tileBound = true;
         var uid = node.dataset ? node.dataset.uid : null;
         var kind = node.dataset ? node.dataset.kind : null;
-        node.addEventListener('click', function () { toggleFullscreen(node); });
+        node.addEventListener('click', function () {
+            // While the wheel is held this tile is the OWNER's screen, not a
+            // local viewer: the driver's click must not fullscreen their own
+            // window on top of the picture they are driving.
+            if (node.classList.contains('tw-driving')) return;
+            toggleFullscreen(node);
+        });
         // Right-click opens the View menu (mirror / rotate / reset). Screen
         // tiles also target the SCREEN audio volume; camera tiles have no
         // audio at all. Stops propagation so the member row's own handler
@@ -8751,6 +9173,7 @@
         node.addEventListener('contextmenu', function (e) {
             e.preventDefault();
             e.stopPropagation();
+            if (node.classList.contains('tw-driving')) return; // belongs to the owner
             openVolumeMenu(e, uid, kind === 'screen' ? 'screen' : 'video');
         });
     }
@@ -9540,6 +9963,7 @@
         html += twBarHtml();
         body.innerHTML = html;
         twWireBar(body);
+        twSyncMiniBar();
         // Re-inject relay video frames after tile rebuild
         reInjectRelayFrames();
 
@@ -9570,6 +9994,7 @@
             tile.addEventListener('contextmenu', function (e) {
                 e.preventDefault();
                 e.stopPropagation();
+                if (tile.querySelector('.tw-driving')) return; // the driver's input
                 var uid = tile.getAttribute('data-uid');
                 if (uid) openVolumeMenu(e, uid, 'member');
             });
@@ -9615,6 +10040,7 @@
         if (!m) return;
         syncOverlayBounds();
         m.style.display = 'flex';
+        twSyncMiniBar();
         var name = el('dm-mini-bar-name');
         if (name) {
             var pn = S.dmCallPartner ? memberDisplayName(S.dmCallPartner.id, S.dmCallPartner) : null;
@@ -9631,7 +10057,9 @@
 
     function hideMiniBar() {
         var m = el('dm-mini-bar');
-        if (m) m.style.display = 'none';
+        // A live take-the-wheel session owns this bar: the indicator and its
+        // Stop must not disappear just because the chat view changed.
+        if (m && !(TW.session && TW.session.status === 'active')) m.style.display = 'none';
     }
 
     function bindMiniBarControls() {
@@ -9648,6 +10076,7 @@
             }
         });
         bindClick(m, 'dm-mini-bar-end', function () { endDmCall(); });
+        bindClick(m, 'dm-mini-bar-tw-end', function () { twEnd(); });
         bindClick(m, 'dm-mini-bar-mute', function () { toggleMute(); });
         bindClick(m, 'dm-mini-bar-deafen', function () { toggleDeafen(); });
         bindClick(m, 'dm-mini-bar-camera', function () { toggleCamera(); });

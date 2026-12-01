@@ -12185,6 +12185,43 @@ body.e2e-pip-active .e2e-pip-wrap * {
     line-height: 1.4;
     color: var(--text-muted);
 }
+/* Desktop source picker: one row per shareable surface (the screen, then every
+   window). Scrolls on its own so a busy desktop cannot push the button off a
+   small screen. */
+.share-sources {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 46vh;
+    overflow-y: auto;
+}
+.share-source {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--bg-border);
+    border-radius: 10px;
+    font-size: 14px;
+    cursor: pointer;
+}
+.share-source input {
+    margin: 0;
+    flex: 0 0 auto;
+    accent-color: var(--accent);
+}
+.share-source-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.share-source-size {
+    flex: 0 0 auto;
+    font-size: 12px;
+    color: var(--text-muted);
+}
 .share-sheet-start {
     width: 100%;
     margin-top: 16px;
@@ -12199,6 +12236,10 @@ body.e2e-pip-active .e2e-pip-wrap * {
 }
 .share-sheet-start:hover {
     background: var(--accent-hover);
+}
+.share-sheet-start:disabled {
+    opacity: 0.55;
+    cursor: default;
 }
 
 /* 5.6 key vault lock screen — covers the app before any module has read a
@@ -13202,35 +13243,16 @@ body.e2e-pip-active .e2e-pip-wrap * {
 
 /* The driver's pointer, mirrored onto the owner's window while the wheel is
    held. Purely visual: it must never intercept the click it is showing. */
-#tw-cursor {
-    position: fixed;
-    left: 0;
-    top: 0;
-    width: 16px;
-    height: 16px;
-    margin: -8px 0 0 -8px;
-    border-radius: 50%;
-    background: rgba(255, 204, 0, .35);
-    box-shadow: 0 0 0 2px rgba(0, 0, 0, .55), inset 0 0 0 1px rgba(255, 255, 255, .9);
-    pointer-events: none;
-    z-index: 2147483646;
-}
-#tw-cursor::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 4px;
-    height: 4px;
-    margin: -2px 0 0 -2px;
-    border-radius: 50%;
-    background: #000;
-}
-#tw-cursor[data-down="1"] {
-    background: rgba(255, 90, 90, .55);
-    box-shadow: 0 0 0 3px rgba(0, 0, 0, .65), inset 0 0 0 1px rgba(255, 255, 255, .9);
-}
 .tw-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The four digits the driver reads out, and the ones the owner compares
+   against the native dialog. Monospaced so 0 and O cannot be confused. */
+.tw-code {
+    flex: 0 0 auto;
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+    font-size: 12px;
+    letter-spacing: 1px;
+    color: var(--warning, #f0b24f);
+}
 .tw-dot {
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--accent, #4fc3f7);
@@ -13253,6 +13275,29 @@ body.e2e-pip-active .e2e-pip-wrap * {
 .tw-btn.danger:hover { border-color: var(--danger, #e05252); color: var(--danger, #e05252); }
 .tw-switch { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .tw-switch input { accent-color: var(--accent, #4fc3f7); }
+.tw-screen {
+    max-width: 190px;
+    padding: 3px 6px;
+    border: 1px solid var(--border, #333);
+    border-radius: 6px;
+    background: var(--bg-2, #1a1a1a);
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+}
+.tw-screen:disabled { opacity: 0.55; }
 /* While the wheel is held, the shared frame is an input surface, not a
    picture: hide the tile's own hover affordances and show a crosshair. */
+/* Take-the-wheel state in the persistent DM mini bar: the machine stays armed
+   while the call panel is closed, so the indicator and Stop must live here
+   too, not only inside the panel. */
+.dm-mini-bar-tw {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px 6px;
+    font-size: 12px;
+}
+.dm-mini-bar-tw .tw-label { flex: 1 1 auto; }
+
 .remote-video-tile.tw-driving { cursor: crosshair; }

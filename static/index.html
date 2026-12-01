@@ -2525,6 +2525,14 @@
             </button>
             <button class="voice-bar-btn" id="dm-mini-bar-goto" title="Go to conversation"><svg class="ui-icon" width="16" height="16"><use href="#icon-menu"/></svg></button>
         </div>
+        <!-- Take-the-wheel state, outside the DM call panel: the machine can be
+             armed while that panel is closed, and an armed machine always needs
+             a visible indicator and a Stop. -->
+        <div class="dm-mini-bar-tw" id="dm-mini-bar-tw" style="display:none">
+            <span class="tw-dot"></span>
+            <span class="tw-label" id="dm-mini-bar-tw-label"></span>
+            <button class="tw-btn danger" id="dm-mini-bar-tw-end">Stop</button>
+        </div>
         <div class="dm-mini-bar-controls">
             <button class="voice-bar-btn" id="dm-mini-bar-mute" title="Mute"><svg class="ui-icon" width="16" height="16"><use href="#icon-mic"/></svg></button>
             <button class="voice-bar-btn" id="dm-mini-bar-deafen" title="Deafen"><svg class="ui-icon" width="16" height="16"><use href="#icon-volume-on"/></svg></button>
