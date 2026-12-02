@@ -10596,6 +10596,20 @@ body.resizing-dm { cursor: ns-resize !important; user-select: none; }
     justify-content: center;
 }
 
+/* Take-the-wheel fullscreen. The wheel's overlay deliberately sits BELOW the
+   DM call panel (880) and the mini bar (900): the screen fills the window, but
+   the Stop button and the panel stay reachable while the session is live. */
+.voice-fs-wrap.tw-driver-fs {
+    z-index: 850;
+}
+/* The wheel's lifted tile is the one input surface: a panel re-render must not
+   leave a second, dead copy of the same screen on show. display:none (not
+   visibility:hidden) because isTileVisible() asks offsetParent, which a
+   visibility-hidden node still answers. */
+.remote-video-tile.tw-fs-dupe {
+    display: none;
+}
+
 /* ── Native (Android) picture-in-picture ───────────────────────────────────
    Android's system WebView has no Picture-in-Picture API, so the box uses the
    platform's *activity* PiP: the system shrinks the whole window, and
@@ -13273,6 +13287,36 @@ body.e2e-pip-active .e2e-pip-wrap * {
 .tw-btn:hover { border-color: var(--accent, #4fc3f7); }
 .tw-btn:disabled { opacity: 0.55; cursor: default; }
 .tw-btn.danger:hover { border-color: var(--danger, #e05252); color: var(--danger, #e05252); }
+.tw-mod-bar {
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    z-index: 2;
+    display: flex;
+    gap: 8px;
+    padding: 8px;
+    border-radius: 12px;
+    background: rgba(10, 12, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+.tw-mod {
+    min-width: 52px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e6e6f0;
+    font-size: 13px;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+.tw-mod.active {
+    background: var(--accent, #4fc3f7);
+    border-color: var(--accent, #4fc3f7);
+    color: #06121a;
+}
 .tw-switch { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .tw-switch input { accent-color: var(--accent, #4fc3f7); }
 .tw-screen {

@@ -199,11 +199,26 @@ const calls = (page: any, suffix: string) => page.evaluate(
 async function driveAt(driver: any, fx: number, fy: number, kind: 'move' | 'click' | 'wheel') {
     await driver.evaluate(({ fx, fy, kind }: any) => {
         const tile = document.querySelector(
-            '.remote-video-tile[data-kind="screen"].tw-driving') as HTMLElement;
+            '.remote-video-tile[data-kind="screen"].tw-driving') as HTMLVideoElement;
         if (!tile) throw new Error('no .tw-driving tile');
+        // Fractions are of the PICTURE, not the box: while the wheel lifts the
+        // tile to fullscreen it is letterboxed, and the app maps to the picture.
         const r = tile.getBoundingClientRect();
-        const x = r.left + fx * r.width;
-        const y = r.top + fy * r.height;
+        const vw = tile.videoWidth || 0;
+        const vh = tile.videoHeight || 0;
+        let box = { left: r.left, top: r.top, width: r.width, height: r.height };
+        if (vw > 0 && vh > 0) {
+            const aspect = vw / vh;
+            if (aspect > r.width / r.height) {
+                const h = r.width / aspect;
+                box = { left: r.left, top: r.top + (r.height - h) / 2, width: r.width, height: h };
+            } else {
+                const w = r.height * aspect;
+                box = { left: r.left + (r.width - w) / 2, top: r.top, width: w, height: r.height };
+            }
+        }
+        const x = box.left + fx * box.width;
+        const y = box.top + fy * box.height;
         const at = (type: string, buttons: number) => tile.dispatchEvent(new PointerEvent(type, {
             bubbles: true, cancelable: true, composed: true, pointerId: 1, isPrimary: true,
             pointerType: 'mouse', button: 0, buttons,
@@ -411,8 +426,27 @@ test.describe('Take the wheel — real OS control', () => {
         await expect.poll(async () => (await injectedKeys(ownerPage)).slice(-4).join(' '),
             { timeout: 15000 }).toBe('ControlLeft↓ KeyC↓ KeyC↑ ControlLeft↑');
 
+        // ── the ctrl/shift/alt toggles hold the modifier on the owner ────
+        // A phone has no modifier keys: the bar presses and releases them on
+        // the owner's machine, and the state survives until toggled off.
+        await expect(driverPage.locator('.tw-mod-bar .tw-mod')).toHaveCount(3);
+        await driverPage.click('.tw-mod[data-mod="ctrl"]');
+        await expect.poll(async () => (await injectedKeys(ownerPage)).slice(-1)[0],
+            { timeout: 15000 }).toBe('ControlLeft↓');
+        await expect.poll(async () => (await twState(driverPage)).mods.ctrl,
+            { timeout: 5000 }).toBe(true);
+        await driverPage.click('.tw-mod[data-mod="ctrl"]');
+        await expect.poll(async () => (await injectedKeys(ownerPage)).slice(-1)[0],
+            { timeout: 15000 }).toBe('ControlLeft↑');
+        await expect.poll(async () => (await twState(driverPage)).mods.ctrl,
+            { timeout: 5000 }).toBe(false);
+
         // ── a driver click is input, not a local fullscreen ──────────────
-        await expect(driverPage.locator('.voice-fs-wrap')).toHaveCount(0);
+        // The tile IS lifted for the duration of the wheel — that is what makes
+        // every input land on the picture — but it is the wheel's wrapper, not
+        // a stray click on the tile.
+        await expect(driverPage.locator('.voice-fs-wrap.tw-driver-fs')).toHaveCount(1);
+        await expect(driverPage.locator('.remote-video-tile.tw-driving')).toHaveCount(1);
 
         // ── the page-level mirror is gone: the real pointer moved instead ─
         await expect(ownerPage.locator('#tw-cursor')).toHaveCount(0);
@@ -496,6 +530,9 @@ test.describe('Take the wheel — real OS control', () => {
         }, { timeout: 15000 }).toEqual({ session: null, armed: false, enabled: true });
         await expect(ownerPage.locator('#tw-toggle')).toBeChecked();
         await expect.poll(async () => (await twState(driverPage)).driving, { timeout: 15000 }).toBe(false);
+        // ... and the screen drops back out of fullscreen with the session.
+        await expect(driverPage.locator('.voice-fs-wrap')).toHaveCount(0);
+        await expect(driverPage.locator('.tw-mod-bar')).toHaveCount(0);
         await expect.poll(async () => (await miniOf(ownerPage))!.shown, { timeout: 15000 }).toBe(false);
 
         // ── ending the share removes the bar and the grant ────────────────
@@ -571,6 +608,28 @@ test.describe('Take the wheel — real OS control', () => {
 
         await openDmCall(ownerPage, driverPage, 'dp', true);
         await handOver(ownerPage, driverPage);
+
+        // ── what a phone actually has to be able to touch ────────────────
+        // Dispatching an event proves the handler, not that a finger can reach
+        // it. The wheel window must cover the viewport and the ctrl/shift/alt
+        // bar must win the hit test at its own centre: a bar sitting under the
+        // call panel would leave a phone with no way to hold a modifier.
+        const reach = await driverPage.evaluate(() => {
+            const wrap = document.querySelector('.voice-fs-wrap.tw-driver-fs') as HTMLElement | null;
+            const btn = document.querySelector('.tw-mod[data-mod="ctrl"]') as HTMLElement | null;
+            if (!wrap || !btn) return null;
+            const wr = wrap.getBoundingClientRect();
+            const br = btn.getBoundingClientRect();
+            const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+            return {
+                covers: Math.round(wr.width) === window.innerWidth
+                    && Math.round(wr.height) === window.innerHeight,
+                inView: br.top >= 0 && br.left >= 0
+                    && br.bottom <= window.innerHeight && br.right <= window.innerWidth,
+                onTop: hit === btn || !!btn.contains(hit),
+            };
+        });
+        expect(reach).toEqual({ covers: true, inView: true, onTop: true });
 
         // A tap on the phone is a press + release on the desktop, at the tapped
         // spot — the phone never needs to know the desktop's resolution.

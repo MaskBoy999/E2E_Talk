@@ -582,6 +582,7 @@
                     session: TW.session ? JSON.parse(JSON.stringify(TW.session)) : null,
                     pending: JSON.parse(JSON.stringify(TW.pending || [])),
                     driving: twIsDriver(),
+                    mods: JSON.parse(JSON.stringify(TW.mods || {})),
                     // readyState of the control channel per peer: 'open' is the
                     // only value that can carry input.
                     channels: Object.keys(TW.channels).map(function (k) {
@@ -2906,6 +2907,9 @@
         monitors: [],     // native displays, primary first
         displayId: null,  // which of them the share is mapped onto
         cooldownUntil: 0, // a refusal stands; the driver cannot re-ask at once
+        // Ctrl/Shift/Alt held on the OWNER's machine while the wheel is held.
+        // A phone has no modifier keys, so the driver lights them here instead.
+        mods: { ctrl: false, shift: false, alt: false },
         // The native half of an accepted session. `token` is the only thing that
         // can move this machine's pointer, so it is kept here and nowhere else.
         native: {
@@ -3291,6 +3295,11 @@
     // what unbinds the driver's capturing tile (the new element has no handlers
     // and no .tw-driving).
     function twDropSession() {
+        // Key-ups and the fullscreen exit both depend on state that is about to
+        // be cleared, so they happen first: a modifier left down on the owner's
+        // machine would turn every later key into a chord.
+        twReleaseMods();
+        twExitDriverFullscreen();
         twStopHeartbeat();
         TW.native.token = null;
         TW.native.queue = [];
@@ -3456,22 +3465,126 @@
         return { left: r.left, top: r.top, width: r.width, height: r.height };
     }
 
+    // Ctrl/Shift/Alt are held on the OWNER's machine, not on the driver's: a
+    // phone has no modifier keys and a fullscreen touch surface has nowhere to
+    // hold one. Each button sends the real press/release pair, so the modifier
+    // stays down across every click made while it is lit.
+    var TW_MODS = [
+        { id: 'ctrl', label: 'Ctrl', key: 'Control', code: 'ControlLeft' },
+        { id: 'shift', label: 'Shift', key: 'Shift', code: 'ShiftLeft' },
+        { id: 'alt', label: 'Alt', key: 'Alt', code: 'AltLeft' },
+    ];
+
+    function twModsHtml() {
+        return TW_MODS.map(function (m) {
+            var on = !!TW.mods[m.id];
+            return '<button type="button" class="tw-mod' + (on ? ' active' : '') + '"'
+                + ' data-mod="' + m.id + '"'
+                + ' aria-pressed="' + (on ? 'true' : 'false') + '">'
+                + m.label + '</button>';
+        }).join('');
+    }
+
+    function twSyncMods() {
+        document.querySelectorAll('.tw-mod').forEach(function (b) {
+            var on = !!TW.mods[b.getAttribute('data-mod')];
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+    }
+
+    function twToggleMod(id) {
+        if (!twIsDriver()) return;
+        var def = null;
+        for (var i = 0; i < TW_MODS.length; i++) {
+            if (TW_MODS[i].id === id) def = TW_MODS[i];
+        }
+        if (!def) return;
+        TW.mods[id] = !TW.mods[id];
+        twSendEvent({ t: 'key', down: !!TW.mods[id], key: def.key, code: def.code });
+        twSyncMods();
+        // The click took focus for the button; keystrokes belong to the owner.
+        var tile = document.querySelector('.remote-video-tile.tw-driving');
+        if (tile) { try { tile.focus({ preventScroll: true }); } catch (_) {} }
+    }
+
+    function twWireMods(root) {
+        if (!root) return;
+        root.querySelectorAll('.tw-mod').forEach(function (b) {
+            b.addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                twToggleMod(b.getAttribute('data-mod'));
+            });
+        });
+        twSyncMods();
+    }
+
+    // Releasing matters: a modifier left down on the owner's machine turns every
+    // later key into a chord.
+    function twReleaseMods() {
+        for (var i = 0; i < TW_MODS.length; i++) {
+            var m = TW_MODS[i];
+            if (!TW.mods[m.id]) continue;
+            if (twIsDriver()) twSendEvent({ t: 'key', down: false, key: m.key, code: m.code });
+            TW.mods[m.id] = false;
+        }
+        twSyncMods();
+    }
+
+    function twMountModBar(wrap) {
+        if (!wrap) return;
+        var bar = document.createElement('div');
+        bar.className = 'tw-mod-bar';
+        bar.innerHTML = twModsHtml();
+        wrap.appendChild(bar);
+        twWireMods(bar);
+    }
+
+    // The wheel owns the screen until it ENDS; dropping the session is the only
+    // thing that puts the tile back. (The fixed wrapper sits below the call
+    // panel and the mini bar in the stack, so Stop is always reachable.)
+    function twExitDriverFullscreen() {
+        var wrap = document.querySelector('.voice-fs-wrap.tw-driver-fs');
+        if (!wrap) return;
+        if (document.fullscreenElement === wrap && document.exitFullscreen) {
+            document.exitFullscreen().catch(function () {});
+        }
+        var tile = wrap.firstElementChild;
+        // A render during the wheel dropped a dead copy of the screen into the
+        // panel. The lifted tile is the live one, so the copy goes first: it
+        // would otherwise block findTileSlot() and keep a hidden tile in the
+        // panel for the rest of the call.
+        document.querySelectorAll('.remote-video-tile.tw-fs-dupe').forEach(function (t) { t.remove(); });
+        if (tile && tile.classList.contains('remote-video-tile')) restoreFromFsWrap(wrap, tile);
+        else wrap.remove();
+    }
+
     function twBindTile(tile) {
         if (!twIsDriver() || !tile || tile._twBound) return;
         if (tile.dataset.kind !== 'screen') return;
+        // A panel re-render while the wheel is held builds a fresh tile beside
+        // the lifted one. That copy is not the input surface and must not show:
+        // two copies of the same screen would also tempt a second fullscreen.
+        var held = document.querySelector('.voice-fs-wrap.tw-driver-fs');
+        if (held) { tile.classList.add('tw-fs-dupe'); return; }
         tile._twBound = true;
         // The driver's own pointer must not also act on the tile locally.
         tile.classList.add('tw-driving');
-        var norm = function (e) {
+        // A touch must drive the owner's pointer, not scroll or pinch this page.
+        tile.style.touchAction = 'none';
+        var clamp01 = function (v) { return Math.max(0, Math.min(1, v)); };
+        var normAt = function (clientX, clientY) {
             var r = twContentRect(tile);
             if (!r || !r.width || !r.height) return null;
             // Touching the black frame clamps to the nearest edge instead of
             // driving the owner's far corner.
             return {
-                x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
-                y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+                x: clamp01((clientX - r.left) / r.width),
+                y: clamp01((clientY - r.top) / r.height),
             };
         };
+        var norm = function (e) { return normAt(e.clientX, e.clientY); };
         var send = function (ev, e) {
             var n = norm(e);
             if (!n) return;
@@ -3516,8 +3629,44 @@
             e.preventDefault();
             e.stopPropagation();
         });
+        // Phones without Pointer Events only ever send touches. Where Pointer
+        // Events exist the handlers above already carry the touch, so these
+        // exist only to stop a drag becoming a scroll or a pinch.
+        var hasPointer = (typeof window.PointerEvent === 'function');
+        var touchPoint = function (e) {
+            return (e.changedTouches && e.changedTouches[0])
+                || (e.touches && e.touches[0]) || null;
+        };
+        var sendTouch = function (ev, e, withButton) {
+            if (hasPointer) return;
+            var t = touchPoint(e);
+            if (!t) return;
+            var n = normAt(t.clientX, t.clientY);
+            if (!n) return;
+            twSendEvent(Object.assign({ t: ev, x: n.x, y: n.y }, withButton ? { button: 0 } : {}));
+        };
+        tile.addEventListener('touchstart', function (e) {
+            e.preventDefault();
+            sendTouch('down', e, true);
+        }, { passive: false });
+        tile.addEventListener('touchmove', function (e) {
+            e.preventDefault();
+            sendTouch('move', e, false);
+        }, { passive: false });
+        tile.addEventListener('touchend', function (e) {
+            e.preventDefault();
+            sendTouch('up', e, false);
+        }, { passive: false });
         // Focus the tile so keystrokes land here rather than in the composer.
         tile.tabIndex = 0;
+        // Fullscreen is what makes every input land on the picture: a press on
+        // a tile in the panel is also a page gesture (scroll, focus, browser
+        // chrome). The tile stays lifted until the session actually ends.
+        enterTileFullscreen(tile, true);
+        if (tile._fsWrap) {
+            tile._fsWrap.classList.add('tw-driver-fs');
+            twMountModBar(tile._fsWrap);
+        }
     }
 
     // ---- bar rendering --------------------------------------------------
@@ -14011,7 +14160,7 @@
     // getComputedStyle() reported "none", so the feed rendered untransformed.
     // A div wrapper keeps the tile's transforms/sizing AND avoids Chrome's
     // native playback controls on a fullscreened <video>.
-    function enterTileFullscreen(el) {
+    function enterTileFullscreen(el, cssOnly) {
         if (!el || !el.isConnected) return;
         if (el.closest && el.closest('.voice-fs-wrap')) return;
         el._fsOrigParent = el.parentNode;
@@ -14044,14 +14193,32 @@
             paint();
         };
         var handler = function () {
-            if (!document.fullscreenElement) restore();
-            else paint(); // re-apply after an orientation/resize relayout
+            if (!document.fullscreenElement) {
+                // The wheel owns the screen until the session ends: Escape must
+                // not shrink it back into the panel mid-drive. A rejected
+                // re-request leaves the fixed CSS overlay in place.
+                if (wrap.classList.contains('tw-driver-fs')) {
+                    if (typeof wrap.requestFullscreen === 'function') {
+                        wrap.requestFullscreen().catch(function () {});
+                    }
+                    return;
+                }
+                restore();
+            } else paint(); // re-apply after an orientation/resize relayout
         };
-        document.addEventListener('fullscreenchange', handler);
-        // Clicking the black area around the tile exits too.
+        if (!cssOnly) document.addEventListener('fullscreenchange', handler);
+        // Clicking the black area around the tile exits too — except while the
+        // wheel is held, where the overlay IS the input surface.
         wrap.addEventListener('click', function (e) {
-            if (e.target === wrap) document.exitFullscreen().catch(function () {});
+            if (e.target !== wrap) return;
+            if (wrap.classList.contains('tw-driver-fs')) return;
+            document.exitFullscreen().catch(function () {});
         });
+        // Take-the-wheel asks for the overlay ONLY: the fixed wrapper already
+        // covers the window, and native fullscreen hides the panel and the mini
+        // bar (so Stop would be unreachable) and can be left with Escape, which
+        // would shrink the tile mid-drive.
+        if (cssOnly) { paint(); return; }
         var req = wrap.requestFullscreen ? wrap.requestFullscreen() : null;
         if (req && req.then) {
             // Rejected (no user activation / blocked) — the fixed inset:0
