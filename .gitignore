@@ -132,3 +132,9 @@ probe-*.js
 
 # codegraph output (graphify skill): a rebuildable dense index of the whole repo
 .codegraph/
+
+# Per-checkout cargo settings (a developer's absolute target-dir). The tracked
+# .cargo/config.toml at the repo root is the one CI and local builds share; a
+# machine-specific one here silently pointed the Android build at a path that
+# does not exist on a runner (v0.2.51 APK build, 4 s).
+src-tauri/.cargo/config.toml

@@ -67,6 +67,17 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    env:
+      # One target directory for every cargo invocation in this job — the CLI's
+      # own `cargo metadata` pass and the build Gradle spawns. It also *beats* a
+      # `build.target-dir` in any committed `.cargo/config.toml`, which is
+      # exactly how v0.2.51's APK build died in 4 s: a developer's checkout had
+      # committed `src-tauri/.cargo/config.toml` pointing at
+      # /home/maskboy999/e2e-target-prod/… — a path no runner has (and cannot
+      # create), so cargo gave up before compiling anything. The desktop legs
+      # never noticed because `npm run tauri` (tools/tauri-cli.mjs) pins this
+      # same variable in CI, while `npx tauri` here bypasses that wrapper.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -322,7 +333,12 @@ jobs:
           # line (or the first rustc error) and window forward from there.
           if [ "${BUILD_EXIT:-0}" != "0" ]; then
             echo "--- annotations ---"
-            START=$(grep -n -m1 -E '^FAILURE: Build failed|^error(\[|:)' android-build.log | cut -d: -f1)
+            # `|| true` is load-bearing: `shell: bash` runs this step with
+            # -eo pipefail, so a grep that matches nothing exits 1 and used to
+            # abort the step right here — the annotation never ran, and a
+            # failure was reported as a bare "Process completed with exit code
+            # 1" (v0.2.51). The else branch below exists for exactly this case.
+            START=$(grep -n -m1 -E '^FAILURE: Build failed|^error(\[|:)' android-build.log | cut -d: -f1 || true)
             if [ -n "$START" ]; then
               [ "$START" -gt 6 ] && START=$((START - 6))
             else
