@@ -30,6 +30,15 @@
 //! a second refusal for a host we already trusted leaves WebKit's own error page
 //! up instead of spinning.
 //!
+//! The same context-wide policy is also flipped **up front**, at install time,
+//! whenever a pin already exists (`pretrust_pinned_certificate`). A service
+//! worker registered by the app fetches the page itself, and a TLS refusal on
+//! that fetch is never delivered to the view — so on a returning device the
+//! handler above would never run, and the worker's requests would fail for the
+//! whole session: cached HTML painted without its stylesheet, and WebKit's
+//! "FetchEvent.respondWith received an error: Returned response is null!" page
+//! where it had nothing cached at all.
+//!
 //! The policy flip is still gated by the pin, which is what keeps this from being
 //! the blanket "ignore every TLS error" switch: it only ever happens *after* the
 //! certificate WebKit refused matched the fingerprint the user trusted, and
@@ -104,6 +113,19 @@ impl RefusalLog {
     }
 }
 
+/// Whether the context may be told to accept TLS errors **before** the first
+/// load, rather than only after one has already been refused.
+///
+/// Only a pin the shell itself verified counts. With one, `check_pinned_cert`
+/// has already compared the host's live certificate against it before this
+/// window was pointed at the host, and the navigation allowlist keeps the window
+/// on that origin — so the policy flip below trusts exactly the certificate the
+/// app decided to trust, not "any certificate". With no pin there is nothing to
+/// stand on: WebKit's own refusal page is the honest answer.
+pub fn pretrust_pinned_certificate(pinned: Option<&str>) -> bool {
+    pinned.is_some()
+}
+
 /// Install the certificate hook on the app window.
 ///
 /// **Must run before the window is pointed at the server**, for the same reason
@@ -118,9 +140,38 @@ pub fn install(window: &WebviewWindow, app: tauri::AppHandle) {
         use webkit2gtk::{WebContextExt, WebViewExt};
 
         let pinned_app = app.clone();
+        let trust_app = app.clone();
         let refusals = Arc::new(Mutex::new(RefusalLog::default()));
         let attached = window.with_webview(move |platform| {
             let view = platform.inner();
+
+            // Flip the policy now, not only from the refusal handler below.
+            //
+            // The handler is the only way wry exposes to let a self-signed host
+            // in, and it fires for loads the *view* makes. A registered service
+            // worker changes that: on a returning device the page is fetched by
+            // the worker, whose own network request is refused as well — and that
+            // refusal never reaches the view, so the handler never runs, the
+            // policy is never flipped, and every request the worker makes keeps
+            // failing for the life of the window. The worker then answers from
+            // its cache where it can (the HTML shell, which is what makes the
+            // page look merely unstyled — every `?v=` asset is a cache miss) and
+            // with nothing at all where it cannot, which is WebKit's
+            // "FetchEvent.respondWith received an error: Returned response is
+            // null!" page instead of the app.
+            //
+            // This is the same context-wide policy the handler installs on its
+            // first accepted refusal — only earlier, so the worker's requests are
+            // covered too.
+            if pretrust_pinned_certificate(crate::pinned_cert(&trust_app).as_deref()) {
+                match view.context() {
+                    Some(context) => {
+                        context.set_tls_errors_policy(webkit2gtk::TLSErrorsPolicy::Ignore)
+                    }
+                    None => eprintln!("linux webview: the view has no WebContext"),
+                }
+            }
+
             let refusals = refusals.clone();
             view.connect_load_failed_with_tls_errors(
                 move |view, failing_uri, certificate, errors| {
@@ -208,6 +259,15 @@ mod tests {
         // A scheme with no authority at all — nothing to allow a certificate for.
         assert_eq!(host_of("about:blank"), None);
         assert_eq!(host_of("data:text/plain,hi"), None);
+    }
+
+    /// The context-wide policy is only ever flipped when the shell already holds
+    /// a pin: an unpinned host must keep WebKit's own refusal page rather than
+    /// have every certificate in the process waved through.
+    #[test]
+    fn the_context_policy_is_flipped_only_with_a_pin() {
+        assert!(!pretrust_pinned_certificate(None));
+        assert!(pretrust_pinned_certificate(Some("aa11")));
     }
 
     /// A host is answered once. Without this, a certificate WebKit refuses to
