@@ -164,7 +164,9 @@ async function createServerWithVoiceChannel(page: any, token: string) {
 async function joinServerViaInvite(page: any, token: string, code: string) {
     const join = await page.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        data: { code },
+        // Only the token travels — the same shape static/chat.js's joinServer
+        // posts, and the only one the server accepts.
+        data: { code_token: codeToken(code) },
     });
     expect(join.ok()).toBeTruthy();
     return (await join.json()).id;

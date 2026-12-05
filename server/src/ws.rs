@@ -134,6 +134,10 @@ pub struct VoiceMember {
     pub send_screen_audio_quality: String,
     pub camera_mode: String,
     pub screen_mode: String,
+    /// The member's page has no WebRTC at all (WebKitGTK 2.54 removed it).
+    /// Everyone else in the room relays its media to this member instead of
+    /// offering it a mesh that could never be built.
+    pub no_rtc: bool,
 }
 
 pub struct VoiceRoom {
@@ -196,6 +200,7 @@ fn voice_member_json(m: &VoiceMember) -> serde_json::Value {
         "send_screen_audio_quality": m.send_screen_audio_quality,
         "camera_mode": m.camera_mode,
         "screen_mode": m.screen_mode,
+        "no_rtc": m.no_rtc,
     })
 }
 
@@ -2659,6 +2664,7 @@ async fn handle_voice_join(
         send_screen_audio_quality: "medium".to_string(),
         camera_mode: "auto".to_string(),
         screen_mode: "auto".to_string(),
+        no_rtc: false,
     };
 
     // All room mutation happens inside a scope so the write guard (and its &mut
@@ -3228,6 +3234,10 @@ async fn handle_voice_state(
         .and_then(|v| v.as_str())
         .unwrap_or("auto")
         .to_string();
+    let no_rtc = parsed
+        .get("no_rtc")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let (member, server_id) = {
         let mut rooms = match state.voice_rooms.write() {
@@ -3263,6 +3273,7 @@ async fn handle_voice_state(
         m.send_screen_audio_quality = send_screen_audio_quality;
         m.camera_mode = camera_mode;
         m.screen_mode = screen_mode;
+        m.no_rtc = no_rtc;
         let server_id = room.server_id.clone().unwrap_or_default();
         (m.clone(), server_id)
     };

@@ -50,6 +50,26 @@
 //! hook is installed once, at window creation, while the pin it must honour is
 //! replaced every time the address changes.
 //!
+//! ## Media permissions
+//!
+//! WebKitGTK never prompts: a `permission-request` nobody handles is **denied**.
+//! wry connects a handler only when `WebViewBuilder::with_permission_handler` was
+//! given one, and Tauri exposes no such builder method — so every
+//! `getUserMedia` in the app was refused with `NotAllowedError` and the user was
+//! never asked ("permission denied, and it never even asked"). `win_webview.rs`
+//! has granted the same kinds on Windows since the beginning; this is the Linux
+//! half, and it is installed here for the same reason as the certificate hook:
+//! on the raw view, before the window is pointed at the server.
+//!
+//! ## WebRTC
+//!
+//! `WebKitSettings:enable-webrtc` defaults to **false** since 2.38 and wry never
+//! turns it on, so the page had no `RTCPeerConnection` on any engine that can
+//! offer one — calls were mesh-only by default and simply had no peer to build.
+//! It is switched on here, which is a no-op on a build without WebRTC (upstream
+//! disabled it entirely in 2.54 and brings it back with LibWebRTC in 2.56, where
+//! the page really does get the API).
+//!
 //! Compiled on every platform (the body is `cfg`-gated, `install` is a no-op
 //! elsewhere) so that `host_of` keeps its unit tests on the machines the project
 //! is actually developed on — which is why the helpers below are allowed to look
@@ -137,13 +157,22 @@ pub fn install(window: &WebviewWindow, app: tauri::AppHandle) {
         // webkit2gtk 2.x exports the `*Ext` traits at the crate root (there is no
         // `prelude` module); `TlsCertificateExt` comes from gio.
         use webkit2gtk::gio::prelude::TlsCertificateExt;
-        use webkit2gtk::{WebContextExt, WebViewExt};
+        use webkit2gtk::{PermissionRequestExt, SettingsExt, WebContextExt, WebViewExt};
 
         let pinned_app = app.clone();
         let trust_app = app.clone();
         let refusals = Arc::new(Mutex::new(RefusalLog::default()));
         let attached = window.with_webview(move |platform| {
             let view = platform.inner();
+
+            // WebRTC, before the page can ask for it: the setting is read when
+            // the media stack is initialised, and `enable-webrtc` also implies
+            // `enable-media-stream`. Harmless where the engine was built without
+            // WebRTC (the setter only flips a flag).
+            match view.settings() {
+                Some(settings) => settings.set_enable_webrtc(true),
+                None => eprintln!("linux webview: the view has no WebKitSettings"),
+            }
 
             // Flip the policy now, not only from the refusal handler below.
             //
@@ -171,6 +200,36 @@ pub fn install(window: &WebviewWindow, app: tauri::AppHandle) {
                     None => eprintln!("linux webview: the view has no WebContext"),
                 }
             }
+
+            // ── Media permissions ─────────────────────────────────────────
+            //
+            // The kinds the app genuinely needs, and therefore grants without a
+            // prompt — the same list `win_webview.rs` keeps for WebView2, minus
+            // the two WebKitGTK has no request type for (autoplay, clipboard).
+            //
+            // * user media — camera and microphone: this is a calling app, on the
+            //   user's own server, at the address the user typed in;
+            // * notifications — the message-notification path.
+            //
+            // Everything else (geolocation, MIDI, pointer lock, media keys,
+            // missing-media-plugin installs…) keeps WebKit's own default, which
+            // here means denied. `request.allow()` is what a yes looks like; a
+            // `false` return says "not handled", and WebKit then applies that
+            // default — so this can only ever add the two grants above.
+            view.connect_permission_request(|_view, request| {
+                use webkit2gtk::glib::prelude::Cast;
+                let wanted = request
+                    .downcast_ref::<webkit2gtk::UserMediaPermissionRequest>()
+                    .is_some()
+                    || request
+                        .downcast_ref::<webkit2gtk::NotificationPermissionRequest>()
+                        .is_some();
+                if !wanted {
+                    return false;
+                }
+                request.allow();
+                true
+            });
 
             let refusals = refusals.clone();
             view.connect_load_failed_with_tls_errors(

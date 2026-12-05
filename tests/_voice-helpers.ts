@@ -111,7 +111,9 @@ export async function inviteAndJoin(page1: Page, page2: Page, srv: any, u2: any)
     });
     await page2.request.post(`${BASE}/api/invites/join`, {
         headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },
-        data: { code },
+        // Only the token travels — the server matches it in one indexed lookup
+        // (the same shape static/chat.js's joinServer posts).
+        data: { code_token: codeToken(code) },
     });
     await page2.reload();
     await page2.waitForSelector('#settings-btn', { state: 'visible', timeout: 20000 });

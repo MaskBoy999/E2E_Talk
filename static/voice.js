@@ -195,6 +195,9 @@
         _audioModeOverrides: {},
         _videoModeOverrides: {},
         _cameraModeOverrides: {},
+        // Members of the current voice room whose page has no WebRTC at all
+        // (`no_rtc` in their voice_state) — the room relays to them.
+        _voiceNoRtc: {},
         _screenModeOverrides: {},
         // Relay video frame blob URLs: { 'uid_kind': blobUrl }
         // Stored so renderPopup() can re-inject <img> tiles after rebuilding.
@@ -253,6 +256,22 @@
         resolveScreenMode: resolveScreenMode,
         setVideoWatchdogSecs: setVideoWatchdogSecs,
         getScreenDiag: getScreenDiag,
+        // Which transport each media kind is actually using, and whether this
+        // page can build a peer at all. Read by the diagnostics panel and by
+        // the no-WebRTC spec: WebKitGTK 2.54 has no `RTCPeerConnection`, so
+        // every kind resolves to the relay there.
+        getMediaModes: function () {
+            var selfId = getSelfId();
+            return {
+                hasRtc: _hasWebRtc(),
+                peers: Object.keys(S.peers || {}).length,
+                audio: resolveAudioMode(selfId),
+                camera: resolveCameraMode(selfId),
+                screen: resolveScreenMode(selfId),
+                cameraRelayLoop: !!(S._relayTimers && S._relayTimers.camera),
+                noRtcMembers: Object.keys(S._voiceNoRtc || {}),
+            };
+        },
         getPeerDiag: function () { return collectPeerDiag(); },
         // 6.5: pure same-LAN verdict from local facts only (see sameLanAsBox) —
         // exposed for the diagnostics panel's network line and for tests.
@@ -2031,6 +2050,10 @@
                 }
             }
             startSpeakingDetection();
+            // A room resolved to relay (this engine has no WebRTC, or a member in
+            // it does not) sends the mic over the WebSocket, never a peer: the
+            // capture loop has to be running or the member is simply silent.
+            if (resolveAudioMode(getSelfId()) === 'relay') switchAudioToRelay();
             // Build the RNNoise pipeline first so the PROCESSED track is what
             // gets added to the peer connections.
             return setupMicPipeline(mode).then(function (result) {
@@ -2141,6 +2164,9 @@
                     startVideoRelay(stream, 'camera');
                 } else {
                     addLocalTracksToAllPeers();
+                    if (!_hasWebRtc()) {
+                        showToast('This engine has no WebRTC — the camera is only sent in server voice channels.');
+                    }
                 }
                 sendVoiceState();
                 renderSelfPreview();
@@ -2370,6 +2396,14 @@
     // app itself, which is also what gives them a source picker of their own (the
     // desktop's lists the screen and every window). A browser keeps its own
     // picker.
+    // WebKitGTK 2.54 ships with WebRTC removed (upstream disabled it; LibWebRTC
+    // lands in 2.56), and that is the engine of the Linux desktop app. There is
+    // no `RTCPeerConnection` on such a page at all, so a mesh peer cannot be
+    // built: media has to travel over the WebSocket relay, which needs no RTC.
+    function _hasWebRtc() {
+        return typeof RTCPeerConnection !== 'undefined';
+    }
+
     function _screenCaptureIsNative() {
         var p = _screenProbe();
         return p.hasInvoke && p.hasChannel && (p.isAndroid || p.isLinux);
@@ -3853,6 +3887,10 @@
 
     function createPeer(uid) {
         if (S.peers[uid]) return S.peers[uid];
+        // No WebRTC on this engine (WebKitGTK 2.54): there is no peer to build,
+        // and throwing out of the signaling handler would take the call down
+        // with it. The room already knows — media arrives over the relay.
+        if (!_hasWebRtc()) return null;
         var pc = new RTCPeerConnection({
             iceServers: S.iceServers,
         });
@@ -5189,6 +5227,7 @@
             }
             pc = createPeer(fromUid);
         }
+        if (!pc) return;
         var sdp = signal.sdp;
         if (signal.type === 'offer') {
             var answerOffer = function () {
@@ -5640,6 +5679,8 @@
         var newMembers = {};
         list.forEach(function (m) { newMembers[m.user_id] = m; });
         S.members = newMembers;
+        S._voiceNoRtc = {};
+        list.forEach(function (m) { if (m.no_rtc) S._voiceNoRtc[m.user_id] = true; });
 
         var selfId = getSelfId();
 
@@ -5729,6 +5770,8 @@
             (prev.loaded_feeds || []).join(',') !== (member.loaded_feeds || []).join(',') ||
             (prev.unloaded_feeds || []).join(',') !== (member.unloaded_feeds || []).join(',');
         S.members[member.user_id] = member;
+        if (member.no_rtc) S._voiceNoRtc[member.user_id] = true;
+        else delete S._voiceNoRtc[member.user_id];
         // Drop stale relay frames when the sender turns a feed off OR moves it
         // back to the mesh path (the relay <img> must never keep hiding the
         // fresh mesh <video>). Only an EXPLICIT 'mesh' broadcast counts — the
@@ -5869,6 +5912,7 @@
     function handleMemberLeave(uid) {
         if (!S.connected) return;
         delete S.members[uid];
+        delete S._voiceNoRtc[uid];
         if (S.peers[uid]) {
             var _pc2 = S.peers[uid];
             if (_pc2._videoWatchTimer) {
@@ -7821,11 +7865,16 @@
             camera_track_id: camTrack ? camTrack.id : null,
             screen_track_id: scrTrack ? scrTrack.id : null,
             // Broadcast self audio/video mode so peers can show M/R badges.
-            // Mesh is the default — relay only when the user opted in.
-            audio_mode: selfId ? (S._audioModeOverrides[selfId] || 'mesh') : 'mesh',
-            video_mode: selfId ? (S._videoModeOverrides[selfId] || 'mesh') : 'mesh',
-            camera_mode: selfId ? (S._cameraModeOverrides[selfId] || 'mesh') : 'mesh',
-            screen_mode: selfId ? (S._screenModeOverrides[selfId] || 'mesh') : 'mesh',
+            // The EFFECTIVE mode, not just the stored override: a page with no
+            // WebRTC resolves to relay, and the badge has to say what the media
+            // is actually doing.
+            audio_mode: selfId ? resolveAudioMode(selfId) : 'mesh',
+            video_mode: selfId ? resolveVideoMode(selfId) : 'mesh',
+            camera_mode: selfId ? resolveCameraMode(selfId) : 'mesh',
+            screen_mode: selfId ? resolveScreenMode(selfId) : 'mesh',
+            // This page cannot build a peer at all: every other member of the
+            // room relays its media here instead of offering it a mesh.
+            no_rtc: !_hasWebRtc(),
             // Receive-resolution preference: every peer scales its sender for
             // THIS member down to these heights (per-receiver quality).
             recv_camera_res: S.settings.recvCameraRes || 360,
@@ -12250,6 +12299,18 @@
     // (audio / camera / screen) from the camera options menu. The old
     // threshold-based auto-switch that forced relay at > 5 active members is
     // gone — nothing turns relay on for you.
+    //
+    // The one exception is a room that cannot use the mesh at all: this page has
+    // no WebRTC, or somebody in the room broadcast `no_rtc` because theirs does
+    // not. There the resolved mode is the relay and there is no mesh fallback —
+    // an "M" badge would only promise a peer that can never be built.
+    function _roomNeedsRelay() {
+        if (!_hasWebRtc()) return true;
+        for (var uid in S._voiceNoRtc) {
+            if (S._voiceNoRtc[uid]) return true;
+        }
+        return false;
+    }
 
     // Resolve the effective audio mode for a given user.
     // Checks the per-user override first, then falls back to mesh (default).
@@ -12264,7 +12325,7 @@
             var m = S.members[uid];
             if (m && (m.audio_mode === 'mesh' || m.audio_mode === 'relay')) return m.audio_mode;
         }
-        return 'mesh';
+        return _roomNeedsRelay() ? 'relay' : 'mesh';
     }
 
     // Resolve the effective video mode for a given user.
@@ -12278,7 +12339,7 @@
             var m = S.members[uid];
             if (m && (m.video_mode === 'mesh' || m.video_mode === 'relay')) return m.video_mode;
         }
-        return 'mesh';
+        return _roomNeedsRelay() ? 'relay' : 'mesh';
     }
 
     // Resolve camera-specific video mode (camera = video only, no audio).
@@ -12291,7 +12352,7 @@
             var m = S.members[uid];
             if (m && (m.camera_mode === 'mesh' || m.camera_mode === 'relay')) return m.camera_mode;
         }
-        return 'mesh';
+        return _roomNeedsRelay() ? 'relay' : 'mesh';
     }
 
     // Resolve screen-specific mode (screen = video + screen audio).
@@ -12304,7 +12365,7 @@
             var m = S.members[uid];
             if (m && (m.screen_mode === 'mesh' || m.screen_mode === 'relay')) return m.screen_mode;
         }
-        return 'mesh';
+        return _roomNeedsRelay() ? 'relay' : 'mesh';
     }
 
     // Last applied audio mode — diagnostics/tests only. Modes never
