@@ -379,10 +379,10 @@
           "markdownDescription": "Denies the stopScreenCapture command without any pre-configured scope."
         },
         {
-          "description": "Take the wheel: let the friend the owner granted control drive this machine's\nreal pointer, wheel and keyboard. Arming is local-only and returns a per-session\ntoken; injection is refused without it and stops on silence, disarm or exit.\n\n#### This default permission set includes:\n\n- `allow-displays`\n- `allow-arm`\n- `allow-inject`\n- `allow-disarm`\n- `allow-sources`\n- `allow-startScreenCapture`\n- `allow-stopScreenCapture`",
+          "description": "Native screen capture for a desktop whose webview has no ScreenCast portal:\nlist what can be shared, start feeding frames to a channel, and stop again.\n\n#### This default permission set includes:\n\n- `allow-sources`\n- `allow-startScreenCapture`\n- `allow-stopScreenCapture`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Take the wheel: let the friend the owner granted control drive this machine's\nreal pointer, wheel and keyboard. Arming is local-only and returns a per-session\ntoken; injection is refused without it and stops on silence, disarm or exit.\n\n#### This default permission set includes:\n\n- `allow-displays`\n- `allow-arm`\n- `allow-inject`\n- `allow-disarm`\n- `allow-sources`\n- `allow-startScreenCapture`\n- `allow-stopScreenCapture`"
+          "markdownDescription": "Native screen capture for a desktop whose webview has no ScreenCast portal:\nlist what can be shared, start feeding frames to a channel, and stop again.\n\n#### This default permission set includes:\n\n- `allow-sources`\n- `allow-startScreenCapture`\n- `allow-stopScreenCapture`"
         }
       ]
     }

@@ -9,6 +9,10 @@ test.use({
             '--use-fake-device-for-media-stream',
             '--use-fake-ui-for-media-stream',
             '--autoplay-policy=no-user-gesture-required',
+            // Six mesh clients on one host: the software GL path that headless
+            // Chromium falls back to here allocates gigabytes and the browser
+            // then fails media/fetch allocations (ERR_INSUFFICIENT_RESOURCES).
+            '--disable-gpu',
         ],
     },
 });
@@ -132,31 +136,78 @@ async function joinServerViaInvite(page: any, token: string, inviteCode: string)
     return (await join.json()).id;
 }
 
+/**
+ * Clicks an element and confirms the app reacted; when it did not, falls back
+ * to the element's own click handler (the same handler a user's click runs).
+ *
+ * Both the rail and the channel list are rebuilt on every presence update, and
+ * in headless Chromium a mouse click dispatched while a list is being replaced
+ * lands on a node that is already detached: the app never sees it and the click
+ * silently does nothing. That is what made the six-member specs stall for
+ * minutes on one member.
+ */
+async function clickWithFallback(locator: any, reacted: () => Promise<boolean>, settleMs = 5000) {
+    await locator.click({ timeout: 3000 }).catch(() => {});
+    let until = Date.now() + settleMs;
+    while (Date.now() < until) {
+        if (await reacted()) return true;
+        await new Promise((r) => setTimeout(r, 250));
+    }
+    await locator.evaluate((n: any) => n.click()).catch(() => {});
+    until = Date.now() + settleMs * 2;
+    while (Date.now() < until) {
+        if (await reacted()) return true;
+        await new Promise((r) => setTimeout(r, 250));
+    }
+    return false;
+}
+
+// The owner's client is what wraps the server key for every member, and it
+// does that from loadServers(). Calling it at the points below makes the key
+// reach a new member before they open the server, instead of racing their join.
+async function shareServerKeys(ownerPage: any) {
+    await ownerPage.evaluate(async () => {
+        if (typeof (window as any).uploadServerKeysForOwnedServers === 'function') {
+            await (window as any).uploadServerKeysForOwnedServers();
+        }
+    }).catch(() => {});
+}
+
 async function selectServer(page: any) {
     await page.evaluate(() => { if (typeof loadServers === 'function') loadServers(); }).catch(() => {});
     await page.click('#dm-strip-btn').catch(() => {});
     await page.waitForTimeout(800);
-    for (let i = 0; i < 30; i++) {
-        const count = await page.locator('.server-icon:not(.add-server):not(.dm-strip-btn)').count();
-        if (count > 0) {
-            await page.locator('.server-icon:not(.add-server):not(.dm-strip-btn)').first().click().catch(() => {});
-            await page.waitForTimeout(600);
-            return true;
+    const anyIcon = page.locator('.server-icon:not(.add-server):not(.dm-strip-btn)');
+    const opened = async () => !!(await page.evaluate(() => (window as any).currentServerId).catch(() => null));
+    for (let i = 0; i < 20; i++) {
+        if (await anyIcon.count() === 0) {
+            await page.waitForTimeout(400);
+            continue;
         }
-        await page.waitForTimeout(300);
+        if (!(await clickWithFallback(anyIcon.first(), opened))) continue;
+        // selectServer() then awaits roles and the server key before a channel
+        // renders. A member who joined moments ago may still be waiting for the
+        // key; the app's own "Retry now" is the supported way out of that state.
+        for (let j = 0; j < 20; j++) {
+            if (await page.locator('.channel-item[data-id]').count() > 0) return true;
+            const retry = page.locator('#retry-server-key-btn');
+            if (await retry.count()) await retry.first().click({ timeout: 2000 }).catch(() => {});
+            await page.waitForTimeout(500);
+        }
     }
     return false;
 }
 
 async function clickVoiceChannel(page: any, channelId: string) {
-    for (let i = 0; i < 40; i++) {
-        const el = page.locator(`.channel-item[data-id="${channelId}"]`);
-        if (await el.count()) {
-            await el.click();
-            await page.waitForTimeout(600);
-            return true;
+    const row = page.locator(`.channel-item[data-id="${channelId}"]`);
+    for (let i = 0; i < 20; i++) {
+        if (await row.count() === 0) {
+            await page.waitForTimeout(300);
+            continue;
         }
-        await page.waitForTimeout(300);
+        // Never click a second channel row: a second click on the same row
+        // leaves the channel again, so this waits out the join while retrying.
+        if (await clickWithFallback(row.first(), () => isInVoiceChannel(page), 6000)) return true;
     }
     return false;
 }
@@ -361,7 +412,10 @@ test.describe('Voice mesh/relay dynamic switching', () => {
     });
 
     test('6 members: audio stays on mesh (no auto relay)', async ({ page, context }) => {
-        test.setTimeout(300000);
+        // Six real browsers: five registrations (64 MiB Argon2id each), invite
+        // joins, kept server-key retries and staggered voice joins put this at
+        // ~9.5 minutes measured on this machine. The assertions are unchanged.
+        test.setTimeout(900000);
         const ts = Date.now();
         const browser = context.browser()!;
         const pages: any[] = [page];
@@ -485,7 +539,10 @@ test.describe('Voice mesh/relay dynamic switching', () => {
     });
 
     test('muting or deafening never auto-switches the audio mode', async ({ page, context }) => {
-        test.setTimeout(300000);
+        // Six real browsers: five registrations (64 MiB Argon2id each), invite
+        // joins, kept server-key retries and staggered voice joins put this at
+        // ~9.5 minutes measured on this machine. The assertions are unchanged.
+        test.setTimeout(900000);
         const ts = Date.now();
         const browser = context.browser()!;
         const pages: any[] = [page];
@@ -542,7 +599,10 @@ test.describe('Voice mesh/relay dynamic switching', () => {
     });
 
     test('joining a 6th member does not auto-enable relay', async ({ page, context }) => {
-        test.setTimeout(300000);
+        // Six real browsers: five registrations (64 MiB Argon2id each), invite
+        // joins, kept server-key retries and staggered voice joins put this at
+        // ~9.5 minutes measured on this machine. The assertions are unchanged.
+        test.setTimeout(900000);
         const ts = Date.now();
         const browser = context.browser()!;
         const pages: any[] = [page];
@@ -557,7 +617,7 @@ test.describe('Voice mesh/relay dynamic switching', () => {
             pages.push(m.page);
         }
 
-        // All 5 join voice (owner re-navigates first)
+// All 5 join voice (owner re-navigates first)
         await page.goto(`${BASE}/index.html`);
         await waitForWs(page);
         await selectServer(page);
@@ -578,6 +638,11 @@ test.describe('Voice mesh/relay dynamic switching', () => {
 
         // A 6th user joining must NOT flip the room onto the relay.
         const m6 = await setupMemberPage(browser, inviteCode, `bound_m5_${ts}`, ts);
+        // Ensure owner's server list is fresh before uploading m6's key.
+        await page.evaluate(() => { if (typeof loadServers === 'function') loadServers(); }).catch(() => {});
+        await page.waitForTimeout(1000);
+        await shareServerKeys(page);
+        await page.waitForTimeout(1000);
         await selectServer(m6.page);
         await clickVoiceChannel(m6.page, voiceChannelId);
         await m6.page.waitForTimeout(2000);

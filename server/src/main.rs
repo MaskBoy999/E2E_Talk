@@ -1864,8 +1864,6 @@ async fn main() {
         .route("/api/friends/requests/outgoing", get(handlers::list_outgoing_friend_requests))
         .route("/api/friends/requests/accept", post(handlers::accept_friend_request))
         .route("/api/friends/requests/decline", post(handlers::decline_friend_request))
-        // Take the wheel: a screen-share owner hands control of their machine
-        // to one friend. Permission state only — input events stay peer-to-peer.
         .route("/api/dm/conversations", get(handlers::list_dm_conversations))
         .route("/api/dm/{friend_user_id}", post(handlers::get_or_create_dm))
         .route("/api/dm/{dm_channel_id}/messages", get(handlers::list_dm_messages))

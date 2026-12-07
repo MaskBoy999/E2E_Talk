@@ -1,14 +1,9 @@
 [default]
 description = """
-Take the wheel: let the friend the owner granted control drive this machine's
-real pointer, wheel and keyboard. Arming is local-only and returns a per-session
-token; injection is refused without it and stops on silence, disarm or exit.
+Native screen capture for a desktop whose webview has no ScreenCast portal:
+list what can be shared, start feeding frames to a channel, and stop again.
 """
 permissions = [
-    "allow-displays",
-    "allow-arm",
-    "allow-inject",
-    "allow-disarm",
     # Native screen capture, for a desktop whose webview has no ScreenCast portal
     # (plain X11): list what can be shared, start feeding frames to a channel, and
     # stop again.

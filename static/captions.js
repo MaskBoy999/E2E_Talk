@@ -217,7 +217,12 @@
                 // one, and the pause is what makes it final.
                 pushLine(s.name || displayName(s.uid), shown, !!s.commitPending);
                 if (s.commitPending) {
-                    s.committed = shown.slice(-MAX_COMMITTED);
+                    // The utterance is final. Drop the audio this window covered
+                    // so the NEXT decode cannot re-emit it: if the model reworded
+                    // the join, stripCommitted() alone would fail to remove the
+                    // finished sentence and it came back glued to the next one.
+                    s.committed = '';
+                    if (s.commitAt) { dropFront(s, s.commitAt); s.commitAt = 0; }
                     s.commitPending = false;
                 }
                 return;
@@ -330,6 +335,21 @@
         return out;
     }
 
+    /** Drop the oldest `count` samples from a speaker's window. */
+    function dropFront(s, count) {
+        var left = count;
+        while (s.buf.length && left > 0) {
+            var first = s.buf[0];
+            if (first.length <= left) {
+                left -= first.length;
+                s.buf.shift();
+            } else {
+                s.buf[0] = first.subarray(left);
+                left = 0;
+            }
+        }
+    }
+
     /** Hold the window at whisper's own 30 s by dropping the oldest audio. */
     function trimWindow(s, rate) {
         var max = Math.round(CONTEXT_SECONDS * (rate || 16000));
@@ -376,6 +396,10 @@
         var id = _nextId++;
         s.inflight = true;
         s.commitPending = !!commit;
+        // How much of the window this decode covers, so a final result can drop
+        // exactly the audio that has now been shown (and keep anything the
+        // speaker said while the worker was busy).
+        s.commitAt = commit ? samples.length : 0;
         _pending[id] = uid;
         s.windows++;
         _worker.postMessage({
@@ -432,7 +456,7 @@
             windows: 0, inflight: false, pending: null,
             // The rolling window and what has already been shown from it.
             buf: [], sinceDecode: 0, voiced: false, silence: 0,
-            committed: '', commitPending: false,
+            committed: '', commitPending: false, commitAt: 0,
             ctx: null, node: null, src: null, sink: null,
         };
         _speakers[uid] = speaker;
@@ -863,6 +887,26 @@
         return true;
     }
 
+    /**
+     * Clear the overlay when a call ends.
+     *
+     * Deliberately NOT stop(): the setting stays on, so the next call's audio
+     * taps (voice.js calls attach() per participant) resume captions without the
+     * user having to toggle them again. What must not survive the call is the
+     * screen: the panel, the lines and the decrypted audio kept for benchmarks.
+     */
+    function hide() {
+        detachAll();
+        detachSelf();
+        var el = document.getElementById('captions-panel');
+        if (el) el.classList.remove('captions-open');
+        _lines = [];
+        _detectedLanguage = '';
+        _lastWindow = null;
+        Object.keys(_speakers).forEach(function (uid) { delete _speakers[uid]; });
+        renderLines();
+    }
+
     function stop() {
         _running = false;
         detachAll();
@@ -885,6 +929,7 @@
     window.__captions = {
         start: start,
         stop: stop,
+        hide: hide,
         isRunning: function () { return _running; },
         attach: attach,
         detach: detach,
@@ -945,6 +990,15 @@
         benchResult: function () { return _bench; },
         benchRunning: function () { return _benchRunning; },
         speakers: function () { return Object.keys(_speakers); },
+        // How many samples are still queued for a speaker. A final commit must
+        // drop the audio it just showed, or the next window re-emits it.
+        _windowSamples: function (uid) {
+            var s = _speakers[uid];
+            if (!s) return 0;
+            var total = 0;
+            for (var i = 0; i < s.buf.length; i++) total += s.buf[i].length;
+            return total;
+        },
         // Test hook: push PCM through the exact path a real participant's tap
         // uses (energy gate -> window -> worker -> labelled line) without needing
         // a live call. Used by tests/captions-local.spec.ts.
@@ -953,7 +1007,7 @@
             if (!s) {
                 s = {
                     uid: uid, name: name || uid, stream: null, windows: 0, inflight: false, pending: null,
-                    buf: [], sinceDecode: 0, voiced: false, silence: 0, committed: '', commitPending: false,
+                    buf: [], sinceDecode: 0, voiced: false, silence: 0, committed: '', commitPending: false, commitAt: 0,
                 };
                 _speakers[uid] = s;
             }

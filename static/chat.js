@@ -4037,9 +4037,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // everything else, so the mini window never opens a second session.
     if (IS_MINI_WINDOW) { bootMiniWindow(); return; }
 
-    // 5.6: a locked vault is not a missing session — see showVaultLockScreen().
-    if (window._secLocked) { showVaultLockScreen(); return; }
-
     checkTokenExpiry();
 
     let t = token();
@@ -4906,58 +4903,6 @@ document.addEventListener('DOMContentLoaded', () => {
             return '';
         }
     }
-
-    // Box app only: Settings → Display → Hardware Acceleration. The shell owns
-    // the value (it is a WebView launch flag applied when the window is built),
-    // so the page asks for it over the event channel and mirrors it into
-    // localStorage for the toggle. Turning it off cannot re-create a running
-    // WebView, so it applies on the next launch — the hint says so.
-    (function initHardwareAcceleration() {
-        const group = document.getElementById('hardware-acceleration-group');
-        const toggle = document.getElementById('hardware-acceleration-toggle');
-        const tauri = window.__TAURI__;
-        // Desktop box only: Android has no `--disable-gpu` flag to set and a
-        // plain browser has no shell to persist the choice in.
-        if (!group || !toggle || !tauri || !tauri.core || !tauri.core.invoke) return;
-        if (/Android/i.test(navigator.userAgent || '')) return;
-
-        const KEY = 'hardware_acceleration';
-        group.style.display = '';
-
-        function emit(event, payload) {
-            const sent = (tauri.event && tauri.event.emit)
-                ? tauri.event.emit(event, payload)
-                : tauri.core.invoke('plugin:event|emit', { event: event, payload: payload });
-            return Promise.resolve(sent).catch(function (e) {
-                console.warn('[box] ' + event + ' failed:', e);
-            });
-        }
-
-        function paint(enabled) {
-            toggle.checked = !!enabled;
-            try { localStorage.setItem(KEY, enabled ? '1' : '0'); } catch (_) {}
-        }
-
-        // Show what this device last saw, then reconcile with what the shell
-        // will actually do at the next launch.
-        let stored = true;
-        try { stored = localStorage.getItem(KEY) !== '0'; } catch (_) {}
-        paint(stored);
-
-        if (tauri.event && tauri.event.listen) {
-            tauri.event.listen('box:hardware-acceleration', function (event) {
-                if (event && event.payload && typeof event.payload.enabled === 'boolean') {
-                    paint(event.payload.enabled);
-                }
-            });
-        }
-        emit('box:get-hardware-acceleration');
-
-        toggle.addEventListener('change', function () {
-            paint(toggle.checked);
-            emit('box:set-hardware-acceleration', { enabled: toggle.checked });
-        });
-    })();
 
     // Prime `Notification.permission` inside the box — through the *shim's own*
     // API, which is the whole point.
@@ -8493,158 +8438,6 @@ document.addEventListener('DOMContentLoaded', () => {
     window.__exportPlainBytes = async function () {
         var payload = await _exportPayload();
         return { text: exportPlainText(payload), filename: 'e2e-chat-export.json' };
-    };
-
-    // ── 5.6 (option): "ask for my password after a restart" ─────────────────
-    // The vault always seals the storage key under the password; this setting
-    // only decides whether the device ALSO keeps a copy of that key so a cold
-    // start can open without asking (see VAULT_ASK_KEY in secure-storage.js).
-    // Turning it off is a deliberate reduction in at-rest protection, so it is
-    // confirmed out loud, and turning it back on deletes the key copy
-    // immediately — the vault blob is never touched either way.
-    var _vaultToggle = document.getElementById('vault-ask-password-toggle');
-    var _vaultStatusLine = document.getElementById('vault-prompt-status');
-
-    function refreshVaultPromptUi() {
-        if (typeof window._secVaultStatus !== 'function') return;
-        var st = window._secVaultStatus();
-        if (!st) return;
-        var asks = st.asksPassword !== false;
-        if (_vaultToggle) {
-            _vaultToggle.checked = asks;
-            // Meaningless without a vault — nothing to unlock — so the switch
-            // says so instead of pretending to do something.
-            _vaultToggle.disabled = !st.vault;
-        }
-        if (_vaultStatusLine) {
-            _vaultStatusLine.textContent = !st.vault
-                ? 'This device has no key vault yet — it is created when you sign in.'
-                : (asks
-                    ? 'On — your password is required after a restart, and no readable copy of the key is kept on this device.'
-                    : 'Off — this device keeps the storage key, so a restart opens without your password.');
-            _vaultStatusLine.style.color = (st.vault && !asks) ? 'var(--warning,#f0b232)' : '';
-        }
-    }
-    window.__vaultPrompt = { refresh: refreshVaultPromptUi };
-
-    // ── The password gate on that setting ────────────────────────────────
-    // Flipping the switch is not a flag write: the password is typed into a
-    // modal, checked against THIS device's vault, and everything stored on the
-    // device is then re-encrypted with the key that password releases
-    // (secure-storage.js `_secVaultRequirePassword` / `_secVaultDropRequirement`).
-    // Turning it on takes the key off the device; turning it off keeps that
-    // same key. A wrong password leaves the setting, the key and every stored
-    // value exactly as they were.
-    var _vaultModal = document.getElementById('vault-pw-modal');
-    var _vaultPending = null;      // 'on' | 'off' — what the switch asked for
-
-    function vaultPwError(msg) {
-        var el = document.getElementById('vault-pw-error');
-        if (!el) return;
-        el.textContent = msg || '';
-        el.style.display = msg ? '' : 'none';
-    }
-
-    function openVaultPwModal(direction) {
-        if (!_vaultModal) return false;
-        _vaultPending = direction;
-        var title = document.getElementById('vault-pw-title');
-        var hint = document.getElementById('vault-pw-hint');
-        if (title) title.textContent = direction === 'on' ? 'Require your password after a restart' : 'Open without asking for your password';
-        if (hint) {
-            hint.textContent = direction === 'on'
-                ? 'Your password is checked against this device\u2019s key vault, everything stored here is re-encrypted with the key it releases, and the copy of that key this device keeps is deleted. After this, a new tab or a restart will ask for your password.'
-                : 'Your password is checked against this device\u2019s key vault, everything stored here is re-encrypted with the key it releases, and this device then keeps that key so a restart can open without asking. Anyone who can read this device\u2019s storage will be able to decrypt your stored session without your password.';
-        }
-        var input = document.getElementById('vault-pw-input');
-        if (input) input.value = '';
-        vaultPwError('');
-        _vaultModal.style.display = 'flex';
-        if (input) { try { input.focus(); } catch (_) {} }
-        return true;
-    }
-
-    function closeVaultPwModal() {
-        _vaultPending = null;
-        if (_vaultModal) _vaultModal.style.display = 'none';
-        var input = document.getElementById('vault-pw-input');
-        if (input) input.value = '';
-        vaultPwError('');
-        refreshVaultPromptUi();
-    }
-
-    async function confirmVaultPw() {
-        var input = document.getElementById('vault-pw-input');
-        var btn = document.getElementById('vault-pw-confirm-btn');
-        var pw = input ? input.value : '';
-        if (!pw) { vaultPwError('Enter your password.'); return; }
-        var fn = _vaultPending === 'on' ? window._secVaultRequirePassword : window._secVaultDropRequirement;
-        if (typeof fn !== 'function') { vaultPwError('The vault is not available on this device.'); return; }
-        var label = btn ? btn.innerHTML : '';
-        if (btn) { btn.disabled = true; btn.textContent = 'Checking\u2026'; }
-        vaultPwError('');
-        var res = null;
-        try { res = await fn(pw); } catch (_) { res = null; }
-        if (btn) { btn.disabled = false; btn.innerHTML = label; }
-        if (!res || !res.ok) {
-            vaultPwError(res && res.reason === 'wrong-password'
-                ? 'That password does not open this device\u2019s key vault. Nothing has changed.'
-                : 'Could not change the vault setting on this device. Nothing has changed.');
-            if (input) input.value = '';
-            return;
-        }
-        var wasOn = _vaultPending === 'on';
-        closeVaultPwModal();
-        if (typeof showToast === 'function') {
-            showToast(wasOn
-                ? 'Your password is required after a restart, and this device no longer keeps the key.'
-                : 'This device keeps the key and will open without asking for your password.');
-        }
-    }
-
-    if (_vaultToggle) {
-        refreshVaultPromptUi();
-        _vaultToggle.addEventListener('change', function () {
-            var want = this.checked;
-            if (!openVaultPwModal(want ? 'on' : 'off')) {
-                this.checked = !want;
-                refreshVaultPromptUi();
-            }
-        });
-    }
-    var _vaultPwCancel = document.getElementById('vault-pw-cancel-btn');
-    if (_vaultPwCancel) _vaultPwCancel.addEventListener('click', closeVaultPwModal);
-    var _vaultPwConfirm = document.getElementById('vault-pw-confirm-btn');
-    if (_vaultPwConfirm) _vaultPwConfirm.addEventListener('click', confirmVaultPw);
-    var _vaultPwToggleVis = document.getElementById('toggle-vault-pw');
-    if (_vaultPwToggleVis) {
-        _vaultPwToggleVis.addEventListener('click', function () {
-            var inp = document.getElementById('vault-pw-input');
-            if (!inp) return;
-            var visible = inp.type === 'text';
-            inp.type = visible ? 'password' : 'text';
-            this.innerHTML = visible ? icon('eye') : icon('eye-off');
-            this.classList.toggle('active', !visible);
-        });
-    }
-    var _vaultPwInput = document.getElementById('vault-pw-input');
-    if (_vaultPwInput) {
-        _vaultPwInput.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') { e.preventDefault(); confirmVaultPw(); }
-        });
-    }
-    if (_vaultModal) {
-        _vaultModal.addEventListener('click', function (e) {
-            if (e.target === _vaultModal) closeVaultPwModal();
-        });
-    }
-    // Test hook: drive the same modal the user sees.
-    window.__vaultPromptModal = {
-        open: openVaultPwModal,
-        confirm: confirmVaultPw,
-        close: closeVaultPwModal,
-        isOpen: function () { return !!_vaultModal && _vaultModal.style.display !== 'none'; },
-        pending: function () { return _vaultPending; },
     };
 
     // ── 5.1 (removed): fingerprint unlock ───────────────────────────────
@@ -14664,7 +14457,7 @@ function connectWebSocket(t) {
         }
         const data = JSON.parse(event.data);
 
-        // Voice calls / voice channels — handled by VoiceManager. Take-the-wheel
+        // Voice calls / voice channels — handled by VoiceManager.
         // is not here at all: it never touches the socket, only the peer data
         // channel the voice manager owns.
         if (window.VoiceManager && data.type && (
@@ -21887,16 +21680,16 @@ function renderDmSidebar() {
         var _ringingUs = _inc && !_inc.waiting && _inc.dmChannelId === c.dm_channel_id;
         var callBadge = '';
         if (_callState === 'calling' || _ringingUs) {
-            callBadge = '<span class="dm-calling-dot" title="Calling…">&#128222;</span>';
+            callBadge = '<span class="dm-calling-dot" title="Calling…"><svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#icon-phone"/></svg></span>';
         } else if (_callState === 'waiting') {
-            callBadge = '<span class="dm-waiting-dot" title="In a call — waiting for the other person">&#128222;</span>';
+            callBadge = '<span class="dm-waiting-dot" title="In a call — waiting for the other person"><svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#icon-phone"/></svg></span>';
         } else if (_callState === 'connected') {
             callBadge = '<span class="dm-connected-dot" title="In call">&#127908;</span>';
         } else if (_wc) {
             var _waitingForUs = _wc.waitingUserId && user && _wc.waitingUserId !== user.id;
             callBadge = _waitingForUs
-                ? '<span class="dm-for-us-dot" title="Waiting for you to join the call">&#128222;</span>'
-                : '<span class="dm-waiting-dot" title="In a call — waiting for the other person">&#128222;</span>';
+                ? '<span class="dm-for-us-dot" title="Waiting for you to join the call"><svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#icon-phone"/></svg></span>'
+                : '<span class="dm-waiting-dot" title="In a call — waiting for the other person"><svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#icon-phone"/></svg></span>';
         }
         html += '<div class="channel-item dm-item" data-dm-id="' + c.dm_channel_id + '" data-user-id="' + escapeAttr(c.other_user_id) + '" data-username="' + escapeAttr(c.other_username) + '">' +
             // data-profile-pic-load only when the URL isn't cached yet — an

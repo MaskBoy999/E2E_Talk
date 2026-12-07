@@ -98,10 +98,11 @@ test.describe('voice camera + screen share (side-by-side tiles, fullscreen wirin
             headers: { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'application/json' },
             data: { invite_code_token: codeToken(code)},
         });
-        await page2.request.post(`${BASE}/api/invites/join`, {
+        const joined = await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },
-            data: { code },
+            data: { code_token: codeToken(code) },
         });
+        expect(joined.ok(), 'the second member joins the server').toBeTruthy();
 
         // both join the voice channel
         await page.click(`.server-icon[data-id="${srv.serverId}"]`);
@@ -192,6 +193,16 @@ test.describe('voice camera + screen share (side-by-side tiles, fullscreen wirin
         await page2.evaluate(() => {
             Element.prototype.requestFullscreen = (window as any).__origFs;
         });
+        // The stub never entered native fullscreen, so the app's fixed overlay is
+        // still up (by design: a refused request keeps the picture). Leave it the
+        // way a user does — click the tile inside the overlay — before touching
+        // the panel behind it.
+        await page2.click(`.voice-fs-wrap video[data-kind="camera"]`);
+        await page2.waitForTimeout(500);
+        expect(
+            await page2.evaluate(() => document.querySelectorAll('.voice-fs-wrap').length),
+            'a tile click leaves the fullscreen overlay'
+        ).toBe(0);
 
         // ---- Bug: turning OFF the screen share while camera is still ON must
         // keep the camera tile full-width (no stuck pip layout) ----

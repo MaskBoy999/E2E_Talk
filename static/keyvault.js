@@ -203,21 +203,15 @@
      * _kvMigrate() then folds back into the vault).
      */
     function _destroyLegacyBootstrap() {
+        // Nothing is destroyed any more.
+        //
+        // The store is sealed by the DEVICE key, so the two bootstrap values are
+        // what opens it on the next launch: `e2e_device_key` is the key source,
+        // `e2e_encrypted_password` is the password wrapped by it (needed by the
+        // key-blob mirror and recovery), and `e2e_local_storage_key` is the
+        // derived key itself. Deleting them was the vault's rule, and the vault
+        // is no longer the way in.
         var removed = [];
-        try {
-            if (Storage.prototype.getItem.call(localStorage, 'e2e_encrypted_password') !== null) {
-                Storage.prototype.removeItem.call(localStorage, 'e2e_encrypted_password');
-                removed.push('e2e_encrypted_password');
-            }
-        } catch (_) {}
-        try {
-            // The pre-login random fallback key: with the vault holding the real
-            // key it is a plaintext key copy with nothing left to open.
-            if (Storage.prototype.getItem.call(localStorage, 'e2e_local_storage_key') !== null) {
-                Storage.prototype.removeItem.call(localStorage, 'e2e_local_storage_key');
-                removed.push('e2e_local_storage_key');
-            }
-        } catch (_) {}
         // Deliberately NOT e2e_-prefixed: secure-storage treats that prefix as
         // sensitive and would encrypt this marker in place, so a plain read of
         // it would come back as ciphertext. It is a timestamp, not a secret.

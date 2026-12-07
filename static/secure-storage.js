@@ -220,29 +220,35 @@
     }
 
     /**
-     * HKDF-like key derivation: derive a storage key from the user's password.
+     * Derive the local-storage key from THIS DEVICE's key.
      *
-     * Uses _mixHash in a chain to simulate HKDF extract-then-expand:
-     *   1. Extract: prk = mixHash( password + context_salt )
-     *   2. Expand:  key = mixHash( prk + info_tag )
+     * The old chain used the account password so the same key appeared on every
+     * device. That bought nothing: the password was also stored on the device,
+     * wrapped by this very key, so file access alone recovered both. The store
+     * is now sealed by the device key, which is what "encrypted at rest on this
+     * machine" can honestly mean — there is no second secret to ask for.
      *
-     * Same password + same salt → same key on every device.
-     * Salt is a fixed domain-separation string (not secret — prevents
-     * the same key from being used for other purposes).
+     * Same chain shape as before (extract, then expand with a domain tag) so the
+     * key is a full 32 bytes and is never the device key itself.
      */
-    function _deriveKeyFromPassword(password) {
-        var pwdBytes = new TextEncoder().encode(password);
-        var salt = new TextEncoder().encode('e2e-local-storage-v1');
-        // Combine password + salt
-        var combined = new Uint8Array(pwdBytes.length + salt.length);
-        combined.set(pwdBytes);
-        combined.set(salt, pwdBytes.length);
-        _secureZero(pwdBytes);
-        // Extract: deterministic 32-byte PRK
+    function _deriveKeyFromDevice() {
+        try {
+            var devKey = _realOrigGet.call(localStorage, 'e2e_device_key');
+            if (!devKey) return null;
+            return _deriveFromDeviceKey(devKey);
+        } catch (_) { return null; }
+    }
+
+    function _deriveFromDeviceKey(devKey) {
+        var salt = new TextEncoder().encode('e2e-local-storage-device-v1');
+        var dkBytes = new TextEncoder().encode(String(devKey));
+        var combined = new Uint8Array(salt.length + dkBytes.length);
+        combined.set(salt);
+        combined.set(dkBytes, salt.length);
+        _secureZero(dkBytes);
         var prk = _mixHash(combined);
         _secureZero(combined);
-        // Expand with info tag for domain separation
-        var info = new TextEncoder().encode('lokey');
+        var info = new TextEncoder().encode('lokey-device');
         var expandInput = new Uint8Array(prk.length + info.length);
         expandInput.set(prk);
         expandInput.set(info, prk.length);
@@ -262,50 +268,14 @@
      * Returns the key if successful, or null if the required keys are
      * not available (pre-login state, fresh browser, etc.).
      */
+    /**
+     * The key this device's store is sealed with. Kept under the old name so
+     * every boot path reaches it, but no password (and no E2ECrypto readiness)
+     * is involved: the device key is plain text in localStorage and the chain
+     * is synchronous, so a cold start always opens.
+     */
     function _tryDeriveFromEncryptedPassword() {
-        try {
-            // Use _realOrigGet (saved before any interception) to avoid interception issues
-            var encPw = _realOrigGet.call(localStorage, 'e2e_encrypted_password');
-            var devKeyStr = _realOrigGet.call(localStorage, 'e2e_device_key');
-            if (!encPw || !devKeyStr) return null;
-
-            // The interceptor may have stored the password encrypted with the
-            // current (random/bootstrap) key — e.g. right after a fresh login,
-            // before _secReKey migrated the storage key to the password-derived
-            // key. Decrypt it with that current key FIRST so the derivation can
-            // proceed; otherwise split(':') fails on the '~'-prefixed ciphertext
-            // and the migration never happens, leaving every later read to flip
-            // to a password-derived key that the other values were never
-            // encrypted under (identity keys become silently unreadable).
-            if (encPw.charAt(0) === MAGIC) {
-                try {
-                    var cur = _currentKeyRaw();
-                    var decrypted = cur ? _decryptWithKey(encPw.substring(1), cur) : null;
-                    if (decrypted !== null) encPw = decrypted;
-                } catch (_) {}
-            }
-
-            // Parse the encrypted password: format is nonce:ciphertext
-            var parts = encPw.split(':');
-            if (parts.length !== 2) return null;
-            if (parts[0].length < 10 || parts[1].length < 10) return null;
-
-            // We need the E2ECrypto module to decrypt. If it's not loaded yet
-            // (secure-storage runs before crypto.js), we can't derive.
-            if (typeof E2ECrypto === 'undefined' || !E2ECrypto.decodeEncryptedFileKey) return null;
-
-            // Decrypt the password using the device key
-            var devKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(devKeyStr));
-            var password = E2ECrypto.decodeEncryptedFileKey(encPw, devKeyBytes);
-            _secureZero(devKeyBytes);
-            if (!password) return null;
-
-            // Derive storage key from the actual password
-            var key = _deriveKeyFromPassword(password);
-            return key;
-        } catch (_) {
-            return null;
-        }
+        return _deriveKeyFromDevice();
     }
 
     function _bytesToBase64(bytes) {
@@ -512,11 +482,8 @@
      * every cold start.
      */
     function _hasPasswordBootstrap() {
-        try {
-            var encPw = _realOrigGet.call(localStorage, 'e2e_encrypted_password');
-            var devKey = _realOrigGet.call(localStorage, 'e2e_device_key');
-            return !!(encPw && devKey);
-        } catch (_) { return false; }
+        try { return !!_realOrigGet.call(localStorage, 'e2e_device_key'); }
+        catch (_) { return false; }
     }
 
     /**
@@ -531,8 +498,9 @@
 
     /** Does this device require the password after a restart? (Default: yes.) */
     function _vaultAsksPassword() {
-        try { return _realOrigGet.call(localStorage, VAULT_ASK_KEY) !== '0'; }
-        catch (_) { return true; }
+        // There is no password gate any more: the device key releases the store
+        // and a restart opens straight into the app.
+        return false;
     }
 
     /**
@@ -547,14 +515,12 @@
      */
     function _settleLocalKeyCopy() {
         if (!_key || _key.length !== 32) return false;
-        if (!_vaultAsksPassword()) {
-            try {
-                _realOrigSet.call(localStorage, LOCAL_KEY_NAME, _bytesToBase64(_key));
-                return true;
-            } catch (_) { return false; }
-        }
-        try { _realOrigRemove.call(localStorage, LOCAL_KEY_NAME); } catch (_) {}
-        return true;
+        // Always keep it: this is the key the device key releases, so the next
+        // cold start can open without asking for anything.
+        try {
+            _realOrigSet.call(localStorage, LOCAL_KEY_NAME, _bytesToBase64(_key));
+            return true;
+        } catch (_) { return false; }
     }
 
     window._secVaultAsksPassword = _vaultAsksPassword;
@@ -654,12 +620,8 @@
                     }
                 }
             } catch (_) {}
-            // 5.6: a vault with no derivable bootstrap means the key is sealed
-            // behind the password. Say so, and hand back nothing: a random key
-            // here would orphan every stored value, and "no key" must never be
-            // read as "no session" (that path runs the login page's wipe). The
-            // page shows the lock screen instead.
-            if (_vaultPresent()) window._secLocked = true;
+            // No device key and no key copy: this is the pre-login state. The
+            // caller falls through to the random bootstrap path below.
             return null;
         }
 

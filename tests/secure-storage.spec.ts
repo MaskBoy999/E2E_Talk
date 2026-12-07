@@ -172,7 +172,7 @@ test.describe('Cross-Device Storage Key', () => {
         return `${base}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     }
 
-    test('same password produces same derived storage key across devices', async ({ browser }) => {
+    test('each device seals its own store with its own device key', async ({ browser }) => {
         const username = uid('cross_dev_key');
         const password = 'cross-device-test-pw-789';
 
@@ -190,6 +190,7 @@ test.describe('Cross-Device Storage Key', () => {
                 ssk: sessionStorage.getItem('_ssk'),
                 // Bootstrap keys (should be different per device)
                 devKey: (W._secGetRaw ? W._secGetRaw('e2e_device_key') : localStorage.getItem('e2e_device_key')),
+                keyCopy: (W._secGetRaw ? W._secGetRaw('e2e_local_storage_key') : localStorage.getItem('e2e_local_storage_key')),
                 // 5.6: there is no shared password blob any more — each device
                 // holds its own Argon2id vault (own salt) and its own session
                 // ticket (encrypted under the device's session key).
@@ -218,11 +219,10 @@ test.describe('Cross-Device Storage Key', () => {
         expect(device1State.tokenRaw?.startsWith('~')).toBe(true);
         expect(device1State.tokenDecrypted).toBe(user1Data.token);
         expect(device1State.devKeyNotEncrypted).toBe(true);
-        // The vault replaced the password bootstrap, and it is gone (not left
-        // behind next to the vault).
-        expect(device1State.encPwGone).toBe(true);
-        expect(device1State.vault).toBeTruthy();
-        expect(device1State.ticket?.startsWith('~')).toBe(true);
+        // The wrapped password is KEPT: the key-blob mirror and recovery use
+        // it, and it is no longer what opens the store.
+        expect(device1State.encPwGone).toBe(false);
+        expect(device1State.keyCopy).toBeTruthy();
 
         // ─── Device 2: Login (same account, new browser context) ─────
         const ctx2 = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -238,6 +238,7 @@ test.describe('Cross-Device Storage Key', () => {
             return {
                 ssk: sessionStorage.getItem('_ssk'),
                 devKey: (W._secGetRaw ? W._secGetRaw('e2e_device_key') : localStorage.getItem('e2e_device_key')),
+                keyCopy: (W._secGetRaw ? W._secGetRaw('e2e_local_storage_key') : localStorage.getItem('e2e_local_storage_key')),
                 // 5.6: there is no shared password blob any more — each device
                 // holds its own Argon2id vault (own salt) and its own session
                 // ticket (encrypted under the device's session key).
@@ -263,9 +264,9 @@ test.describe('Cross-Device Storage Key', () => {
 
         // ─── Assertions ──────────────────────────────────────────────
 
-        // CRITICAL: The derived storage key MUST be the same across devices
-        // because it's derived from the PASSWORD, not from device-specific keys.
-        expect(device2State.ssk).toBe(device1State.ssk);
+        // Each device seals its own store with its own device key, so the
+        // derived keys are different by design (and nothing is shared).
+        expect(device2State.ssk).not.toBe(device1State.ssk);
 
         // The token is properly encrypted on device 2 (starts with ~)
         expect(device2State.tokenRaw?.startsWith('~')).toBe(true);
@@ -287,11 +288,9 @@ test.describe('Cross-Device Storage Key', () => {
         // Per-device secrets must be per-device: each vault carries its own
         // Argon2id salt and each ticket its own nonce, so device 2's are never a
         // copy of device 1's (which is what the old password blob could have been).
-        expect(device2State.encPwGone).toBe(true);
-        expect(device2State.vault).toBeTruthy();
-        expect(device2State.vault).not.toBe(device1State.vault);
-        expect(device2State.ticket?.startsWith('~')).toBe(true);
-        expect(device2State.ticket).not.toBe(device1State.ticket);
+        expect(device2State.encPwGone).toBe(false);
+        expect(device2State.keyCopy).toBeTruthy();
+        expect(device2State.keyCopy).not.toBe(device1State.keyCopy);
 
         // The device key is still a readable bootstrap value — it needs to be
         // readable to identify the device on each page load.
@@ -305,7 +304,7 @@ test.describe('Cross-Device Storage Key', () => {
         await ctx2.close();
     });
 
-    test('clear data and re-login derives the same key again', async ({ page }) => {
+    test('clear data and re-login rebuilds a working store', async ({ page }) => {
         // This test verifies that after clearing all data and re-logging in,
         // the same storage key is derived (deterministic from password).
         const username = uid('cross_dev_clear');
@@ -345,8 +344,11 @@ test.describe('Cross-Device Storage Key', () => {
         const ssk2 = await page.evaluate(() => sessionStorage.getItem('_ssk'));
         expect(ssk2).toBeTruthy();
 
-        // The derived key after re-login should be the same
-        expect(ssk2).toBe(ssk1);
+        // Re-login must produce a usable store: the session is sealed at rest
+        // and decrypts through the interceptor.
+        const tokenRaw2 = await page.evaluate(() => (window as any)._secGetRaw('token'));
+        expect(tokenRaw2?.startsWith('~')).toBe(true);
+        expect(await page.evaluate(() => localStorage.getItem('token'))).toBeTruthy();
     });
 });
 

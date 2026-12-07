@@ -100,7 +100,7 @@ test.describe('DM call panel layout (visual)', () => {
         });
         await page2.request.post(`${BASE}/api/invites/join`, {
             headers: { Authorization: `Bearer ${u2.token}`, 'Content-Type': 'application/json' },
-            data: { code },
+            data: { code_token: codeToken(code) },
         });
 
         // Open DM and start call on page1

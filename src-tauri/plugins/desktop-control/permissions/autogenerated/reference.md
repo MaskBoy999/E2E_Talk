@@ -1,15 +1,10 @@
 ## Default Permission
 
-Take the wheel: let the friend the owner granted control drive this machine's
-real pointer, wheel and keyboard. Arming is local-only and returns a per-session
-token; injection is refused without it and stops on silence, disarm or exit.
+Native screen capture for a desktop whose webview has no ScreenCast portal:
+list what can be shared, start feeding frames to a channel, and stop again.
 
 #### This default permission set includes the following:
 
-- `allow-displays`
-- `allow-arm`
-- `allow-inject`
-- `allow-disarm`
 - `allow-sources`
 - `allow-startScreenCapture`
 - `allow-stopScreenCapture`

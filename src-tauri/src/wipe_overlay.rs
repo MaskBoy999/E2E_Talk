@@ -157,10 +157,11 @@ fn open(app: &tauri::AppHandle) {
         .on_navigation(|url| {
             super::is_app_page(url) || !matches!(url.scheme(), "http" | "https")
         });
-    // Same browser arguments as the main window: hardware-acceleration choice,
-    // and the opt-in remote debugging port (`E2E_BOX_DEBUG_PORT`) that the box
-    // tests attach to — without it the overlay is invisible to them.
-    if let Some(args) = super::webview_browser_args(super::gpu_disabled(app)) {
+    // Same browser arguments as the main window: the engine is always allowed
+    // to use the hardware, and the opt-in remote debugging port
+    // (`E2E_BOX_DEBUG_PORT`) that the box tests attach to — without it the
+    // overlay is invisible to them.
+    if let Some(args) = super::webview_browser_args() {
         builder = builder.additional_browser_args(&args);
     }
     match builder.build() {

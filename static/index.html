@@ -870,15 +870,6 @@
                     </select>
                     <p class="settings-hint">How long to keep a finger still on a server, folder, channel, category, DM or role before its right-click menu opens. Moving further than the Touch Drag distance inside that window starts a drag instead, so holding is the touch equivalent of a right-click.</p>
                 </div>
-                <div class="settings-group u-ea646701" id="hardware-acceleration-group" style="display:none">
-                    <h4>Hardware Acceleration</h4>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="hardware-acceleration-toggle">
-                        <span class="toggle-slider"></span>
-                        <span class="toggle-label">Use GPU acceleration</span>
-                    </label>
-                    <p class="settings-hint">On by default. Turn it off if the window flickers, shows blank or black areas, or crashes on this machine — the app then renders with the CPU instead. This is a launch setting, so it applies the next time you open E2E Chat. Desktop app only.</p>
-                </div>
                 <div class="settings-group u-ea646701" >
                     <h4>Streamer Mode</h4>
                     <label class="settings-toggle">
@@ -1086,18 +1077,6 @@
                         <button class="btn-reauth-confirm u-e78c7fe9" id="change-pw-confirm-btn" >Change Password</button>
                     </div>
                     <p class="u-8a0e5147" id="change-pw-status" ></p>
-                </div>
-                <div class="settings-group" id="vault-prompt-group">
-                    <h4>Key Vault</h4>
-                    <p class="settings-hint">Your storage key — the one that decrypts everything this app keeps on this device — is sealed with your password (Argon2id). This setting decides whether the app asks for that password again after a restart.</p>
-                    <label class="settings-toggle u-8a77e5a3" >
-                        <input type="checkbox" id="vault-ask-password-toggle">
-                        <span class="toggle-slider"></span>
-                        <span class="toggle-label">Ask for my password after a restart</span>
-                    </label>
-                    <p class="settings-hint u-eed0f8fb" id="vault-prompt-status" >Checking&hellip;</p>
-                    <p class="settings-hint">Changing this asks for your password first, and it is checked against the vault: everything this app has stored on this device is then encrypted with the key that password releases, so the setting cannot be flipped without it.</p>
-                    <p class="settings-hint">On (recommended): a new tab or a restarted app shows <b>Unlock your key vault</b> and nothing is readable from this device's storage until your password is typed. Off: the app keeps that same key on this device, so a restart opens straight into the app — convenient, but anyone who can read this browser profile or app storage (a local attacker, another app on a rooted phone, a device backup) can decrypt your stored session <b>without</b> your password. Your messages are still end-to-end encrypted in transit and the server still sees only ciphertext, and the vault blob is kept either way, so you can turn this back on at any time.</p>
                 </div>
                 <div class="settings-group">
                     <h4>Two-Factor Authentication (2FA)</h4>
@@ -2524,14 +2503,6 @@
                 <span class="dm-mini-bar-name" id="dm-mini-bar-name">In call</span>
             </button>
             <button class="voice-bar-btn" id="dm-mini-bar-goto" title="Go to conversation"><svg class="ui-icon" width="16" height="16"><use href="#icon-menu"/></svg></button>
-        </div>
-        <!-- Take-the-wheel state, outside the DM call panel: the machine can be
-             armed while that panel is closed, and an armed machine always needs
-             a visible indicator and a Stop. -->
-        <div class="dm-mini-bar-tw" id="dm-mini-bar-tw" style="display:none">
-            <span class="tw-dot"></span>
-            <span class="tw-label" id="dm-mini-bar-tw-label"></span>
-            <button class="tw-btn danger" id="dm-mini-bar-tw-end">Stop</button>
         </div>
         <div class="dm-mini-bar-controls">
             <button class="voice-bar-btn" id="dm-mini-bar-mute" title="Mute"><svg class="ui-icon" width="16" height="16"><use href="#icon-mic"/></svg></button>

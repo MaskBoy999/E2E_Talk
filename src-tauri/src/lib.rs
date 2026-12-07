@@ -192,28 +192,6 @@ const PTT_SHORTCUT_EVENT: &str = "box:ptt-shortcut";
 const DEFAULT_PTT_SHORTCUT: &str = "Ctrl+Shift+Space";
 
 
-
-/// Settings → Display → Hardware Acceleration. The page raises
-/// [`SET_HW_ACCEL_EVENT`] with `{enabled}`; the shell persists it for the next
-/// launch (an already-running WebView cannot be switched to software
-/// rendering) and answers with [`HW_ACCEL_EVENT`]. [`GET_HW_ACCEL_EVENT`] asks
-/// for the persisted value so the toggle reflects what the shell will do, not
-/// only what this browser profile remembers. Events, not commands, for the same
-/// remote-origin reason as [`CHANGE_SERVER_EVENT`].
-#[cfg(desktop)]
-const SET_HW_ACCEL_EVENT: &str = "box:set-hardware-acceleration";
-#[cfg(desktop)]
-const GET_HW_ACCEL_EVENT: &str = "box:get-hardware-acceleration";
-#[cfg(desktop)]
-const HW_ACCEL_EVENT: &str = "box:hardware-acceleration";
-
-/// Payload of [`SET_HW_ACCEL_EVENT`] and [`HW_ACCEL_EVENT`].
-#[cfg(desktop)]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct HwAccelPayload {
-    enabled: bool,
-}
-
 /// Payload of [`PTT_EVENT`].
 #[cfg(desktop)]
 #[derive(Clone, serde::Serialize)]
@@ -708,23 +686,6 @@ mod tests {
         );
     }
 
-    /// The take-the-wheel kill switch is the owner's one local stop, and it
-    /// must not collide with push-to-talk: stopping remote control would key
-    /// the microphone if the two shared an accelerator.
-    #[cfg(desktop)]
-    #[test]
-    fn the_take_the_wheel_kill_switch_parses_and_is_not_push_to_talk() {
-        let stop = TW_STOP_SHORTCUT
-            .parse::<tauri_plugin_global_shortcut::Shortcut>()
-            .expect("the kill switch must be registerable");
-        assert_ne!(
-            stop,
-            DEFAULT_PTT_SHORTCUT
-                .parse::<tauri_plugin_global_shortcut::Shortcut>()
-                .unwrap()
-        );
-    }
-
     /// Regression guard for the "Save & Launch closes the app" bug.
     ///
     /// Mirrors save_config's TOFU re-check: it runs *on* tauri's async runtime
@@ -843,34 +804,25 @@ mod tests {
         }
     }
 
-    /// Settings → Display → Hardware Acceleration maps to the WebView launch
-    /// flags the way it claims: off adds `--disable-gpu` while keeping wry's
-    /// default feature list, and the debug port still composes with it.
+    /// The window always asks the engine to use the hardware: no
+    /// `--disable-gpu`, and the blocklist that would otherwise cap the page to
+    /// software rendering is bypassed. The debug port still composes with it.
     #[test]
-    fn hardware_acceleration_off_is_a_disable_gpu_flag() {
-        // Default-on with no debug port is "no override at all".
-        assert!(browser_args_string(None, false).is_none());
-
-        // Off always disables the GPU, and repeats wry's defaults — setting any
-        // args replaces wry's own, so dropping them would bring the Office/PDF
-        // overlay and SmartScreen back.
-        let off = browser_args_string(None, true).expect("off must produce args");
-        assert!(off.contains("--disable-gpu"), "{off}");
+    fn browser_args_always_allow_hardware_acceleration() {
+        let plain = browser_args_string(None);
+        assert!(!plain.contains("--disable-gpu"), "{plain}");
+        assert!(plain.contains("--ignore-gpu-blocklist"), "{plain}");
+        assert!(plain.contains("--enable-gpu-rasterization"), "{plain}");
         assert!(
-            off.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
-            "{off}"
+            plain.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
+            "{plain}"
         );
-        assert!(!off.contains("--remote-debugging-port"), "{off}");
+        assert!(!plain.contains("--remote-debugging-port"), "{plain}");
 
-        // On with a debug port is the debug-only string, and never disables GPU.
-        let debug = browser_args_string(Some("9333"), false).expect("debug port must produce args");
+        let debug = browser_args_string(Some("9333"));
         assert!(debug.contains("--remote-debugging-port=9333"), "{debug}");
+        assert!(debug.contains("--ignore-gpu-blocklist"), "{debug}");
         assert!(!debug.contains("--disable-gpu"), "{debug}");
-
-        // Both at once.
-        let both = browser_args_string(Some("9333"), true).expect("both must produce args");
-        assert!(both.contains("--remote-debugging-port=9333"), "{both}");
-        assert!(both.contains("--disable-gpu"), "{both}");
     }
 }
 
@@ -1077,7 +1029,7 @@ fn ensure_pin_blocking(app: &tauri::AppHandle, server_url: &str) -> bool {
 /// *replaces* them rather than appending — without them the Office/PDF overlay
 /// UI and SmartScreen would quietly come back and make a debug run behave
 /// differently from a normal one.
-fn webview_browser_args(disable_gpu: bool) -> Option<String> {
+fn webview_browser_args() -> Option<String> {
     // Only the debug port is not a plain flag, so read it first and hand the
     // pure builder a validated value.
     let debug_port = match std::env::var("E2E_BOX_DEBUG_PORT") {
@@ -1092,21 +1044,27 @@ fn webview_browser_args(disable_gpu: bool) -> Option<String> {
         }
         Err(_) => None,
     };
-    browser_args_string(debug_port.as_deref(), disable_gpu)
+    Some(browser_args_string(debug_port.as_deref()))
 }
 
 /// The pure half of [`webview_browser_args`], split out so the flag composition
 /// is unit-testable without touching the process environment.
 ///
-/// `--disable-features` is repeated wry's defaults rather than appended to them,
+/// `--disable-features` repeats wry's defaults rather than appending to them,
 /// because setting `additional_browser_args` *replaces* wry's args — without it
-/// the Office/PDF overlay UI and SmartScreen quietly come back. That is why the
-/// base string is emitted whenever any argument is returned at all.
-fn browser_args_string(debug_port: Option<&str>, disable_gpu: bool) -> Option<String> {
-    if debug_port.is_none() && !disable_gpu {
-        return None;
-    }
-    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+/// the Office/PDF overlay UI and SmartScreen quietly come back.
+///
+/// There is no software-rendering switch any more: the engine is always asked
+/// to use the hardware. `--ignore-gpu-blocklist` matters because the browser's
+/// own driver blocklist is what otherwise caps the page to the CPU on machines
+/// it does not recognise; `--enable-gpu-rasterization` lets compositing use it
+/// too. A window that renders wrongly is now a driver problem to fix, not a
+/// setting to hide behind.
+fn browser_args_string(debug_port: Option<&str>) -> String {
+    let mut args = String::from(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --ignore-gpu-blocklist --enable-gpu-rasterization",
+    );
     if let Some(port) = debug_port {
         // `--remote-allow-origins=*`: recent Chromium refuses a DevTools client
         // whose Origin is not allowlisted, which is how a CDP attach presents
@@ -1115,22 +1073,7 @@ fn browser_args_string(debug_port: Option<&str>, disable_gpu: bool) -> Option<St
             " --remote-debugging-port={port} --remote-allow-origins=*"
         ));
     }
-    if disable_gpu {
-        // WebView2/Chromium: render in software. The user-facing switch is
-        // Settings → Display → Hardware Acceleration.
-        args.push_str(" --disable-gpu");
-    }
-    Some(args)
-}
-
-/// Whether the persisted setting asks for software rendering. Read live so a
-/// change made in the running app is applied by the next window that is built.
-fn gpu_disabled(app: &tauri::AppHandle) -> bool {
-    app.state::<AppState>()
-        .cfg
-        .lock()
-        .map(|c| !c.hardware_acceleration)
-        .unwrap_or(false)
+    args
 }
 
 /// The main window's navigation allowlist: the window may only ever show the
@@ -1241,7 +1184,7 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
     {
         builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
     }
-    if let Some(args) = webview_browser_args(gpu_disabled(app)) {
+    if let Some(args) = webview_browser_args() {
         builder = builder.additional_browser_args(&args);
     }
     let window = builder.build().map_err(|e| e.to_string())?;
@@ -1325,7 +1268,7 @@ fn open_setup_in_main(app: &tauri::AppHandle) -> Result<(), String> {
     {
         builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
     }
-    if let Some(args) = webview_browser_args(gpu_disabled(app)) {
+    if let Some(args) = webview_browser_args() {
         builder = builder.additional_browser_args(&args);
     }
     builder.build().map_err(|e| e.to_string())?;
@@ -1354,7 +1297,7 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
                 .title("E2E Chat — Setup")
                 .inner_size(560.0, 660.0)
                 .resizable(false);
-        if let Some(args) = webview_browser_args(gpu_disabled(app)) {
+        if let Some(args) = webview_browser_args() {
             setup_builder = setup_builder.initialization_script(wipe_overlay::INIT_SCRIPT);
             setup_builder = setup_builder.additional_browser_args(&args);
         }
@@ -1695,34 +1638,6 @@ fn forget_connection(app: &tauri::AppHandle) {
 
 // ── Desktop tray ─────────────────────────────────────────────────────────
 
-/// Take the wheel's kill switch: an OS-wide chord, so the owner can end a
-/// session even while the remote pointer owns the mouse. Deliberately not
-/// tray-only — a tray menu needs the pointer the driver is holding.
-#[cfg(desktop)]
-const TW_STOP_SHORTCUT: &str = "Ctrl+Alt+Shift+Escape";
-
-#[cfg(desktop)]
-fn tw_stop_key() -> Option<tauri_plugin_global_shortcut::Shortcut> {
-    TW_STOP_SHORTCUT.parse().ok()
-}
-
-/// (Re-)register the kill switch. The page owns the push-to-talk accelerator
-/// and unregisters *all* shortcuts when it changes, so this runs again after
-/// that — otherwise a settings sync would quietly take away the owner's local
-/// stop while a session is live.
-#[cfg(desktop)]
-fn register_tw_stop(app: &tauri::AppHandle) {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    match tw_stop_key() {
-        Some(key) => {
-            if let Err(e) = app.global_shortcut().register(key) {
-                eprintln!("take the wheel: could not register {TW_STOP_SHORTCUT}: {e}");
-            }
-        }
-        None => eprintln!("take the wheel: {TW_STOP_SHORTCUT} is not a usable shortcut"),
-    }
-}
-
 #[cfg(desktop)]
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show E2E Chat", true, None::<&str>)?;
@@ -1730,18 +1645,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     // says the same thing, but a tooltip is easy to miss (and some shells do
     // not draw it at all), so the menu carries it too.
     let status = MenuItem::with_id(app, "status", "Not in a call", false, None::<&str>)?;
-    // Take the wheel's second kill switch. The global chord is the fast one;
-    // this is the one that still works where a key grab is unavailable (a
-    // Wayland session) and for an owner who does not remember the chord.
-    let stop_control =
-        MenuItem::with_id(app, "stop-control", "Stop remote control", true, None::<&str>)?;
     let change = MenuItem::with_id(app, "change", "Change Server Address…", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let separator2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&status, &separator, &show, &stop_control, &change, &separator2, &quit],
+        &[&status, &separator, &show, &change, &separator2, &quit],
     )?;
 
     // Hand the status line to the state listener (see TRAY_STATE_EVENT).
@@ -1769,11 +1679,6 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                             let _ = open_setup(app);
                         }
                     }
-                }
-            }
-            "stop-control" => {
-                if tauri_plugin_desktop_control::stop(app) {
-                    eprintln!("take the wheel stopped from the tray");
                 }
             }
             "change" => {
@@ -1898,18 +1803,9 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(
         tauri_plugin_global_shortcut::Builder::new()
-            .with_handler(|app, shortcut, event| {
+            .with_handler(|app, _shortcut, event| {
                 use tauri_plugin_global_shortcut::ShortcutState;
                 let down = event.state == ShortcutState::Pressed;
-                // Take the wheel's kill switch is not push-to-talk: it must never
-                // reach the page as one, or stopping remote control would key
-                // the microphone on the way out.
-                if tw_stop_key().is_some_and(|key| key == *shortcut) {
-                    if down && tauri_plugin_desktop_control::stop(app) {
-                        eprintln!("take the wheel stopped from {TW_STOP_SHORTCUT}");
-                    }
-                    return;
-                }
                 if let Err(e) = app.emit(PTT_EVENT, PttPayload { down }) {
                     eprintln!("{PTT_EVENT}: could not reach the page: {e}");
                 }
@@ -2076,46 +1972,6 @@ pub fn run() {
             }
             watch_page_alive(handle.clone());
 
-            // Hardware acceleration (Settings → Display). Desktop only: the flag
-            // is a WebView2/Chromium launch argument, and the page offers the
-            // switch only where that shell exists.
-            #[cfg(desktop)]
-            {
-                let for_set = handle.clone();
-                handle.listen(SET_HW_ACCEL_EVENT, move |event| {
-                    let enabled = serde_json::from_str::<HwAccelPayload>(event.payload())
-                        .map(|p| p.enabled)
-                        .unwrap_or(true);
-                    {
-                        let state = for_set.state::<AppState>();
-                        if let Ok(mut cfg) = state.cfg.lock() {
-                            cfg.hardware_acceleration = enabled;
-                            if let Err(e) = config::save(&for_set, &cfg) {
-                                eprintln!("{SET_HW_ACCEL_EVENT}: could not persist: {e}");
-                            }
-                        };
-                    }
-                    if let Err(e) = for_set.emit(HW_ACCEL_EVENT, HwAccelPayload { enabled }) {
-                        eprintln!("{HW_ACCEL_EVENT}: could not reach the page: {e}");
-                    }
-                });
-            }
-            #[cfg(desktop)]
-            {
-                let for_get = handle.clone();
-                handle.listen(GET_HW_ACCEL_EVENT, move |_| {
-                    let enabled = for_get
-                        .state::<AppState>()
-                        .cfg
-                        .lock()
-                        .map(|c| c.hardware_acceleration)
-                        .unwrap_or(true);
-                    if let Err(e) = for_get.emit(HW_ACCEL_EVENT, HwAccelPayload { enabled }) {
-                        eprintln!("{HW_ACCEL_EVENT}: could not reach the page: {e}");
-                    }
-                });
-            }
-
             // F3: the page's desktop-toast requests. Payload is the same shape
             // `showBrowserNotification` emits: {title, body, ttl}.
             #[cfg(desktop)]
@@ -2241,9 +2097,6 @@ pub fn run() {
                         serde_json::from_str::<PttShortcut>(event.payload()).unwrap_or_default();
                     let shortcuts = for_ptt.global_shortcut();
                     let _ = shortcuts.unregister_all();
-                    // ...which also dropped the take-the-wheel kill switch. It is
-                    // not the page's to unregister, so put it back.
-                    register_tw_stop(&for_ptt);
                     if !cfg.enabled {
                         return;
                     }
@@ -2267,8 +2120,6 @@ pub fn run() {
                 });
             }
 
-            #[cfg(desktop)]
-            register_tw_stop(&handle);
             #[cfg(desktop)]
             handle.manage(TrayUi::default());
             #[cfg(desktop)]
