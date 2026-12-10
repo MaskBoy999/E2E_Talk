@@ -700,7 +700,7 @@
         applyVoiceFullscreen();
         S.cameraFlash = false;
         var _ov = el('camera-flash-overlay');
-        if (_ov) _ov.style.display = 'none';
+        if (_ov) setDisplay(_ov, 'none');
         closeCamOptMenu();
     }
 
@@ -2113,7 +2113,7 @@
         // white overlay never carries over into the restarted stream.
         S.cameraFlash = false;
         var _stOv = el('camera-flash-overlay');
-        if (_stOv) _stOv.style.display = 'none';
+        if (_stOv) setDisplay(_stOv, 'none');
         // Capture at the configured SEND resolution (Settings → Voice → Video
         // Quality). Asking the encoder for less than the camera's native res is
         // the cheapest way to cut encode cost + bitrate — the mesh-friendly
@@ -3969,7 +3969,7 @@
             var el = document.createElement('audio');
             el.autoplay = true;
             el.muted = false;
-            el.style.display = 'none';
+            setDisplay(el, 'none');
             if (stream) el.srcObject = stream;
             el.play().catch(function () {});
             // DEBUG (one-sided audio): log starvation events on this element so
@@ -4130,7 +4130,7 @@
             var el2 = document.createElement('audio');
             el2.autoplay = true;
             el2.muted = false;
-            el2.style.display = 'none';
+            setDisplay(el2, 'none');
             if (stream) el2.srcObject = stream;
             el2.play().catch(function () {});
             document.body.appendChild(el2);
@@ -5578,7 +5578,7 @@
             // so hide the Decline button (it only stops the ringing, and the
             // ringing already stopped). It returns in showIncomingCall().
             var declineBtn = el('incoming-call-decline');
-            if (declineBtn) declineBtn.style.display = 'none';
+            if (declineBtn) setDisplay(declineBtn, 'none');
             // Persist the waiting marker: the CALLER is the one waiting for us.
             S.waitingCalls[data.dm_channel_id] = {
                 waitingUserId: data.caller_id,
@@ -6191,7 +6191,7 @@
     function closePipMenu() {
         var menu = overlayNode('voice-pip-menu');
         if (!menu) return;
-        menu.style.display = 'none';
+        setDisplay(menu, 'none');
         rehomeOverlays();
         if (menu._pipDocClick) {
             document.removeEventListener('click', menu._pipDocClick);
@@ -6224,7 +6224,7 @@
             var rows = menu.querySelectorAll('.voice-pip-user');
             for (var i = 0; i < rows.length; i++) {
                 var hay = (rows[i].getAttribute('data-search') || '').toLowerCase();
-                rows[i].style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+                setDisplay(rows[i], (!q || hay.indexOf(q) !== -1) ? '' : 'none');
             }
         });
         menu.appendChild(search);
@@ -6341,7 +6341,7 @@
         }
         // Show, then position near the button that opened it (clamped to the
         // viewport) — same placement logic as the camera options menu.
-        menu.style.display = 'flex';
+        setDisplay(menu, 'flex');
         menu.style.left = '0px';
         menu.style.top = '0px';
         var rect = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
@@ -6713,7 +6713,7 @@
             });
         } else {
             var ov = el('camera-flash-overlay');
-            if (ov) ov.style.display = S.cameraFlash ? 'flex' : 'none';
+            if (ov) setDisplay(ov, S.cameraFlash ? 'flex' : 'none');
         }
         closeCamOptMenu();
         updateSelfUI();
@@ -6742,7 +6742,7 @@
         if (flip) flip.style.opacity = S.cameraOn ? '1' : '0.4';
         if (flash) flash.style.opacity = S.cameraOn ? '1' : '0.4';
         updateCamOptMenuState();
-        menu.style.display = 'flex';
+        setDisplay(menu, 'flex');
         var r = anchor.getBoundingClientRect();
         var mw = 200;
         var x = Math.max(6, Math.min(r.left, window.innerWidth - mw - 8));
@@ -6763,7 +6763,7 @@
 
     function closeCamOptMenu() {
         var menu = overlayNode('voice-cam-opt-menu');
-        if (menu) menu.style.display = 'none';
+        if (menu) setDisplay(menu, 'none');
         rehomeOverlays();
     }
 
@@ -6775,9 +6775,9 @@
         var audioMode = el('cam-opt-audio-mode');
         var cameraMode = el('cam-opt-camera-mode');
         var screenMode = el('cam-opt-screen-mode');
-        if (audioMode) audioMode.style.display = isDm ? 'none' : '';
-        if (cameraMode) cameraMode.style.display = isDm ? 'none' : '';
-        if (screenMode) screenMode.style.display = isDm ? 'none' : '';
+        if (audioMode) setDisplay(audioMode, isDm ? 'none' : '');
+        if (cameraMode) setDisplay(cameraMode, isDm ? 'none' : '');
+        if (screenMode) setDisplay(screenMode, isDm ? 'none' : '');
         // Audio mode label
         var alabel = el('cam-opt-audio-mode-label');
         if (alabel) {
@@ -7571,7 +7571,7 @@
         var bar = el('voice-bar');
         if (!bar) return;
         syncOverlayBounds();
-        bar.style.display = 'flex';
+        setDisplay(bar, 'flex');
         var name = el('voice-bar-name');
         if (name) {
             if (S.roomType === 'dm' && S.dmCallPartner) {
@@ -7587,7 +7587,7 @@
 
     function hideBar() {
         var bar = el('voice-bar');
-        if (bar) bar.style.display = 'none';
+        if (bar) setDisplay(bar, 'none');
     }
 
     // 1.6: hold-to-talk binds press/release on every mic button (bar, popup,
@@ -7628,7 +7628,7 @@
         bindClick(bar, 'voice-bar-screen', function () { toggleScreen(); });
         bindClick(bar, 'voice-bar-soundboard', function () {
             var sbOverlay = document.getElementById('soundboard-overlay');
-            if (sbOverlay) sbOverlay.style.display = 'flex';
+            if (sbOverlay) setDisplay(sbOverlay, 'flex');
             if (window._loadSoundboardClips) window._loadSoundboardClips();
         });
         bindClick(bar, 'voice-bar-leave', function () { leaveVoice(); });
@@ -7700,7 +7700,7 @@
         applyVoiceFullscreen();
         syncOverlayBounds();
         S.popupOpen = true;
-        pop.style.display = 'flex';
+        setDisplay(pop, 'flex');
         var name = el('voice-popup-name');
         if (name) name.textContent = S.channelName || 'Voice Channel';
         renderPopup();
@@ -7710,7 +7710,7 @@
     function hidePopup() {
         S.popupOpen = false;
         var pop = el('voice-popup');
-        if (pop) pop.style.display = 'none';
+        if (pop) setDisplay(pop, 'none');
     }
 
     function bindPopupControls() {
@@ -7822,7 +7822,7 @@
             S.settings.hearSelf = true;
             saveSettings();
             if (_hearSelfBtn) { _hearSelfBtn.textContent = '\u23F9 Stop Test'; _hearSelfBtn.classList.remove('btn-primary'); _hearSelfBtn.classList.add('btn-danger'); }
-            if (_hearSelfMeterWrap) _hearSelfMeterWrap.style.display = 'block';
+            if (_hearSelfMeterWrap) setDisplay(_hearSelfMeterWrap, 'block');
             if (_hearSelfStatus) _hearSelfStatus.textContent = '\uD83D\uDD34 Starting mic...';
             if (_hearSelfNsMode) _hearSelfNsMode.textContent = nsMode;
             if (_hearSelfGain) _hearSelfGain.textContent = micVol + '%';
@@ -7949,7 +7949,7 @@
             S.settings.hearSelf = false;
             saveSettings();
             if (_hearSelfBtn) { _hearSelfBtn.innerHTML = icon('mic') + ' Start Test'; _hearSelfBtn.classList.remove('btn-danger'); _hearSelfBtn.classList.add('btn-primary'); }
-            if (_hearSelfMeterWrap) _hearSelfMeterWrap.style.display = 'none';
+            if (_hearSelfMeterWrap) setDisplay(_hearSelfMeterWrap, 'none');
             if (_hearSelfMeter) _hearSelfMeter.style.width = '0%';
             if (_hearSelfDb) _hearSelfDb.textContent = '';
             if (_hearSelfStatus) _hearSelfStatus.textContent = '';
@@ -8213,7 +8213,7 @@
         html += '<div class="voice-member-ident">';
         html += memberAvatarHtml(uid, local, name, 'voice-member-avatar');
         html += '<div class="voice-member-info">';
-        html += '<span class="voice-member-name"' + (nameStyle ? ' style="' + nameStyle + '"' : '') + '>' + esc(name) + (local.is_owner ? ' 👑' : '') + (isSelf ? ' (you)' : '') + '</span>';
+        html += '<span class="voice-member-name"' + (nameStyle ? ' style="' + nameStyle + '"' : '') + '>' + esc(name) + (local.is_owner ? ' ' + icon('shield', 12) : '') + (isSelf ? ' (you)' : '') + '</span>';
         // Per-user mode badges: show audio + video transmission mode.
         // Self gets clickable badges to toggle; others see indicators.
         if (S.roomType === 'server' && S.connected) {
@@ -8397,7 +8397,7 @@
             vid.removeAttribute('data-relay-hidden');
             // 'block'/'none' — an empty string would fall back to the initial
             // `inline` display for a <video> and break the media row layout.
-            vid.style.display = feedOn ? 'block' : 'none';
+            setDisplay(vid, feedOn ? 'block' : 'none');
             if (feedOn) reattachTileStream(vid);
             if (vid.dataset) applyTileTransform(vid, uid, kind);
             // A tile that spent its first frames hidden has no fit yet.
@@ -8428,7 +8428,7 @@
         dropRelayFeed(uid, kind, false);
         document.querySelectorAll('video.remote-video-tile[data-uid="' + uid + '"][data-kind="' + kind + '"]').forEach(function (v) {
             try { if (v.srcObject) v.srcObject = null; } catch (_) {}
-            v.style.display = 'none';
+            setDisplay(v, 'none');
             v.removeAttribute('data-relay-hidden');
         });
         // A fullscreened tile for a feed that just went off must not keep its
@@ -8490,7 +8490,7 @@
                 fitTileWhenReady(img);
             }
             videoTile.setAttribute('data-relay-hidden', '1');
-            videoTile.style.display = 'none';
+            setDisplay(videoTile, 'none');
             if (!made) made = img;
         });
         if (made) syncResetViewChips(uid, kind);
@@ -8570,7 +8570,7 @@
                     existing._fsOrigParent = newTile.parentElement;
                     existing._fsOrigNext = null;
                     newTile.setAttribute('data-relay-hidden', '1');
-                    newTile.style.display = 'none';
+                    setDisplay(newTile, 'none');
                 }
                 continue;
             }
@@ -8805,14 +8805,14 @@
         // position and overlap the remaining visible feed's buttons ("stopping
         // the screen share overlaps the camera's Load/Unload buttons").
         if (!video.offsetParent) {
-            if (holder) holder.style.display = 'none';
-            if (unloadBtn) unloadBtn.style.display = 'none';
+            if (holder) setDisplay(holder, 'none');
+            if (unloadBtn) setDisplay(unloadBtn, 'none');
             return;
         }
         var hold = !!stream && !isFeedLoaded(uid, kind);
         if (hold) {
             try { if (video.srcObject) video.srcObject = null; } catch (_) {}
-            if (unloadBtn) unloadBtn.style.display = 'none';
+            if (unloadBtn) setDisplay(unloadBtn, 'none');
             if (!holder) {
                 holder = document.createElement('button');
                 holder.type = 'button';
@@ -8847,10 +8847,10 @@
             // by side, and a container-centered button would land between them.
             // Re-computed every time the button is shown (layout can shift when
             // a sibling tile appears/disappears).
-            holder.style.display = 'flex';
+            setDisplay(holder, 'flex');
             positionFeedButton(holder, video, true);
         } else {
-            if (holder) holder.style.display = 'none';
+            if (holder) setDisplay(holder, 'none');
             if (stream && video.srcObject !== stream) {
                 // Renegotiation re-fires ontrack with the SAME underlying track
                 // wrapped in a NEW MediaStream — replacing srcObject would
@@ -8883,11 +8883,11 @@
                     });
                     if (parent) parent.appendChild(unloadBtn);
                 }
-                unloadBtn.style.display = 'flex';
+                setDisplay(unloadBtn, 'flex');
                 // Position over ITS OWN tile's top-right corner.
                 positionFeedButton(unloadBtn, video, false);
             } else if (unloadBtn) {
-                unloadBtn.style.display = 'none';
+                setDisplay(unloadBtn, 'none');
             }
         }
     }
@@ -8998,7 +8998,7 @@
         if (!p) return;
         syncOverlayBounds();
         S.dmPanelOpen = true;
-        p.style.display = 'flex';
+        setDisplay(p, 'flex');
         var name = el('dm-call-name');
         if (name) {
             var pn = S.dmCallPartner ? memberDisplayName(S.dmCallPartner.id, S.dmCallPartner) : null;
@@ -9062,7 +9062,7 @@
     function hideDmPanel() {
         S.dmPanelOpen = false;
         var p = el('dm-call-panel');
-        if (p) p.style.display = 'none';
+        if (p) setDisplay(p, 'none');
     }
 
     function bindDmPanelControls() {
@@ -9076,7 +9076,7 @@
         bindClick(p, 'dm-call-pip', function () { togglePiP(this); });
         bindClick(p, 'dm-call-soundboard', function () {
             var sbOverlay = document.getElementById('soundboard-overlay');
-            if (sbOverlay) sbOverlay.style.display = 'flex';
+            if (sbOverlay) setDisplay(sbOverlay, 'flex');
             if (window._loadSoundboardClips) window._loadSoundboardClips();
         });
         bindClick(p, 'dm-call-end', function () { endDmCall(); });
@@ -9226,7 +9226,7 @@
         var m = el('dm-mini-bar');
         if (!m) return;
         syncOverlayBounds();
-        m.style.display = 'flex';
+        setDisplay(m, 'flex');
         var name = el('dm-mini-bar-name');
         if (name) {
             var pn = S.dmCallPartner ? memberDisplayName(S.dmCallPartner.id, S.dmCallPartner) : null;
@@ -9243,7 +9243,7 @@
 
     function hideMiniBar() {
         var m = el('dm-mini-bar');
-        if (m) m.style.display = 'none';
+        if (m) setDisplay(m, 'none');
     }
 
     function bindMiniBarControls() {
@@ -9267,7 +9267,7 @@
         bindClick(m, 'dm-mini-bar-screen', function () { toggleScreen(); });
         bindClick(m, 'dm-mini-bar-soundboard', function () {
             var sbOverlay = document.getElementById('soundboard-overlay');
-            if (sbOverlay) sbOverlay.style.display = 'flex';
+            if (sbOverlay) setDisplay(sbOverlay, 'flex');
             if (window._loadSoundboardClips) window._loadSoundboardClips();
         });
     }
@@ -9279,7 +9279,7 @@
         var b = el('incoming-call-bar');
         if (!b) return;
         b.classList.remove('waiting');
-        b.style.display = 'flex';
+        setDisplay(b, 'flex');
         var name = el('incoming-call-name');
         if (name) {
             var disp = (call.callerId && typeof userDisplayNameCache !== 'undefined' && userDisplayNameCache[call.callerId] && userDisplayNameCache[call.callerId].display_name) || call.callerUsername || '…';
@@ -9288,7 +9288,7 @@
         var acceptBtn = el('incoming-call-accept');
         if (acceptBtn) acceptBtn.textContent = 'Accept';
         var declineBtn = el('incoming-call-decline');
-        if (declineBtn) declineBtn.style.display = '';
+        if (declineBtn) setDisplay(declineBtn, ''); declineBtn.classList.remove('u-cb458930');;
         // Android + backgrounded: raise the full-screen ring notification so
         // the call is visible with the screen off / another app in front.
         if (document.hidden) _boxIncomingCall('incomingCall', call);
@@ -9299,7 +9299,7 @@
         _boxIncomingCall('cancelIncoming');
         var b = el('incoming-call-bar');
         if (b) {
-            b.style.display = 'none';
+            setDisplay(b, 'none');
             b.classList.remove('waiting');
         }
         var acceptBtn = el('incoming-call-accept');
@@ -10273,7 +10273,7 @@
             menu.appendChild(sbDisBtn);
         }
 
-        menu.style.display = 'block';
+        setDisplay(menu, 'block');
         var x = Math.min(e.clientX, window.innerWidth - 220);
         var y = Math.min(e.clientY, window.innerHeight - 260);
         menu.style.left = x + 'px';
@@ -10298,13 +10298,13 @@
 
     function closeVolumeMenu() {
         var menu = overlayNode('volume-menu');
-        if (menu) menu.style.display = 'none';
+        if (menu) setDisplay(menu, 'none');
         rehomeOverlays();
     }
 
     function bindVolumeMenu() {
         var menu = overlayNode('volume-menu');
-        if (menu) menu.style.display = 'none';
+        if (menu) setDisplay(menu, 'none');
     }
 
     // ------------------------------------------------------------------
@@ -10320,12 +10320,10 @@
         if (!other || !other.id) return;
         var wrap = document.createElement('span');
         wrap.className = 'dm-call-btns';
-        wrap.style.marginLeft = '10px';
-        wrap.style.whiteSpace = 'nowrap';
         var voiceBtn = document.createElement('button');
         voiceBtn.className = 'btn-unfriend dm-call-btn';
         voiceBtn.title = 'Voice call';
-        voiceBtn.innerHTML = '&#128222;';
+        voiceBtn.innerHTML = icon('phone');
         voiceBtn.addEventListener('click', function (e) {
             e.preventDefault();
             e.stopPropagation();
@@ -10599,7 +10597,7 @@
         // (Directly — setCameraFlashOn would re-enter updateSelfUI.)
         if (!S.cameraOn) {
             var _ov2 = el('camera-flash-overlay');
-            if (_ov2) _ov2.style.display = 'none';
+            if (_ov2) setDisplay(_ov2, 'none');
         }
     }
 
@@ -13048,7 +13046,7 @@
     }
     function syncVideoReconnectChips() {
         var t = videoReconnectToast();
-        t.style.display = _videoReconnectActive ? 'flex' : 'none';
+        setDisplay(t, _videoReconnectActive ? 'flex' : 'none');
     }
     function showVideoReconnect(kind) {
         _videoReconnectActive = true;

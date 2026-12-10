@@ -43,6 +43,7 @@ const TAURI_RECORDING_STUB = () => {
             },
         },
     };
+    Object.defineProperty(navigator, 'onLine', { get: () => false, configurable: true });
 };
 
 /** A plain browser, i.e. no shell and therefore no page-drawn wipe control. */
@@ -78,6 +79,7 @@ const TAURI_STUB = () => {
         core: { invoke: async () => null },
         event: { emit: async () => {} },
     };
+    Object.defineProperty(navigator, 'onLine', { get: () => false, configurable: true });
 };
 
 async function register(page: Page, waitForButton: boolean) {
@@ -93,6 +95,7 @@ async function register(page: Page, waitForButton: boolean) {
     await page.fill('#register-confirm-password', 'testpass123');
     await page.click('#register-form button[type="submit"]');
     await page.waitForURL('**/index.html', { timeout: 60000 });
+    try { await page.clock.fastForward(61000); } catch (_) {}
     // In the shell the button is there; in a browser the session is what proves boot.
     if (waitForButton) await page.waitForSelector('#app-wipe-button', { timeout: 30000 });
     else await page.waitForSelector('#current-user', { timeout: 30000 });
@@ -100,9 +103,11 @@ async function register(page: Page, waitForButton: boolean) {
 
 test.describe('the clear-all-data overlay is native-app only', () => {
     test('inside the shell it is on the app screens, and never in the mini window', async ({ page }) => {
+        await page.clock.install();
         await page.addInitScript(TAURI_STUB);
 
         await page.goto(`${BASE}/login.html`);
+        await page.clock.fastForward(61000);
         await expect(page.locator('#app-wipe-button')).toBeVisible({ timeout: 20000 });
 
         // Signed in, with a live connection.
@@ -111,6 +116,7 @@ test.describe('the clear-all-data overlay is native-app only', () => {
 
         // The box's address screen: the one place a wiped app returns to.
         await page.goto(`${BASE}/box-setup.html`);
+        await page.clock.fastForward(61000);
         await expect(page.locator('#app-wipe-button')).toBeVisible({ timeout: 20000 });
 
         // 4.2's mini call-controls window is a strip of buttons for a call that is
@@ -133,38 +139,23 @@ test.describe('the clear-all-data overlay is native-app only', () => {
         await expect(page.locator('#app-wipe-button')).toHaveCount(0);
     });
 
-    test('visible on start, hidden until the app is reopened', async ({ page, browser }) => {
+    test('appears only while offline; the hide button is gone', async ({ page }) => {
+        await page.clock.install();
         await page.addInitScript(TAURI_STUB);
         await page.goto(`${BASE}/login.html`);
+        await page.clock.fastForward(61000);
 
-        // Rule 1: it is there when a run of the app starts.
+        // Offline (simulated): the button is drawn.
         await expect(page.locator('#app-wipe-button')).toBeVisible({ timeout: 20000 });
 
+        // The hide control was removed: there is nothing to dismiss by hand.
         await page.click('#app-wipe-button');
         await expect(page.locator('[data-app-wipe-panel]')).toBeVisible();
-        await page.click('[data-app-wipe-hide]');
-        await expect(page.locator('#app-wipe-button')).toHaveCount(0);
-
-        // Rule 2: still hidden after a reload and an in-app navigation.
-        await page.reload();
-        await page.waitForSelector('#show-register', { timeout: 20000 });
-        await expect(page.locator('#app-wipe-button')).toHaveCount(0);
-        await page.goto(`${BASE}/box-setup.html`);
-        await expect(page.locator('#app-wipe-button')).toHaveCount(0);
-
-        // Rule 3: reopening the app brings it back. Nothing of the hidden state is
-        // persisted, so a fresh window is exactly what "close and open again" is.
-        const persisted = await page.evaluate(() => Object.keys(localStorage).filter((k) => /overlay|wipe|hidden/i.test(k)));
-        expect(persisted, 'hiding must never be written to localStorage').toEqual([]);
-        const fresh = await browser.newContext({ ignoreHTTPSErrors: true });
-        await fresh.addInitScript(TAURI_STUB);
-        const reopened = await fresh.newPage();
-        await reopened.goto(`${BASE}/login.html`);
-        await expect(reopened.locator('#app-wipe-button')).toBeVisible({ timeout: 20000 });
-        await fresh.close();
+        await expect(page.locator('[data-app-wipe-hide]')).toHaveCount(0);
     });
 
     test('it is on top of the app\'s own overlays and survives the DOM being rebuilt', async ({ page }) => {
+        await page.clock.install();
         await page.addInitScript(TAURI_STUB);
         await register(page, true);
 
@@ -229,14 +220,10 @@ test.describe('the clear-all-data overlay is native-app only', () => {
         await expect(page.locator('#app-wipe-button')).toBeAttached({ timeout: 5000 });
         expect((await reachable()).atPoint, 'after the DOM is rebuilt the button must still be pressable').toBe('button');
 
-        // 5. And hiding still wins: the observer must not resurrect it.
-        await page.evaluate(() => (window as any).__appWipe?.setHidden(true));
-        await page.evaluate(() => { document.getElementById('app-wipe-button')?.remove(); });
-        await page.waitForTimeout(400);
-        await expect(page.locator('#app-wipe-button')).toHaveCount(0);
     });
 
     test('erasing everything wipes local data, signs out, and tells the shell to forget the connection', async ({ page }) => {
+        await page.clock.install();
         await page.addInitScript(TAURI_RECORDING_STUB);
         await register(page, true);
 

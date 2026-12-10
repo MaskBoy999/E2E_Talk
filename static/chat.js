@@ -1419,6 +1419,7 @@ const authFetch = (url, opts = {}) => {
             // out of the session that just replaced it — one of the ways the app
             // bounced between the chat and the login page.
             if (stored && stored === sent) {
+                try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 window.location.href = 'login.html';
@@ -1496,6 +1497,7 @@ function checkTokenExpiry() {
     const expiresAt = getTokenExpiresAt(t);
     if (!expiresAt) return;
     if (Date.now() >= expiresAt) {
+        try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
         localStorage.removeItem('token');
         localStorage.removeItem('user');
         window.location.href = 'login.html';
@@ -1504,6 +1506,7 @@ function checkTokenExpiry() {
     const msLeft = expiresAt - Date.now();
     const delay = Math.min(Math.max(msLeft - 5000, 0), 2147483647);
     _tokenExpiryTimer = setTimeout(() => {
+        try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
         localStorage.removeItem('token');
         localStorage.removeItem('user');
         window.location.href = 'login.html';
@@ -1762,7 +1765,7 @@ function prepareKickModal(title, desc) {
     var tgl = document.getElementById('toggle-kick-all-password');
     if (tgl) { tgl.innerHTML = icon('eye'); tgl.classList.remove('active'); }
     var errEl = document.getElementById('kick-all-error');
-    if (errEl) errEl.style.display = 'none';
+    if (errEl) setDisplay(errEl, 'none');
 }
 
 function kickDevice(sid) {
@@ -1789,7 +1792,7 @@ function confirmKickAllDevices() {
     var errEl = document.getElementById('kick-all-error');
     var pw = pwEl ? pwEl.value : '';
     if (!pw) {
-        if (errEl) { errEl.textContent = 'Enter your password to confirm'; errEl.style.display = 'block'; }
+        if (errEl) { errEl.textContent = 'Enter your password to confirm'; setDisplay(errEl, 'block'); }
         return;
     }
     if (yesBtn) yesBtn.disabled = true;
@@ -1814,7 +1817,7 @@ function confirmKickAllDevices() {
             } else {
                 // Wrong password or a server rejection: keep the modal open
                 // and surface the error inline so the user can retry.
-                if (errEl) { errEl.textContent = (data && data.error) || 'Failed to sign out.'; errEl.style.display = 'block'; }
+                if (errEl) { errEl.textContent = (data && data.error) || 'Failed to sign out.'; setDisplay(errEl, 'block'); }
                 if (yesBtn) yesBtn.disabled = false;
             }
         })
@@ -2122,7 +2125,7 @@ function renderLocalSearchResults(entries, query) {
     var list = document.getElementById('search-results');
     if (!list) return;
     var hint = document.getElementById('search-hint');
-    if (hint) hint.style.display = 'none';
+    if (hint) setDisplay(hint, 'none');
     if (!entries || !entries.length) {
         list.innerHTML = '<div class="search-results-empty">No messages found on this device</div>';
         return;
@@ -2168,18 +2171,18 @@ function openSearchPanel(scope) {
         else if (_searchScope.type === 'dm') title.textContent = 'Search this conversation';
         else title.textContent = 'Search all messages';
     }
-    if (panel) panel.style.display = 'flex';
+    if (panel) setDisplay(panel, 'flex');
     renderSearchUserChips();
     var results = document.getElementById('search-results');
     if (results) results.innerHTML = '';
     var hint = document.getElementById('search-hint');
-    if (hint) hint.style.display = '';
+    if (hint) setDisplay(hint, ''); hint.classList.remove('u-cb458930');;
     if (input) setTimeout(function () { input.focus(); }, 50);
 }
 
 function closeSearchPanel() {
     var panel = document.getElementById('search-panel');
-    if (panel) panel.style.display = 'none';
+    if (panel) setDisplay(panel, 'none');
     _searchScope = null;
     _searchUserFilter = null;
     if (_searchTimer) { clearTimeout(_searchTimer); _searchTimer = null; }
@@ -2805,14 +2808,14 @@ function ensureStatusTipEl() {
     var el = document.createElement('div');
     el.className = 'msg-status-tooltip';
     el.id = 'msg-status-tooltip';
-    el.style.display = 'none';
+    setDisplay(el, 'none');
     document.body.appendChild(el);
     _statusTipEl = el;
     return el;
 }
 
 function hideStatusTip() {
-    if (_statusTipEl) _statusTipEl.style.display = 'none';
+    if (_statusTipEl) setDisplay(_statusTipEl, 'none');
 }
 
 // One member row inside the status hover card, styled like the member list.
@@ -2856,7 +2859,7 @@ function statusMemberRowHtml(userId) {
 // Position the (already populated) hover card above its anchor, flipping
 // below on short screens and clamping to the viewport.
 function positionMemberTip(tip, anchorEl) {
-    tip.style.display = 'block';
+    setDisplay(tip, 'block');
     var r = anchorEl.getBoundingClientRect();
     var tw = tip.offsetWidth, th = tip.offsetHeight;
     var left = Math.min(Math.max(r.right - tw, 8), Math.max(8, window.innerWidth - tw - 8));
@@ -3231,7 +3234,7 @@ function runSearch() {
         var results = document.getElementById('search-results');
         if (results) results.innerHTML = '';
         var hint = document.getElementById('search-hint');
-        if (hint) hint.style.display = '';
+        if (hint) setDisplay(hint, ''); hint.classList.remove('u-cb458930');;
         return;
     }
     _searchTimer = setTimeout(function () { doSearch(query); }, 250);
@@ -3287,10 +3290,10 @@ function renderSearchUserChips() {
         }
     } else {
         chipsEl.innerHTML = '';
-        chipsEl.style.display = 'none';
+        setDisplay(chipsEl, 'none');
         return;
     }
-    chipsEl.style.display = '';
+    setDisplay(chipsEl, ''); chipsEl.classList.remove('u-cb458930');;
     var html = '';
     for (var i = 0; i < members.length; i++) {
         var m = members[i];
@@ -3364,20 +3367,20 @@ async function renderSearchResults(results) {
     var hint = document.getElementById('search-hint');
     if (!results) {
         list.innerHTML = '';
-        if (hint) hint.style.display = '';
+        if (hint) setDisplay(hint, ''); hint.classList.remove('u-cb458930');;
         return;
     }
     if (results.empty) {
         list.innerHTML = '<div class="search-results-empty">' + escapeHtml(results.reason || 'No results') + '</div>';
-        if (hint) hint.style.display = 'none';
+        if (hint) setDisplay(hint, 'none');
         return;
     }
     if (!results.length) {
         list.innerHTML = '<div class="search-results-empty">No messages found' + (_searchUserFilter ? ' from this user' : '') + '</div>';
-        if (hint) hint.style.display = 'none';
+        if (hint) setDisplay(hint, 'none');
         return;
     }
-    if (hint) hint.style.display = 'none';
+    if (hint) setDisplay(hint, 'none');
     var html = '';
     for (var i = 0; i < results.length; i++) {
         var r = results[i];
@@ -3540,7 +3543,7 @@ function showTypingIndicator(userId) {
         if (member) name = member.display_name || member.username || 'Someone';
     }
     el.textContent = name + ' is typing…';
-    el.style.display = '';
+    setDisplay(el, ''); el.classList.remove('u-cb458930');;
     if (_typingHideTimer) clearTimeout(_typingHideTimer);
     _typingHideTimer = setTimeout(hideTypingIndicator, 4000);
 }
@@ -3549,7 +3552,7 @@ function hideTypingIndicator() {
     _typingSenderId = null;
     var el = document.getElementById('typing-indicator');
     if (el) {
-        el.style.display = 'none';
+        setDisplay(el, 'none');
         el.textContent = '';
     }
     if (_typingHideTimer) { clearTimeout(_typingHideTimer); _typingHideTimer = null; }
@@ -3612,13 +3615,13 @@ function setMessagePinned(messageId, pinned) {
 function openPinsModal() {
     var modal = document.getElementById('pins-modal');
     if (!modal) return;
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     loadPinsList();
 }
 
 function closePinsModal() {
     var modal = document.getElementById('pins-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) setDisplay(modal, 'none');
 }
 
 async function loadPinsList() {
@@ -3734,7 +3737,7 @@ function bootMiniWindow() {
     var bar = document.createElement('div');
     bar.id = 'mini-call-bar';
     bar.innerHTML = [
-        '<button id="mini-close" title="Close mini window">✕</button>',
+        '<button id="mini-close" title="Close mini window">' + icon('close') + '</button>',
         '<div class="mini-status" id="mini-status">Waiting for the main window…</div>',
         '<div class="mini-row">',
         '  <button id="mini-mute">Mute</button>',
@@ -3923,9 +3926,9 @@ function showVaultLockScreen() {
             '<p class="vault-lock-hint">Your storage key is sealed with your password on this device — it is no longer kept in a form that can be read from disk. Enter your password to open it.</p>' +
             '<div class="vault-lock-pw-row u-ec17010e" >' +
                 '<input type="password" id="vault-lock-password" class="modal-input auth-code-input u-a8059227" placeholder="Password" autocomplete="current-password"  />' +
-                '<button type="button" class="toggle-visibility-btn u-6a661cd7" id="toggle-vault-lock-pw" title="Show/Hide" aria-label="Show or hide password" style="display:flex"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>' +
+                '<button type="button" class="toggle-visibility-btn u-6a661cd7 u-f7dbba7a" id="toggle-vault-lock-pw" title="Show/Hide" aria-label="Show or hide password" ><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>' +
             '</div>' +
-            '<div class="vault-lock-error" id="vault-lock-error" style="display:none"></div>' +
+            '<div class="vault-lock-error u-cb458930" id="vault-lock-error" ></div>' +
             '<button type="button" class="btn btn-primary u-9202fe4c" id="vault-lock-submit" >Unlock</button>' +
             '<button type="button" class="vault-lock-forget" id="vault-lock-forget">Forget this device and sign in again</button>' +
         '</div>';
@@ -3935,7 +3938,7 @@ function showVaultLockScreen() {
     // (the boot returned at the lock screen, so nothing dismisses it) — it also
     // sits at z-index 99999, over the card. While locked, THIS is the boot UI.
     var boot = document.getElementById('loading-overlay');
-    if (boot) boot.style.display = 'none';
+    if (boot) setDisplay(boot, 'none');
 
     var input = document.getElementById('vault-lock-password');
     var btn = document.getElementById('vault-lock-submit');
@@ -3955,12 +3958,12 @@ function showVaultLockScreen() {
 
     function fail(msg) {
         err.textContent = msg;
-        err.style.display = '';
+        setDisplay(err, ''); err.classList.remove('u-cb458930');;
     }
 
     async function attempt(password, label) {
         if (!password) { fail('Enter your password.'); return; }
-        err.style.display = 'none';
+        setDisplay(err, 'none');
         btn.disabled = true;
         var prev = btn.textContent;
         btn.textContent = 'Unlocking…';
@@ -4156,7 +4159,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const settingsBtn = document.getElementById('settings-btn');
     const settingsModal = document.getElementById('settings-modal');
     settingsBtn.addEventListener('click', () => { 
-        settingsModal.style.display = 'flex';
+        setDisplay(settingsModal, 'flex');
         loadMyProfile();
         loadFriendRequestsDisabledSetting();
         renderSessionLog();
@@ -4172,7 +4175,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
     document.getElementById('close-settings').addEventListener('click', () => {
-        settingsModal.style.display = 'none';
+        setDisplay(settingsModal, 'none');
         if (window._stopRingTrimPreview) window._stopRingTrimPreview();
         if (window._stopNotifTrimPreview) window._stopNotifTrimPreview();
         if (window._stopHearSelfTest) window._stopHearSelfTest();
@@ -4186,16 +4189,16 @@ document.addEventListener('DOMContentLoaded', () => {
     var _vaultFileMetaCache = {}; // fileId -> metadata from list endpoint
     var _vaultFilesList = []; // last loaded vault file list for search filtering
     vaultBtn.addEventListener('click', () => {
-        vaultModal.style.display = 'flex';
+        setDisplay(vaultModal, 'flex');
         loadVaultFiles();
         var si = document.getElementById('vault-search');
         if (si) setTimeout(() => si.focus(), 100);
     });
     document.getElementById('close-vault').addEventListener('click', () => {
-        vaultModal.style.display = 'none';
+        setDisplay(vaultModal, 'none');
     });
     vaultModal.addEventListener('click', (e) => {
-        if (e.target === vaultModal) vaultModal.style.display = 'none';
+        if (e.target === vaultModal) setDisplay(vaultModal, 'none');
     });
     document.getElementById('vault-upload-btn').addEventListener('click', () => {
         vaultFileInput.click();
@@ -4264,13 +4267,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const bar = document.getElementById('vault-upload-bar');
         const txt = document.getElementById('vault-upload-status');
         if (!wrap || !bar || !txt) return;
-        wrap.style.display = 'block';
+        setDisplay(wrap, 'block');
         txt.textContent = status;
         bar.style.width = Math.min(100, Math.round(pct)) + '%';
     }
     function _hideVaultProgress() {
         const wrap = document.getElementById('vault-upload-progress');
-        if (wrap) wrap.style.display = 'none';
+        if (wrap) setDisplay(wrap, 'none');
     }
     async function vaultUploadFile(file) {
         const tok = localStorage.getItem('token');
@@ -4607,7 +4610,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     shortName = shortName.substring(0, 22) + '…';
                 }
             }
-            return '<div class="vault-file-item vault-send-item" data-id="' + escapeHtml(id) + '" style="cursor:pointer">' +
+            return '<div class="vault-file-item vault-send-item u-b202c6d4" data-id="' + escapeHtml(id) + '" >' +
                 '<div class="vault-file-info">' +
                 '<div class="vault-file-name">' + escapeHtml(shortName) + '</div>' +
                 '<div class="vault-file-meta">' + size + (date ? ' • ' + date : '') + '</div>' +
@@ -4623,7 +4626,7 @@ document.addEventListener('DOMContentLoaded', () => {
             item.addEventListener('click', async function (e) {
                 if (e.target.closest('.vault-send-btn') || e.target === item) {
                     const fid = item.dataset.id;
-                    modal.style.display = 'none';
+                    setDisplay(modal, 'none');
                     await sendVaultFileToChat(fid);
                 }
             });
@@ -4636,7 +4639,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const tok = localStorage.getItem('token');
         if (!tok) return;
         list.innerHTML = '<div class="u-41e80424" >Loading vault files...</div>';
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         var sendSI = document.getElementById('vault-send-search');
         if (sendSI) setTimeout(() => sendSI.focus(), 100);
         try {
@@ -4669,10 +4672,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
     document.getElementById('close-vault-send').addEventListener('click', function () {
-        document.getElementById('vault-send-modal').style.display = 'none';
+        setDisplay(document.getElementById('vault-send-modal'), 'none');
     });
     document.getElementById('vault-send-modal').addEventListener('click', function (e) {
-        if (e.target.id === 'vault-send-modal') e.target.style.display = 'none';
+        if (e.target.id === 'vault-send-modal') setDisplay(e.target, 'none');
     });
 
     async function sendVaultFileToChat(fileId) {
@@ -4745,9 +4748,9 @@ document.addEventListener('DOMContentLoaded', () => {
     settingsModal.querySelectorAll('.settings-tab').forEach(tab => {
         tab.addEventListener('click', () => {
             settingsModal.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
-            settingsModal.querySelectorAll('.settings-panel').forEach(p => p.style.display = 'none');
+            settingsModal.querySelectorAll('.settings-panel').forEach(p => setDisplay(p, 'none'));
             tab.classList.add('active');
-            document.getElementById(tab.dataset.tab).style.display = 'block';
+            setDisplay(document.getElementById(tab.dataset.tab), 'block');
             // Previews must not keep playing when we leave the tab.
             if (window._stopRingTrimPreview) window._stopRingTrimPreview();
             if (window._stopNotifTrimPreview) window._stopNotifTrimPreview();
@@ -4800,7 +4803,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const iconTab = document.getElementById('icon-settings-tab');
         const tauri = window.__TAURI__;
         if (!iconTab || !tauri || !tauri.core || !tauri.core.invoke) return;
-        iconTab.style.display = '';
+        setDisplay(iconTab, ''); iconTab.classList.remove('u-cb458930');;
     })();
 
     (function initConnectionSettings() {
@@ -4826,7 +4829,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // the exact dead end the box's tray menu exists to prevent. In a
         // browser the only way to switch servers is to navigate to the new
         // origin, where that server serves the app under its own storage.
-        connTab.style.display = '';
+        setDisplay(connTab, ''); connTab.classList.remove('u-cb458930');;
         if (!changeBtn) return;
 
         if (inBox) {
@@ -5047,7 +5050,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     var backupMs = new Date(data.updated_at + 'Z').getTime();
                     var ageDays = Math.floor((Date.now() - backupMs) / 86400000);
                     if (ageDays >= 30) {
-                        ageEl.style.display = 'block';
+                        setDisplay(ageEl, 'block');
                         ageEl.innerHTML = icon('warning') + ' Your backup is ' + ageDays + ' days old. Consider saving a new backup to ensure other devices can restore your keys. <button class="u-715547d7" id="backup-age-save-btn" >Save Now</button>';
                         // Wire the button
                         var saveBtn = document.getElementById('backup-age-save-btn');
@@ -5058,10 +5061,10 @@ document.addEventListener('DOMContentLoaded', () => {
                             });
                         }
                     } else {
-                        ageEl.style.display = 'none';
+                        setDisplay(ageEl, 'none');
                         ageEl.innerHTML = '';
                     }
-                } catch (_) { ageEl.style.display = 'none'; }
+                } catch (_) { setDisplay(ageEl, 'none'); }
             }
         } catch (_) {
             el.textContent = '⚠️ Could not check backup status (server unreachable).';
@@ -5434,14 +5437,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!input || !bar) return;
         var voiceView = document.getElementById('voice-popup');
         var inVoiceView = !!voiceView && getComputedStyle(voiceView).display !== 'none';
-        bar.style.display = (!input.disabled && !inVoiceView) ? '' : 'none';
+        setDisplay(bar, (!input.disabled && !inVoiceView) ? '' : 'none');
         // The pins button lives in the chat header: show it whenever a text
         // channel or DM conversation is open (same condition as the composer).
         var pinsBtn = document.getElementById('pins-btn');
-        if (pinsBtn) pinsBtn.style.display = (!input.disabled && !inVoiceView) ? '' : 'none';
+        if (pinsBtn) setDisplay(pinsBtn, (!input.disabled && !inVoiceView) ? '' : 'none');
         // The channel/DM search button follows the same visibility rule.
         var searchHeaderBtn = document.getElementById('search-header-btn');
-        if (searchHeaderBtn) searchHeaderBtn.style.display = (!input.disabled && !inVoiceView) ? '' : 'none';
+        if (searchHeaderBtn) setDisplay(searchHeaderBtn, (!input.disabled && !inVoiceView) ? '' : 'none');
     }
     (function initComposerVisibility() {
         var composerInput = document.getElementById('message-input');
@@ -5819,11 +5822,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (animBtn) {
             animBtn.innerHTML = icon('image') + (appBgSettings.anim ? ' Change Animation' : ' Choose Animation');
         }
-        if (removeBtn) removeBtn.style.display = has ? '' : 'none';
+        if (removeBtn) setDisplay(removeBtn, has ? '' : 'none');
         var editBtn = document.getElementById('app-bg-edit-btn');
-        if (editBtn) editBtn.style.display = (has && isAppBgDesktop()) ? '' : 'none';
+        if (editBtn) setDisplay(editBtn, (has && isAppBgDesktop()) ? '' : 'none');
         if (thumb) {
-            thumb.style.display = has ? '' : 'none';
+            setDisplay(thumb, has ? '' : 'none');
             thumb.style.backgroundImage = appBgSettings.img ? 'url("' + appBgSettings.img + '")' : '';
             // The preview box plays the animation too — at the chosen rate — so
             // the settings panel shows what the app actually looks like rather
@@ -5876,7 +5879,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (thumbAnim.getAttribute('src') !== _animUrl) thumbAnim.setAttribute('src', _animUrl);
             }
         }
-        if (controls) controls.style.display = has ? '' : 'none';
+        if (controls) setDisplay(controls, has ? '' : 'none');
         var posSel = document.getElementById('app-bg-pos');
         if (posSel) posSel.value = appBgSettings.pos || 'center center';
         var editPosSel = document.getElementById('app-bg-edit-pos');
@@ -5894,8 +5897,8 @@ document.addEventListener('DOMContentLoaded', () => {
         var hasAnim = !!appBgSettings.anim;
         var speedRow = document.getElementById('app-bg-anim-speed-row');
         var editSpeedWrap = document.getElementById('app-bg-edit-speed-wrap');
-        if (speedRow) speedRow.style.display = hasAnim ? '' : 'none';
-        if (editSpeedWrap) editSpeedWrap.style.display = hasAnim ? 'flex' : 'none';
+        if (speedRow) setDisplay(speedRow, hasAnim ? '' : 'none');
+        if (editSpeedWrap) setDisplay(editSpeedWrap, hasAnim ? 'flex' : 'none');
         var speedIn = document.getElementById('app-bg-speed');
         var speedVal = document.getElementById('app-bg-speed-val');
         var speedHint = document.getElementById('app-bg-speed-hint');
@@ -6214,9 +6217,9 @@ document.addEventListener('DOMContentLoaded', () => {
         var retiming = canRetimePicture();
         var wantImg = kind === 'gif' && !!url && !retiming;
         var wantVideo = kind === 'video' && !!url;
-        img.style.display = wantImg ? 'block' : 'none';
-        video.style.display = wantVideo ? 'block' : 'none';
-        if (canvas) canvas.style.display = retiming ? 'block' : 'none';
+        setDisplay(img, wantImg ? 'block' : 'none');
+        setDisplay(video, wantVideo ? 'block' : 'none');
+        if (canvas) setDisplay(canvas, retiming ? 'block' : 'none');
         if (retiming) {
             if (!_gifPlayer) _gifPlayer = createGifRetimer(canvas);
         } else if (_gifPlayer) {
@@ -6400,7 +6403,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hideModal('settings-modal');
         document.body.classList.add('app-bg-edit');
         var panel = document.getElementById('app-bg-edit-panel');
-        if (panel) panel.style.display = '';
+        if (panel) setDisplay(panel, 'flex');
         var editSectionsBox = document.getElementById('app-bg-edit-sections');
         buildAppBgSectionRows(editSectionsBox, true);
         syncAppBgSectionValues(editSectionsBox);
@@ -6410,7 +6413,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function exitAppBgEdit() {
         document.body.classList.remove('app-bg-edit');
         var panel = document.getElementById('app-bg-edit-panel');
-        if (panel) panel.style.display = 'none';
+        if (panel) setDisplay(panel, 'none');
         appBgSections.forEach(function (s) { document.body.classList.remove('app-bg-hl-' + s.key); });
     }
     var appBgEditBtn = document.getElementById('app-bg-edit-btn');
@@ -6513,15 +6516,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         : 'The backup is encrypted on your device with the password below. Keep it safe — you will need it to import.')
                     : 'Enter the password that was used to encrypt this backup.');
         }
-        if (appearancePwFields) appearancePwFields.style.display = needPw ? '' : 'none';
-        if (appearancePwConfirmWrap) appearancePwConfirmWrap.style.display = (isExport && !appearanceExportNoPw) ? '' : 'none';
-        if (appearancePwNopwWrap) appearancePwNopwWrap.style.display = isExport ? '' : 'none';
+        if (appearancePwFields) setDisplay(appearancePwFields, needPw ? '' : 'none');
+        if (appearancePwConfirmWrap) setDisplay(appearancePwConfirmWrap, (isExport && !appearanceExportNoPw) ? '' : 'none');
+        if (appearancePwNopwWrap) setDisplay(appearancePwNopwWrap, isExport ? '' : 'none');
         if (appearancePwNopw) appearancePwNopw.checked = appearanceExportNoPw;
-        if (appearancePwNopwNote) appearancePwNopwNote.style.display = isPlain ? '' : 'none';
-        if (appearancePwError) appearancePwError.style.display = 'none';
+        if (appearancePwNopwNote) setDisplay(appearancePwNopwNote, isPlain ? '' : 'none');
+        if (appearancePwError) setDisplay(appearancePwError, 'none');
         if (appearancePwInput) appearancePwInput.value = '';
         if (appearancePwConfirm) appearancePwConfirm.value = '';
-        appearancePwModal.style.display = 'flex';
+        setDisplay(appearancePwModal, 'flex');
         if (needPw && appearancePwInput) appearancePwInput.focus();
     }
     if (appearancePwNopw) {
@@ -6531,7 +6534,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     function appearancePwHide() {
-        if (appearancePwModal) appearancePwModal.style.display = 'none';
+        if (appearancePwModal) setDisplay(appearancePwModal, 'none');
         _appearancePendingImport = null;
     }
     if (appearancePwModal) {
@@ -6642,10 +6645,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         appearancePwHide();
                         flashToast('Appearance imported');
                     } else {
-                        if (appearancePwError) { appearancePwError.textContent = 'Backup file is not supported.'; appearancePwError.style.display = ''; }
+                        if (appearancePwError) { appearancePwError.textContent = 'Backup file is not supported.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                     }
                 } catch (_) {
-                    if (appearancePwError) { appearancePwError.textContent = 'Backup file is corrupted.'; appearancePwError.style.display = ''; }
+                    if (appearancePwError) { appearancePwError.textContent = 'Backup file is corrupted.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 }
                 return;
             }
@@ -6653,14 +6656,14 @@ document.addEventListener('DOMContentLoaded', () => {
             // ---- Import: encrypted backup ----
             if (_appearancePendingImport) {
                 if (!pw) {
-                    if (appearancePwError) { appearancePwError.textContent = 'Enter the password.'; appearancePwError.style.display = ''; }
+                    if (appearancePwError) { appearancePwError.textContent = 'Enter the password.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                     return;
                 }
                 var decrypted = E2ECrypto.decryptWithPassword(
                     _appearancePendingImport.encrypted_private_key, pw,
                     _appearancePendingImport.salt, _appearancePendingImport.nonce);
                 if (!decrypted) {
-                    if (appearancePwError) { appearancePwError.textContent = 'Wrong password — could not decrypt this backup.'; appearancePwError.style.display = ''; }
+                    if (appearancePwError) { appearancePwError.textContent = 'Wrong password — could not decrypt this backup.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                     return;
                 }
                 try {
@@ -6668,10 +6671,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         appearancePwHide();
                         flashToast('Appearance imported');
                     } else {
-                        if (appearancePwError) { appearancePwError.textContent = 'Backup file is not supported.'; appearancePwError.style.display = ''; }
+                        if (appearancePwError) { appearancePwError.textContent = 'Backup file is not supported.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                     }
                 } catch (_) {
-                    if (appearancePwError) { appearancePwError.textContent = 'Backup file is corrupted.'; appearancePwError.style.display = ''; }
+                    if (appearancePwError) { appearancePwError.textContent = 'Backup file is corrupted.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 }
                 return;
             }
@@ -6682,22 +6685,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     appearancePwHide();
                     flashToast('Appearance exported (no password)');
                 } catch (e) {
-                    if (appearancePwError) { appearancePwError.textContent = 'Export failed: ' + e.message; appearancePwError.style.display = ''; }
+                    if (appearancePwError) { appearancePwError.textContent = 'Export failed: ' + e.message; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 }
                 return;
             }
             // ---- Export with a password ----
             if (!pw) {
-                if (appearancePwError) { appearancePwError.textContent = 'Enter a password.'; appearancePwError.style.display = ''; }
+                if (appearancePwError) { appearancePwError.textContent = 'Enter a password.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 return;
             }
             var confirmPw = appearancePwConfirm ? appearancePwConfirm.value : '';
             if (pw.length < 4) {
-                if (appearancePwError) { appearancePwError.textContent = 'Password must be at least 4 characters.'; appearancePwError.style.display = ''; }
+                if (appearancePwError) { appearancePwError.textContent = 'Password must be at least 4 characters.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 return;
             }
             if (pw !== confirmPw) {
-                if (appearancePwError) { appearancePwError.textContent = 'Passwords do not match.'; appearancePwError.style.display = ''; }
+                if (appearancePwError) { appearancePwError.textContent = 'Passwords do not match.'; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
                 return;
             }
             try {
@@ -6706,7 +6709,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 appearancePwHide();
                 flashToast('Appearance exported');
             } catch (e) {
-                if (appearancePwError) { appearancePwError.textContent = 'Export failed: ' + e.message; appearancePwError.style.display = ''; }
+                if (appearancePwError) { appearancePwError.textContent = 'Export failed: ' + e.message; setDisplay(appearancePwError, ''); appearancePwError.classList.remove('u-cb458930');; }
             }
         });
     }
@@ -6746,7 +6749,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // if the window is shrunk into the phone layout.
     window.addEventListener('resize', function () {
         var editBtn = document.getElementById('app-bg-edit-btn');
-        if (editBtn) editBtn.style.display = ((appBgSettings.img || appBgSettings.anim) && isAppBgDesktop()) ? '' : 'none';
+        if (editBtn) setDisplay(editBtn, ((appBgSettings.img || appBgSettings.anim) && isAppBgDesktop()) ? '' : 'none');
         if (!isAppBgDesktop() && document.body.classList.contains('app-bg-edit')) exitAppBgEdit();
     });
     /**
@@ -6794,7 +6797,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var savedName = localStorage.getItem('notification_sound_name');
         if (savedName && notifSoundFileName) {
             notifSoundFileName.textContent = savedName;
-            notifSoundFileName.style.display = '';
+            setDisplay(notifSoundFileName, ''); notifSoundFileName.classList.remove('u-cb458930');;
         }
 
         notifSoundUploadBtn.addEventListener('click', function () {
@@ -6829,7 +6832,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function hideNotifTrim() {
             var trimEl = document.getElementById('notif-trim');
-            if (trimEl) trimEl.style.display = 'none';
+            if (trimEl) setDisplay(trimEl, 'none');
             _notifDecodedBuffer = null;
         }
 
@@ -6961,7 +6964,7 @@ document.addEventListener('DOMContentLoaded', () => {
             notifTrimLen.value = defLen;
             if (notifTrimTotal) notifTrimTotal.textContent = fmtSec(duration);
             updateNotifTrimLabels();
-            trimEl.style.display = '';
+            setDisplay(trimEl, ''); trimEl.classList.remove('u-cb458930');;
             _notifWavePeaks = null; // force recompute for the newly visible width
             requestAnimationFrame(drawNotifTrimWaveform);
         }
@@ -7142,7 +7145,7 @@ document.addEventListener('DOMContentLoaded', () => {
             _idbNotifDel('name').catch(function() {});
             localStorage.removeItem('notification_sound_url');
             localStorage.removeItem('notification_sound_name');
-            if (notifSoundFileName) { notifSoundFileName.style.display = 'none'; notifSoundFileName.textContent = ''; }
+            if (notifSoundFileName) { setDisplay(notifSoundFileName, 'none'); notifSoundFileName.textContent = ''; }
             if (notifSoundStatus) { notifSoundStatus.textContent = 'Reset to default sound'; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-a1b79af8'); }
             setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 3000);
             // Delete from server too
@@ -7176,8 +7179,8 @@ document.addEventListener('DOMContentLoaded', () => {
     var notifRecordTimer = document.getElementById('notif-record-timer');
 
     function showNotifRecording(show) {
-        if (notifRecordBtn) notifRecordBtn.style.display = show ? 'none' : '';
-        if (notifRecordingDiv) notifRecordingDiv.style.display = show ? '' : 'none';
+        if (notifRecordBtn) setDisplay(notifRecordBtn, show ? 'none' : '');
+        if (notifRecordingDiv) setDisplay(notifRecordingDiv, show ? '' : 'none');
     }
 
     function updateNotifRecordTimer() {
@@ -7211,7 +7214,7 @@ document.addEventListener('DOMContentLoaded', () => {
         _idbNotifPut('name', fileName);
         localStorage.setItem('notification_sound_name', fileName);
         localStorage.removeItem('notification_sound_url');
-        if (notifSoundFileName) { notifSoundFileName.textContent = fileName; notifSoundFileName.style.display = ''; }
+        if (notifSoundFileName) { notifSoundFileName.textContent = fileName; setDisplay(notifSoundFileName, ''); notifSoundFileName.classList.remove('u-cb458930');; }
         if (notifSoundStatus) { notifSoundStatus.textContent = statusMsg; notifSoundStatus.style.color = '', notifSoundStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), notifSoundStatus.classList.add('u-a1b79af8'); }
         setTimeout(function () { if (notifSoundStatus) notifSoundStatus.textContent = ''; }, 3000);
     }
@@ -7319,7 +7322,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var savedRingName = localStorage.getItem('ringtone_name') || _ringtoneCachedName;
         if (savedRingName && ringtoneFileName) {
             ringtoneFileName.textContent = savedRingName;
-            ringtoneFileName.style.display = '';
+            setDisplay(ringtoneFileName, ''); ringtoneFileName.classList.remove('u-cb458930');;
         }
 
         ringtoneUploadBtn.addEventListener('click', function () {
@@ -7353,7 +7356,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function hideRingTrim() {
             var trimEl = document.getElementById('ringtone-trim');
-            if (trimEl) trimEl.style.display = 'none';
+            if (trimEl) setDisplay(trimEl, 'none');
             _ringDecodedBuffer = null;
         }
 
@@ -7495,7 +7498,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ringTrimLen.value = defLen;
             if (ringTrimTotal) ringTrimTotal.textContent = fmtSec(duration);
             updateRingTrimLabels();
-            trimEl.style.display = '';
+            setDisplay(trimEl, ''); trimEl.classList.remove('u-cb458930');;
             _ringWavePeaks = null; // force recompute for the newly visible width
             // Draw after layout so clientWidth is real.
             requestAnimationFrame(drawRingTrimWaveform);
@@ -7593,7 +7596,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     _idbRingtonePut('url', dataUrl).catch(function () {});
                     _idbRingtonePut('name', file.name).catch(function () {});
                     try { localStorage.setItem('ringtone_name', file.name); } catch (_) {}
-                    if (ringtoneFileName) { ringtoneFileName.textContent = file.name; ringtoneFileName.style.display = ''; }
+                    if (ringtoneFileName) { ringtoneFileName.textContent = file.name; setDisplay(ringtoneFileName, ''); ringtoneFileName.classList.remove('u-cb458930');; }
                     if (ringtoneStatus) { ringtoneStatus.textContent = 'Ringtone saved (' + len + 's)!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                     setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                     syncRingtoneToServer(file);
@@ -7663,7 +7666,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             _idbRingtonePut('url', dataUrl).catch(function () {});
                             _idbRingtonePut('name', file.name).catch(function () {});
                             try { localStorage.setItem('ringtone_name', file.name); } catch (_) {}
-                            if (ringtoneFileName) { ringtoneFileName.textContent = file.name; ringtoneFileName.style.display = ''; }
+                            if (ringtoneFileName) { ringtoneFileName.textContent = file.name; setDisplay(ringtoneFileName, ''); ringtoneFileName.classList.remove('u-cb458930');; }
                             if (ringtoneStatus) { ringtoneStatus.textContent = 'Custom ringtone saved!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                             syncRingtoneToServer(file);
@@ -7696,7 +7699,7 @@ document.addEventListener('DOMContentLoaded', () => {
             _idbRingtoneDel('url').catch(function () {});
             _idbRingtoneDel('name').catch(function () {});
             try { localStorage.removeItem('ringtone_name'); } catch (_) {}
-            if (ringtoneFileName) { ringtoneFileName.style.display = 'none'; ringtoneFileName.textContent = ''; }
+            if (ringtoneFileName) { setDisplay(ringtoneFileName, 'none'); ringtoneFileName.textContent = ''; }
             if (ringtoneStatus) { ringtoneStatus.textContent = 'Reset to default ringtone'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
             authFetch('/api/ringtone', { method: 'DELETE' }).catch(function () {});
@@ -7710,8 +7713,8 @@ document.addEventListener('DOMContentLoaded', () => {
             var vm = window.VoiceManager;
             if (vm && typeof vm.testRingtone === 'function') {
                 vm.testRingtone();
-                if (ringtoneStopBtn) ringtoneStopBtn.style.display = '';
-                if (ringtoneTestBtn) ringtoneTestBtn.style.display = 'none';
+                if (ringtoneStopBtn) setDisplay(ringtoneStopBtn, ''); ringtoneStopBtn.classList.remove('u-cb458930');;
+                if (ringtoneTestBtn) setDisplay(ringtoneTestBtn, 'none');
                 startRingVisualizer(3500);
             } else {
                 if (ringtoneStatus) { ringtoneStatus.textContent = 'Voice module not ready yet, try again in a moment'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-3cbcede7'); }
@@ -7726,8 +7729,8 @@ document.addEventListener('DOMContentLoaded', () => {
             var vm = window.VoiceManager;
             if (vm && typeof vm.stopRingtone === 'function') vm.stopRingtone();
             stopRingVisualizer();
-            if (ringtoneStopBtn) ringtoneStopBtn.style.display = 'none';
-            if (ringtoneTestBtn) ringtoneTestBtn.style.display = '';
+            if (ringtoneStopBtn) setDisplay(ringtoneStopBtn, 'none');
+            if (ringtoneTestBtn) setDisplay(ringtoneTestBtn, ''); ringtoneTestBtn.classList.remove('u-cb458930');;
             if (ringtoneStatus) { ringtoneStatus.textContent = 'Stopped'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-0857ace5'); }
             setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 2000);
         });
@@ -7741,8 +7744,8 @@ document.addEventListener('DOMContentLoaded', () => {
     var ringtoneRecordTimer = document.getElementById('ringtone-record-timer');
 
     function showRingRecording(show) {
-        if (ringtoneRecordBtn) ringtoneRecordBtn.style.display = show ? 'none' : '';
-        if (ringtoneRecordingDiv) ringtoneRecordingDiv.style.display = show ? '' : 'none';
+        if (ringtoneRecordBtn) setDisplay(ringtoneRecordBtn, show ? 'none' : '');
+        if (ringtoneRecordingDiv) setDisplay(ringtoneRecordingDiv, show ? '' : 'none');
     }
 
     function updateRingRecordTimer() {
@@ -7780,7 +7783,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _idbRingtonePut('url', ev.target.result).catch(function () {});
                 _idbRingtonePut('name', fileName).catch(function () {});
                 try { localStorage.setItem('ringtone_name', fileName); } catch (_) {}
-                if (ringtoneFileName) { ringtoneFileName.textContent = fileName; ringtoneFileName.style.display = ''; }
+                if (ringtoneFileName) { ringtoneFileName.textContent = fileName; setDisplay(ringtoneFileName, ''); ringtoneFileName.classList.remove('u-cb458930');; }
                 if (ringtoneStatus) { ringtoneStatus.textContent = 'Recording saved as ringtone!'; ringtoneStatus.style.color = '', ringtoneStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), ringtoneStatus.classList.add('u-a1b79af8'); }
                 setTimeout(function () { if (ringtoneStatus) ringtoneStatus.textContent = ''; }, 3000);
                 syncRingtoneToServer(file);
@@ -7984,11 +7987,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (deleteAcctBtn && deleteAcctSection) {
         deleteAcctBtn.addEventListener('click', function () {
             var open = deleteAcctSection.style.display !== 'block';
-            deleteAcctSection.style.display = open ? 'block' : 'none';
+            setDisplay(deleteAcctSection, open ? 'block' : 'none');
             if (open) { resetDeleteAcctInputs(); setDeleteAcctStatus('', ''); }
         });
         document.getElementById('delete-account-cancel-btn').addEventListener('click', function () {
-            deleteAcctSection.style.display = 'none';
+            setDisplay(deleteAcctSection, 'none');
             resetDeleteAcctInputs();
             setDeleteAcctStatus('', '');
         });
@@ -8014,6 +8017,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify({ current_password })
                 });
                 if (res.ok) {
+                    try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
                     clearAllClientData();
                     if (ws) ws.close();
                     // The server clears the HttpOnly cookie in the delete_me response,
@@ -8039,6 +8043,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // 2. Call server logout to clear HttpOnly cookie (while token is still present)
         await serverLogout();
         // 3. Clear all client-side data
+        try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
         clearAllClientData();
         // 4. Redirect directly to login page since the server already cleared the cookie
         window.location.href = '/login.html';
@@ -8319,7 +8324,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var el = document.getElementById('export-pw-error');
         if (!el) return;
         el.textContent = msg || '';
-        el.style.display = msg ? '' : 'none';
+        setDisplay(el, msg ? '' : 'none');
     }
 
     function exportPlainChosen() {
@@ -8331,13 +8336,13 @@ document.addEventListener('DOMContentLoaded', () => {
         var plain = exportPlainChosen();
         var fields = document.getElementById('export-pw-fields');
         var note = document.getElementById('export-pw-nopw-note');
-        if (fields) fields.style.display = plain ? 'none' : '';
-        if (note) note.style.display = plain ? '' : 'none';
+        if (fields) setDisplay(fields, plain ? 'none' : '');
+        if (note) setDisplay(note, plain ? '' : 'none');
         exportPwError('');
     }
 
     function closeExportModal() {
-        if (_exportModal) _exportModal.style.display = 'none';
+        if (_exportModal) setDisplay(_exportModal, 'none');
         exportPwError('');
         var a = document.getElementById('export-pw-input');
         var b = document.getElementById('export-pw-confirm-input');
@@ -8350,7 +8355,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var cb = document.getElementById('export-pw-nopw');
         if (cb) cb.checked = false;
         updateExportEncryptionUI();
-        _exportModal.style.display = 'flex';
+        setDisplay(_exportModal, 'flex');
         var a = document.getElementById('export-pw-input');
         if (a) { try { a.focus(); } catch (_) {} }
     }
@@ -8559,8 +8564,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (reauthBtn) {
         reauthBtn.addEventListener('click', () => {
-            reauthSection.style.display = reauthSection.style.display === 'none' ? 'block' : 'none';
-            reauthError.style.display = 'none';
+            setDisplay(reauthSection, reauthSection.style.display === 'none' ? 'block' : 'none');
+            setDisplay(reauthError, 'none');
             // Always reset password input to hidden state when opening
             if (reauthPasswordInput) {
                 reauthPasswordInput.type = 'password';
@@ -8588,7 +8593,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (reauthConfirmBtn) {
         reauthConfirmBtn.addEventListener('click', async () => {
             const password = document.getElementById('reauth-password').value;
-            if (!password) { reauthError.textContent = 'Enter your password'; reauthError.style.display = 'block'; return; }
+            if (!password) { reauthError.textContent = 'Enter your password'; setDisplay(reauthError, 'block'); return; }
             try {
                 // Hash password client-side (HMAC-SHA256) if auth key is available
                 var sendPassword;
@@ -8596,7 +8601,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     sendPassword = await computeHashedPasswordGlobal(password);
                 } catch (_) {
                     reauthError.textContent = 'Session key unavailable — sign in again before re-authenticating.';
-                    reauthError.style.display = 'block';
+                    setDisplay(reauthError, 'block');
                     return;
                 }
                 // Custom session duration chosen in settings (clamped 1min–30 days;
@@ -8614,7 +8619,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (!res.ok) {
                     reauthError.textContent = data.error || 'Re-authentication failed';
-                    reauthError.style.display = 'block';
+                    setDisplay(reauthError, 'block');
                     return;
                 }
                 // Capture the OLD expiry before swapping in the new token, so the
@@ -8622,7 +8627,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var oldExpAt = getTokenExpiresAt(token());
                 localStorage.setItem('token', data.token);
                 localStorage.setItem('user', JSON.stringify(data.user));
-                reauthSection.style.display = 'none';
+                setDisplay(reauthSection, 'none');
                 document.getElementById('reauth-password').value = '';
                 updateSessionCountdown();
                 // Re-arm the auto-logout timer against the NEW token's expiry
@@ -8635,7 +8640,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 alert('Session extended by ' + fmtDuration(durationSecs));
             } catch (e) {
                 reauthError.textContent = 'Server is not running';
-                reauthError.style.display = 'block';
+                setDisplay(reauthError, 'block');
             }
         });
     }
@@ -8666,7 +8671,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (changePwBtn) {
         changePwBtn.addEventListener('click', function () {
             var open = changePwSection.style.display !== 'block';
-            changePwSection.style.display = open ? 'block' : 'none';
+            setDisplay(changePwSection, open ? 'block' : 'none');
             if (open) { resetChangePwInputs(); setChangePwStatus('', ''); }
         });
     }
@@ -8857,7 +8862,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 await performPasswordChange(pending.cur, pending.nw);
                 hideModal('change-pw-confirm-modal');
                 resetChangePwInputs();
-                changePwSection.style.display = 'none';
+                setDisplay(changePwSection, 'none');
                 setChangePwStatus('✅ Password changed. All other devices were signed out and will need the new password to sign in again.', 'success');
             } catch (e) {
                 hideModal('change-pw-confirm-modal');
@@ -8931,7 +8936,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (restoreBackupBtn) {
         restoreBackupBtn.addEventListener('click', function () {
             var open = restoreBackupSection.style.display !== 'block';
-            restoreBackupSection.style.display = open ? 'block' : 'none';
+            setDisplay(restoreBackupSection, open ? 'block' : 'none');
             if (open) {
                 if (restoreBackupPassword) { restoreBackupPassword.type = 'password'; restoreBackupPassword.value = ''; restoreBackupPassword.focus(); }
                 if (restoreBackupStatus) { restoreBackupStatus.textContent = ''; }
@@ -8941,7 +8946,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (restoreBackupCancelBtn) {
         restoreBackupCancelBtn.addEventListener('click', function () {
-            restoreBackupSection.style.display = 'none';
+            setDisplay(restoreBackupSection, 'none');
             if (restoreBackupStatus) restoreBackupStatus.textContent = '';
         });
     }
@@ -8988,12 +8993,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 var tgl = document.getElementById('toggle-twofa-password');
                 if (tgl) { tgl.innerHTML = icon('eye'); tgl.classList.remove('active'); }
             }
-            el.style.display = 'flex';
+            setDisplay(el, 'flex');
         }
     }
     function hide2FaModal(id) {
         var el = document.getElementById(id);
-        if (el) el.style.display = 'none';
+        if (el) setDisplay(el, 'none');
     }
 
     async function load2FaStatus() {
@@ -9003,8 +9008,8 @@ document.addEventListener('DOMContentLoaded', () => {
             var line = document.getElementById('twofa-status-line');
             var on = !!(data && data.enabled);
             if (line) line.textContent = 'Two-factor authentication: ' + (on ? 'ON' : 'OFF');
-            if (enable2faBtn) enable2faBtn.style.display = on ? 'none' : '';
-            if (disable2faBtn) disable2faBtn.style.display = on ? '' : 'none';
+            if (enable2faBtn) setDisplay(enable2faBtn, on ? 'none' : '');
+            if (disable2faBtn) setDisplay(disable2faBtn, on ? '' : 'none');
         } catch (_) {}
     }
     // The refresh heartbeat re-reads this while the settings modal is open (it
@@ -9019,9 +9024,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (enable2faBtn) {
         enable2faBtn.addEventListener('click', function () {
             _twofaEnroll = null;
-            document.getElementById('twofa-step-password').style.display = 'block';
-            document.getElementById('twofa-step-qr').style.display = 'none';
-            document.getElementById('twofa-password-error').style.display = 'none';
+            setDisplay(document.getElementById('twofa-step-password'), 'block');
+            setDisplay(document.getElementById('twofa-step-qr'), 'none');
+            setDisplay(document.getElementById('twofa-password-error'), 'none');
             show2FaModal('twofa-enroll-modal');
         });
     }
@@ -9044,7 +9049,7 @@ document.addEventListener('DOMContentLoaded', () => {
         twofaStartBtn.addEventListener('click', async function () {
             var password = document.getElementById('twofa-password').value;
             var errEl = document.getElementById('twofa-password-error');
-            if (!password) { errEl.textContent = 'Enter your password'; errEl.style.display = 'block'; return; }
+            if (!password) { errEl.textContent = 'Enter your password'; setDisplay(errEl, 'block'); return; }
             var btn = this;
             btn.disabled = true;
             try {
@@ -9059,7 +9064,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var data = await res.json();
                 if (!res.ok) {
                     errEl.textContent = data.error || 'Enrollment failed';
-                    errEl.style.display = 'block';
+                    setDisplay(errEl, 'block');
                     btn.disabled = false;
                     return;
                 }
@@ -9082,13 +9087,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     span.textContent = c;
                     codesEl.appendChild(span);
                 });
-                document.getElementById('twofa-step-password').style.display = 'none';
-                document.getElementById('twofa-step-qr').style.display = 'block';
+                setDisplay(document.getElementById('twofa-step-password'), 'none');
+                setDisplay(document.getElementById('twofa-step-qr'), 'block');
                 document.getElementById('twofa-verify-code').value = '';
-                document.getElementById('twofa-verify-error').style.display = 'none';
+                setDisplay(document.getElementById('twofa-verify-error'), 'none');
             } catch (e) {
                 errEl.textContent = 'Server is not running';
-                errEl.style.display = 'block';
+                setDisplay(errEl, 'block');
             }
             btn.disabled = false;
         });
@@ -9138,7 +9143,7 @@ document.addEventListener('DOMContentLoaded', () => {
         twofaVerifyBtn.addEventListener('click', async function () {
             var code = document.getElementById('twofa-verify-code').value.trim();
             var errEl = document.getElementById('twofa-verify-error');
-            if (!_twofaEnroll || !code) { errEl.textContent = 'Enter the code'; errEl.style.display = 'block'; return; }
+            if (!_twofaEnroll || !code) { errEl.textContent = 'Enter the code'; setDisplay(errEl, 'block'); return; }
             var btn = this;
             btn.disabled = true;
             try {
@@ -9150,7 +9155,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var data = await res.json();
                 if (!res.ok) {
                     errEl.textContent = data.error || 'Invalid code';
-                    errEl.style.display = 'block';
+                    setDisplay(errEl, 'block');
                     btn.disabled = false;
                     return;
                 }
@@ -9159,7 +9164,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 await load2FaStatus();
             } catch (e) {
                 errEl.textContent = 'Server is not running';
-                errEl.style.display = 'block';
+                setDisplay(errEl, 'block');
             }
             btn.disabled = false;
         });
@@ -9169,7 +9174,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (disable2faBtn) {
         disable2faBtn.addEventListener('click', function () {
             document.getElementById('twofa-disable-code').value = '';
-            document.getElementById('twofa-disable-error').style.display = 'none';
+            setDisplay(document.getElementById('twofa-disable-error'), 'none');
             show2FaModal('twofa-disable-modal');
         });
     }
@@ -9180,7 +9185,7 @@ document.addEventListener('DOMContentLoaded', () => {
         twofaDisableConfirm.addEventListener('click', async function () {
             var code = document.getElementById('twofa-disable-code').value.trim();
             var errEl = document.getElementById('twofa-disable-error');
-            if (!code) { errEl.textContent = 'Enter your code'; errEl.style.display = 'block'; return; }
+            if (!code) { errEl.textContent = 'Enter your code'; setDisplay(errEl, 'block'); return; }
             var btn = this;
             btn.disabled = true;
             try {
@@ -9192,7 +9197,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var data = await res.json();
                 if (!res.ok) {
                     errEl.textContent = data.error || 'Invalid code';
-                    errEl.style.display = 'block';
+                    setDisplay(errEl, 'block');
                     btn.disabled = false;
                     return;
                 }
@@ -9200,7 +9205,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 await load2FaStatus();
             } catch (e) {
                 errEl.textContent = 'Server is not running';
-                errEl.style.display = 'block';
+                setDisplay(errEl, 'block');
             }
             btn.disabled = false;
         });
@@ -9261,8 +9266,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (ksStatusLine) ksStatusLine.textContent = on
                 ? 'Kill switch: ON — entering this password at login deletes the account'
                 : 'Kill switch: OFF (disabled by default)';
-            if (ksSetBtn) ksSetBtn.style.display = on ? 'none' : '';
-            if (ksRemoveBtn) ksRemoveBtn.style.display = on ? '' : 'none';
+            if (ksSetBtn) setDisplay(ksSetBtn, on ? 'none' : '');
+            if (ksRemoveBtn) setDisplay(ksRemoveBtn, on ? '' : 'none');
         } catch (_) {}
     }
     // Exposed for the refresh heartbeat (see refreshAll) — same reason as
@@ -9271,7 +9276,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (ksSetBtn) {
         ksSetBtn.addEventListener('click', function () {
             var open = ksSetSection.style.display !== 'block';
-            ksSetSection.style.display = open ? 'block' : 'none';
+            setDisplay(ksSetSection, open ? 'block' : 'none');
             if (open) { resetKsInputs(); setKsStatus('', ''); }
         });
     }
@@ -9312,7 +9317,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var data = await res.json();
                 if (!res.ok) { setKsStatus(data.error || 'Failed to arm kill switch', 'error'); return; }
                 setKsStatus('Kill switch armed. Entering this password at login will delete the account.', 'success');
-                ksSetSection.style.display = 'none';
+                setDisplay(ksSetSection, 'none');
                 resetKsInputs();
                 await loadKillSwitchStatus();
             } catch (e) {
@@ -9394,14 +9399,14 @@ document.addEventListener('DOMContentLoaded', () => {
             _pendingDays = days;
             setSdStatus('', '');
             resetPwInputs();
-            sdPwSection.style.display = 'block';
+            setDisplay(sdPwSection, 'block');
             if (sdPwInput) sdPwInput.focus();
         });
 
         // Cancel: hide password section
         if (sdCancelBtn) {
             sdCancelBtn.addEventListener('click', function () {
-                sdPwSection.style.display = 'none';
+                setDisplay(sdPwSection, 'none');
                 resetPwInputs();
                 setSdStatus('', '');
             });
@@ -9428,7 +9433,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (res.ok) {
                         sdStatus.textContent = days > 0 ? 'Self-destruct set: account deletes after ' + days + ' days of inactivity' : 'Self-destruct disabled';
                         sdStatus.style.color = '', sdStatus.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), sdStatus.classList.add('u-c7853c39');
-                        sdPwSection.style.display = 'none';
+                        setDisplay(sdPwSection, 'none');
                         resetPwInputs();
                     } else {
                         sdStatus.textContent = data.error || 'Failed to save';
@@ -9467,7 +9472,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var input = document.getElementById('friend-code-input');
                 if (input) input.value = '';
                 var err = document.getElementById('add-friend-error');
-                if (err) err.style.display = 'none';
+                if (err) setDisplay(err, 'none');
                 showModal('add-friend-modal');
                 return;
             }
@@ -9554,7 +9559,7 @@ document.addEventListener('DOMContentLoaded', () => {
     var settingsOpenProfileBtn = document.getElementById('settings-open-profile-btn');
     if (settingsOpenProfileBtn) {
         settingsOpenProfileBtn.addEventListener('click', function() {
-            document.getElementById('settings-modal').style.display = 'none';
+            setDisplay(document.getElementById('settings-modal'), 'none');
             if (user) openProfileModal(user.id);
         });
     }
@@ -9562,7 +9567,7 @@ document.addEventListener('DOMContentLoaded', () => {
     var settingsAvatar = document.getElementById('settings-profile-avatar');
     if (settingsAvatar) {
         settingsAvatar.addEventListener('click', function() {
-            document.getElementById('settings-modal').style.display = 'none';
+            setDisplay(document.getElementById('settings-modal'), 'none');
             if (user) openProfileModal(user.id);
         });
     }
@@ -9594,7 +9599,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (editBanner) {
                 editBanner.style.backgroundImage = '';
             }
-            document.getElementById('profile-banner-remove-btn').style.display = 'none';
+            setDisplay(document.getElementById('profile-banner-remove-btn'), 'none');
         });
         // Avatar upload
         document.getElementById('profile-avatar-upload-btn').addEventListener('click', function () {
@@ -9616,7 +9621,7 @@ document.addEventListener('DOMContentLoaded', () => {
             var dn = document.getElementById('profile-edit-display-name').value || 'U';
             avatarEl.innerHTML = '<div class="u-619874db" >' + escapeHtml(dn.charAt(0).toUpperCase()) + '</div>';
             avatarEl.style.background = document.getElementById('profile-edit-color').value || '#4fc3f7';
-            document.getElementById('profile-avatar-remove-btn').style.display = 'none';
+            setDisplay(document.getElementById('profile-avatar-remove-btn'), 'none');
         });
         // Banner crop confirm/cancel
         document.getElementById('profile-banner-crop-cancel').addEventListener('click', cancelBannerCrop);
@@ -9698,7 +9703,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (nnInput && nnPreview) {
             nnInput.addEventListener('input', function() {
                 nnPreview.textContent = this.value || '';
-                nnPreview.style.display = this.value ? 'block' : 'none';
+                setDisplay(nnPreview, this.value ? 'block' : 'none');
             });
         }
         var descInput = document.getElementById('profile-edit-description');
@@ -9707,10 +9712,10 @@ document.addEventListener('DOMContentLoaded', () => {
             descInput.addEventListener('input', function() {
                 if (this.value) {
                     descPreview.innerHTML = linkifyText(escapeHtml(this.value));
-                    descPreview.style.display = 'block';
+                    setDisplay(descPreview, 'block');
                 } else {
                     descPreview.textContent = '';
-                    descPreview.style.display = 'none';
+                    setDisplay(descPreview, 'none');
                 }
             });
         }
@@ -9819,7 +9824,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const fcRecoverBtn = document.getElementById('fc-recover-btn');
     const fcRegenBtn = document.getElementById('fc-regenerate-btn');
     if (fcCancelBtn) fcCancelBtn.addEventListener('click', function () {
-        document.getElementById('friend-code-password-modal').style.display = 'none';
+        setDisplay(document.getElementById('friend-code-password-modal'), 'none');
     });
     if (fcRecoverBtn) fcRecoverBtn.addEventListener('click', handleFriendCodeRecover);
     if (fcRegenBtn) fcRegenBtn.addEventListener('click', function () { handleFriendCodeRegenerate(); });
@@ -9861,20 +9866,20 @@ document.addEventListener('DOMContentLoaded', () => {
     function openScheduleModal() {
         var modal = document.getElementById('schedule-msg-modal');
         if (!modal) return;
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         // Default to 1 hour from now
         var now = new Date();
         now.setHours(now.getHours() + 1);
         document.getElementById('schedule-msg-date').value = now.toISOString().slice(0, 10);
         document.getElementById('schedule-msg-time').value = now.toTimeString().slice(0, 5);
         document.getElementById('schedule-msg-text').value = '';
-        document.getElementById('schedule-msg-error').style.display = 'none';
+        setDisplay(document.getElementById('schedule-msg-error'), 'none');
         renderScheduledList();
     }
 
     function closeScheduleModal() {
         var modal = document.getElementById('schedule-msg-modal');
-        if (modal) modal.style.display = 'none';
+        if (modal) setDisplay(modal, 'none');
     }
 
         function renderScheduledList() {
@@ -9969,11 +9974,11 @@ document.addEventListener('DOMContentLoaded', () => {
         var dateVal = document.getElementById('schedule-msg-date').value;
         var timeVal = document.getElementById('schedule-msg-time').value;
         var errEl = document.getElementById('schedule-msg-error');
-        if (!text) { errEl.textContent = 'Message cannot be empty'; errEl.style.display = ''; return; }
-        if (!dateVal || !timeVal) { errEl.textContent = 'Pick a date and time'; errEl.style.display = ''; return; }
+        if (!text) { errEl.textContent = 'Message cannot be empty'; setDisplay(errEl, ''); errEl.classList.remove('u-cb458930');; return; }
+        if (!dateVal || !timeVal) { errEl.textContent = 'Pick a date and time'; setDisplay(errEl, ''); errEl.classList.remove('u-cb458930');; return; }
         var sendAt = new Date(dateVal + 'T' + timeVal + ':00');
         if (isNaN(sendAt.getTime()) || sendAt.getTime() <= Date.now()) {
-            errEl.textContent = 'Schedule time must be in the future'; errEl.style.display = ''; return;
+            errEl.textContent = 'Schedule time must be in the future'; setDisplay(errEl, ''); errEl.classList.remove('u-cb458930');; return;
         }
         _scheduledMessages.push({
             text: text,
@@ -10148,9 +10153,9 @@ document.addEventListener('DOMContentLoaded', () => {
     var attachBtn = document.getElementById('attach-btn');
     
     function closeAttachPopup() {
-        if (attachPopup) attachPopup.style.display = 'none';
+        if (attachPopup) setDisplay(attachPopup, 'none');
         var dmenu = document.getElementById('disappear-menu');
-        if (dmenu) dmenu.style.display = 'none';
+        if (dmenu) setDisplay(dmenu, 'none');
     }
     
     function toggleAttachPopup() {
@@ -10159,7 +10164,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var isVisible = attachPopup.style.display !== 'none';
         closeAttachPopup();
         if (!isVisible) {
-            attachPopup.style.display = 'flex';
+            setDisplay(attachPopup, 'flex');
         }
     }
     
@@ -10326,36 +10331,36 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraCaptureModal.className = 'modal';
             _cameraCaptureModal.style.cssText = 'display:flex;z-index:2000;background:rgba(0,0,0,0.9);';
             _cameraCaptureModal.innerHTML = '<div class="camera-capture-content u-97eb3485" >'
-                + '<button class="camera-capture-close u-01073ed5" >&times;</button>'
+                + '<button class="camera-capture-close u-01073ed5" >' + icon('close') + '</button>'
                 + '<video class="u-e7e9cf5d" id="camera-capture-video" autoplay playsinline ></video>'
-                + '<div class="camera-countdown u-4793c3fa" id="camera-countdown" style="display:none"></div>'
+                + '<div class="camera-countdown u-4793c3fa u-cb458930" id="camera-countdown" ></div>'
                 // Timer row
-                + '<div class="camera-timer-row u-1cb91999" style="display:flex">'
-                + '<span class="u-da4463b9" >⏱</span>'
+                + '<div class="camera-timer-row u-1cb91999 u-f7dbba7a" >'
+                + '<span class="u-da4463b9" >' + icon('clock') + '</span>'
                 + '<button class="camera-timer-btn u-ab633f52" data-timer="0" >Instant</button>'
                 + '<button class="camera-timer-btn u-01674bb9" data-timer="3" >3s</button>'
                 + '<button class="camera-timer-btn u-01674bb9" data-timer="5" >5s</button>'
                 + '<button class="camera-timer-btn u-01674bb9" data-timer="10" >10s</button>'
-                + '<input class="u-c81256c9" type="number" id="camera-custom-timer" min="1" max="99" placeholder="s" style="display:none">'
+                + '<input class="u-c81256c9 u-cb458930" type="number" id="camera-custom-timer" min="1" max="99" placeholder="s" >'
                 + '</div>'
                 // Resolution selector for photo
-                + '<div class="camera-res-row u-d9d0ca43" style="display:flex">'
+                + '<div class="camera-res-row u-d9d0ca43 u-f7dbba7a" >'
                 + '<span class="u-13e3cfbc" >' + icon('monitor') + '</span>'
                 + '<button class="camera-res-btn u-0ee30450" data-res="720p" >720p</button>'
                 + '<button class="camera-res-btn u-01674bb9" data-res="1080p" >1080p</button>'
                 + '<button class="camera-res-btn u-01674bb9" data-res="4K" >4K</button>'
                 + '</div>'
-                + '<div class="camera-zoom-row u-c4cc10d3" style="display:none">'
+                + '<div class="camera-zoom-row u-c4cc10d3 u-cb458930" >'
                 + '<span class="u-13e3cfbc" >' + icon('search') + '</span>'
                 + '<input class="u-b97ec8b4" type="range" id="camera-zoom-slider" min="1" max="3" step="0.1" value="1" >'
                 + '<span class="u-09ecd9e1" id="camera-zoom-label" >1.0×</span>'
                 + '</div>'
-                + '<div class="u-97a80618" style="display:flex">'
-                + '<button class="camera-flash-btn u-289d12e3" style="display:flex" title="Flash">' + icon('flash') + '</button>'
-                + '<button class="camera-mirror-btn u-289d12e3" style="display:flex" title="Mirror">' + icon('mirror') + '</button>'
-                + '<button class="camera-flip-btn u-abb5a37c" style="display:flex">' + icon('flip') + '</button>'
-                + '<button class="camera-capture-btn u-96a4b844" style="display:flex"><div class="u-348991e0" ></div></button>'
-                + '<button class="camera-cancel-btn u-f9ab2ed1" style="display:flex">' + icon('close') + '</button>'
+                + '<div class="u-97a80618 u-f7dbba7a" >'
+                + '<button class="camera-flash-btn u-289d12e3 u-f7dbba7a"  title="Flash">' + icon('flash') + '</button>'
+                + '<button class="camera-mirror-btn u-289d12e3 u-f7dbba7a"  title="Mirror">' + icon('mirror') + '</button>'
+                + '<button class="camera-flip-btn u-abb5a37c u-f7dbba7a" >' + icon('flip') + '</button>'
+                + '<button class="camera-capture-btn u-96a4b844 u-f7dbba7a" ><div class="u-348991e0" ></div></button>'
+                + '<button class="camera-cancel-btn u-f9ab2ed1 u-f7dbba7a" >' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_cameraCaptureModal);
             _cameraCaptureVideo = _cameraCaptureModal.querySelector('#camera-capture-video');
@@ -10401,7 +10406,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 btn.style.color = _cameraCaptureFlashOn ? '#FFD700' : '#aaa';
                 btn.style.background = _cameraCaptureFlashOn ? 'rgba(255,215,0,0.25)' : 'rgba(255,255,255,0.15)';
                 // Show/hide floating brightness control (root-level, above overlay)
-                if (_cameraBrightnessCtrl) _cameraBrightnessCtrl.style.display = _cameraCaptureFlashOn ? 'flex' : 'none';
+                if (_cameraBrightnessCtrl) setDisplay(_cameraBrightnessCtrl, _cameraCaptureFlashOn ? 'flex' : 'none');
                 // Apply torch to video track if available (back camera)
                 if (_cameraCaptureStream && _cameraCaptureFacing === 'environment') {
                     var track = _cameraCaptureStream.getVideoTracks()[0];
@@ -10527,10 +10532,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     var customInput = document.getElementById('camera-custom-timer');
                     if (timer === 0) {
                         _cameraCaptureTimer = 0;
-                        if (customInput) { customInput.style.display = 'none'; customInput.value = ''; }
+                        if (customInput) { setDisplay(customInput, 'none'); customInput.value = ''; }
                     } else {
                         _cameraCaptureTimer = timer;
-                        if (customInput) { customInput.style.display = 'none'; customInput.value = ''; }
+                        if (customInput) { setDisplay(customInput, 'none'); customInput.value = ''; }
                     }
                 });
             });
@@ -10543,7 +10548,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         b.style.color = '', b.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), b.classList.add('u-1d85e1b4');
                         b.style.borderColor = '', b.classList.remove('u-f37f29a3', 'u-6b7e0115'), b.classList.add('u-f37f29a3');
                     });
-                    customTimerInput.style.display = '';
+                    setDisplay(customTimerInput, ''); customTimerInput.classList.remove('u-cb458930');;
                 });
                 customTimerInput.addEventListener('input', function () {
                     var val = parseInt(customTimerInput.value, 10);
@@ -10568,27 +10573,27 @@ document.addEventListener('DOMContentLoaded', () => {
             _cameraPhotoPreviewEl.style.cssText = 'display:none;z-index:2001;background:rgba(0,0,0,0.95);';
             _cameraPhotoPreviewEl.innerHTML = '<div class="camera-capture-content u-97eb3485" >'
                 + '<img class="u-13a8174d" id="camera-photo-preview-img" >'
-                + '<div class="u-c507e864" style="display:flex">'
-                + '<button class="camera-retake-btn u-57a959da" style="display:flex">' + icon('refresh') + ' Retake</button>'
-                + '<button class="camera-accept-btn u-d7ccf639" style="display:flex"><div class="u-72370601" style="display:flex">' + icon('check') + '</div></button>'
-                + '<button class="camera-cancel-btn u-dd89cb6a" style="display:flex">' + icon('close') + '</button>'
+                + '<div class="u-c507e864 u-f7dbba7a" >'
+                + '<button class="camera-retake-btn u-57a959da u-f7dbba7a" >' + icon('refresh') + ' Retake</button>'
+                + '<button class="camera-accept-btn u-d7ccf639 u-f7dbba7a" ><div class="u-72370601 u-f7dbba7a" >' + icon('check') + '</div></button>'
+                + '<button class="camera-cancel-btn u-dd89cb6a u-f7dbba7a" >' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_cameraPhotoPreviewEl);
             
             _cameraPhotoPreviewEl.querySelector('.camera-retake-btn').addEventListener('click', function () {
-                _cameraPhotoPreviewEl.style.display = 'none';
+                setDisplay(_cameraPhotoPreviewEl, 'none');
                 if (_cameraPhotoPreviewData) {
                     URL.revokeObjectURL(_cameraPhotoPreviewData.url);
                     _cameraPhotoPreviewData = null;
                 }
-                _cameraCaptureModal.style.display = 'flex';
+                setDisplay(_cameraCaptureModal, 'flex');
                 startCameraCaptureStream();
             });
             _cameraPhotoPreviewEl.querySelector('.camera-accept-btn').addEventListener('click', function () {
                 if (!_cameraPhotoPreviewData) return;
                 var blob = _cameraPhotoPreviewData.blob;
                 var url = _cameraPhotoPreviewData.url;
-                _cameraPhotoPreviewEl.style.display = 'none';
+                setDisplay(_cameraPhotoPreviewEl, 'none');
                 closeCameraCapture();
                 var file = new File([blob], 'Photo_' + Date.now() + '.png', { type: 'image/png' });
                 if (url) URL.revokeObjectURL(url);
@@ -10597,7 +10602,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 showUploadModal();
             });
             _cameraPhotoPreviewEl.querySelector('.camera-cancel-btn').addEventListener('click', function () {
-                _cameraPhotoPreviewEl.style.display = 'none';
+                setDisplay(_cameraPhotoPreviewEl, 'none');
                 if (_cameraPhotoPreviewData) {
                     URL.revokeObjectURL(_cameraPhotoPreviewData.url);
                     _cameraPhotoPreviewData = null;
@@ -10606,14 +10611,14 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         
-        _cameraCaptureModal.style.display = 'flex';
+        setDisplay(_cameraCaptureModal, 'flex');
         startCameraCaptureStream();
     }
     
     function startCountdown() {
         if (!_cameraCaptureVideo) return;
         var remaining = _cameraCaptureTimer;
-        _cameraCaptureCountdownEl.style.display = '';
+        setDisplay(_cameraCaptureCountdownEl, ''); _cameraCaptureCountdownEl.classList.remove('u-cb458930');;
         _cameraCaptureCountdownEl.textContent = remaining;
         if (_cameraCaptureCountdownTimer) { clearInterval(_cameraCaptureCountdownTimer); }
         _cameraCaptureCountdownTimer = setInterval(function () {
@@ -10621,7 +10626,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (remaining <= 0) {
                 clearInterval(_cameraCaptureCountdownTimer);
                 _cameraCaptureCountdownTimer = null;
-                _cameraCaptureCountdownEl.style.display = 'none';
+                setDisplay(_cameraCaptureCountdownEl, 'none');
                 captureCameraPhoto();
             } else {
                 _cameraCaptureCountdownEl.textContent = remaining;
@@ -10743,9 +10748,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         _cameraZoomSlider.max = _cameraZoomMax;
                         _cameraZoomSlider.step = (caps.zoom.step !== undefined) ? caps.zoom.step : 0.1;
                     }
-                    if (zoomRow) zoomRow.style.display = '';
+                    if (zoomRow) setDisplay(zoomRow, ''); zoomRow.classList.remove('u-cb458930');;
                 } else {
-                    if (zoomRow) zoomRow.style.display = 'none';
+                    if (zoomRow) setDisplay(zoomRow, 'none');
                 }
             }
             // If flash was on and back camera, re-enable torch
@@ -10773,8 +10778,8 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(_cameraCapturePreTimer);
             _cameraCapturePreTimer = null;
         }
-        if (_cameraCaptureCountdownEl) _cameraCaptureCountdownEl.style.display = 'none';
-        if (_cameraCaptureFlashEl) _cameraCaptureFlashEl.style.display = 'none';
+        if (_cameraCaptureCountdownEl) setDisplay(_cameraCaptureCountdownEl, 'none');
+        if (_cameraCaptureFlashEl) setDisplay(_cameraCaptureFlashEl, 'none');
         if (_cameraCaptureStream) {
             _cameraCaptureStream.getTracks().forEach(function (t) { t.stop(); });
             _cameraCaptureStream = null;
@@ -10851,7 +10856,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 _cameraPhotoPreviewData = { blob: blob, url: url };
                 var previewImg = document.getElementById('camera-photo-preview-img');
                 if (previewImg) previewImg.src = url;
-                _cameraCaptureModal.style.display = 'none';
+                setDisplay(_cameraCaptureModal, 'none');
                 
                 // If flash is on: keep the camera stream (and torch) alive during
                 // the post-capture flash hold so the subject stays lit. The stream
@@ -10862,23 +10867,23 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     _cameraFlashTimer = setTimeout(function () {
                         closeCameraCaptureStream();
-                        if (_cameraCaptureFlashEl) _cameraCaptureFlashEl.style.display = 'none';
+                        if (_cameraCaptureFlashEl) setDisplay(_cameraCaptureFlashEl, 'none');
                         _cameraFlashTimer = null;
                     }, 1000);
                 } else {
                     // No flash: tear down immediately
                     closeCameraCaptureStream();
-                    if (_cameraCaptureFlashEl) _cameraCaptureFlashEl.style.display = 'none';
+                    if (_cameraCaptureFlashEl) setDisplay(_cameraCaptureFlashEl, 'none');
                 }
                 
-                _cameraPhotoPreviewEl.style.display = 'flex';
+                setDisplay(_cameraPhotoPreviewEl, 'flex');
             }, 'image/png');
         }
         
         if (_cameraCaptureFlashOn && _cameraCaptureFlashEl) {
             // Flash on: show overlay, wait 1s for torch/exposure to settle, capture,
             // then keep flash and stream alive for 1s more after capture
-            _cameraCaptureFlashEl.style.display = '';
+            setDisplay(_cameraCaptureFlashEl, ''); _cameraCaptureFlashEl.classList.remove('u-cb458930');;
             _cameraCapturePreTimer = setTimeout(function () {
                 _cameraCapturePreTimer = null;
                 if (typeof requestAnimationFrame !== 'undefined') {
@@ -10899,14 +10904,14 @@ document.addEventListener('DOMContentLoaded', () => {
     
     function closeCameraCapture() {
         closeCameraCaptureStream();
-        if (_cameraCaptureModal) _cameraCaptureModal.style.display = 'none';
-        if (_cameraPhotoPreviewEl) _cameraPhotoPreviewEl.style.display = 'none';
+        if (_cameraCaptureModal) setDisplay(_cameraCaptureModal, 'none');
+        if (_cameraPhotoPreviewEl) setDisplay(_cameraPhotoPreviewEl, 'none');
         if (_cameraPhotoPreviewData) {
             URL.revokeObjectURL(_cameraPhotoPreviewData.url);
             _cameraPhotoPreviewData = null;
         }
-        if (_cameraCaptureFlashEl) _cameraCaptureFlashEl.style.display = 'none';
-        if (_cameraBrightnessCtrl) _cameraBrightnessCtrl.style.display = 'none';
+        if (_cameraCaptureFlashEl) setDisplay(_cameraCaptureFlashEl, 'none');
+        if (_cameraBrightnessCtrl) setDisplay(_cameraBrightnessCtrl, 'none');
     }
     
     // --- Video recording ---
@@ -10959,10 +10964,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 _videoRecFlashOverlay = document.getElementById('video-rec-brightness-overlay');
             }
             if (_videoRecFlashOverlay) {
-                _videoRecFlashOverlay.style.display = enable ? '' : 'none';
+                setDisplay(_videoRecFlashOverlay, enable ? '' : 'none');
             }
         } else {
-            if (_videoRecFlashOverlay) _videoRecFlashOverlay.style.display = 'none';
+            if (_videoRecFlashOverlay) setDisplay(_videoRecFlashOverlay, 'none');
         }
     }
     
@@ -10982,26 +10987,26 @@ document.addEventListener('DOMContentLoaded', () => {
                 + '<button class="video-rec-close u-01073ed5" >&times;</button>'
                 + '<video class="u-a511b8ad" id="video-rec-preview" autoplay playsinline muted ></video>'
                 // Zoom row
-                + '<div class="video-rec-zoom-row u-c4cc10d3" style="display:none">'
+                + '<div class="video-rec-zoom-row u-c4cc10d3 u-cb458930" >'
                 + '<span class="u-13e3cfbc" >' + icon('search') + '</span>'
                 + '<input class="u-b97ec8b4" type="range" id="video-rec-zoom-slider" min="1" max="3" step="0.1" value="1" >'
                 + '<span class="u-09ecd9e1" id="video-rec-zoom-label" >1.0×</span>'
                 + '</div>'
                 // Resolution selector
-                + '<div class="video-rec-res-row u-d9d0ca43" style="display:flex">'
+                + '<div class="video-rec-res-row u-d9d0ca43 u-f7dbba7a" >'
                 + '<span class="u-13e3cfbc" >' + icon('monitor') + '</span>'
                 + '<button class="video-rec-res-btn u-0ee30450" data-res="720p" >720p</button>'
                 + '<button class="video-rec-res-btn u-01674bb9" data-res="1080p" >1080p</button>'
                 + '<button class="video-rec-res-btn u-01674bb9" data-res="4K" >4K</button>'
                 + '</div>'
-                + '<div class="u-e9022760" style="display:flex">'
+                + '<div class="u-e9022760 u-f7dbba7a" >'
                 + '<span class="u-3e3c3fbd" id="video-rec-timer" >0:00</span>'
-                + '<button class="u-fddf7c3f" id="video-rec-flash-btn" style="display:flex" title="Flash">' + icon('sun') + '</button>'
-                + '<button class="u-fddf7c3f" id="video-rec-mirror-btn" style="display:flex" title="Mirror">' + icon('mirror') + '</button>'
-                + '<button class="u-01742899" id="video-rec-flip-btn" style="display:flex" title="Flip camera">' + icon('flip') + '</button>'
-                + '<button class="u-fab4d0c2" id="video-rec-toggle-btn" style="display:flex"><div class="u-b4d0bdf6" ></div></button>'
-                + '<button class="u-b07e007e" id="video-rec-finish-btn" style="display:none">' + icon('check') + '</button>'
-                + '<button class="video-rec-cancel u-9dd24f8e" style="display:flex">' + icon('close') + '</button>'
+                + '<button class="u-fddf7c3f u-f7dbba7a" id="video-rec-flash-btn"  title="Flash">' + icon('sun') + '</button>'
+                + '<button class="u-fddf7c3f u-f7dbba7a" id="video-rec-mirror-btn"  title="Mirror">' + icon('mirror') + '</button>'
+                + '<button class="u-01742899 u-f7dbba7a" id="video-rec-flip-btn"  title="Flip camera">' + icon('flip') + '</button>'
+                + '<button class="u-fab4d0c2 u-f7dbba7a" id="video-rec-toggle-btn" ><div class="u-b4d0bdf6" ></div></button>'
+                + '<button class="u-b07e007e u-cb458930" id="video-rec-finish-btn" >' + icon('check') + '</button>'
+                + '<button class="video-rec-cancel u-9dd24f8e u-f7dbba7a" >' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_videoRecModal);
             _videoRecVideo = _videoRecModal.querySelector('#video-rec-preview');
@@ -11118,7 +11123,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 btn.style.color = _videoRecFlashOn ? '#FFD700' : '#aaa';
                 btn.style.background = _videoRecFlashOn ? 'rgba(255,215,0,0.25)' : 'rgba(255,255,255,0.15)';
                 // Show/hide floating brightness control (root-level, above overlay)
-                if (_videoBrightnessCtrl) _videoBrightnessCtrl.style.display = _videoRecFlashOn ? 'flex' : 'none';
+                if (_videoBrightnessCtrl) setDisplay(_videoBrightnessCtrl, _videoRecFlashOn ? 'flex' : 'none');
                 setVideoRecFlash(_videoRecFlashOn);
                 if (_videoRecFlashOverlay) {
                     _videoRecFlashOverlay.style.background = 'rgba(255,255,255,' + (_videoRecFlashIntensity / 100) + ')';
@@ -11163,20 +11168,20 @@ document.addEventListener('DOMContentLoaded', () => {
             _videoRecPreviewEl.innerHTML = '<div class="u-97eb3485" >'
                 + '<video class="u-e7e9cf5d" id="video-rec-preview-playback" autoplay loop playsinline muted ></video>'
                 + '<div class="u-0dea4edb" id="video-rec-preview-duration" ></div>'
-                + '<div class="u-c507e864" style="display:flex">'
-                + '<button class="video-rec-preview-retake u-57a959da" style="display:flex">' + icon('refresh') + ' Retake</button>'
-                + '<button class="video-rec-preview-accept u-d7ccf639" style="display:flex"><div class="u-72370601" style="display:flex">' + icon('check') + '</div></button>'
-                + '<button class="video-rec-preview-cancel u-dd89cb6a" style="display:flex">' + icon('close') + '</button>'
+                + '<div class="u-c507e864 u-f7dbba7a" >'
+                + '<button class="video-rec-preview-retake u-57a959da u-f7dbba7a" >' + icon('refresh') + ' Retake</button>'
+                + '<button class="video-rec-preview-accept u-d7ccf639 u-f7dbba7a" ><div class="u-72370601 u-f7dbba7a" >' + icon('check') + '</div></button>'
+                + '<button class="video-rec-preview-cancel u-dd89cb6a u-f7dbba7a" >' + icon('close') + '</button>'
                 + '</div></div>';
             document.body.appendChild(_videoRecPreviewEl);
             
             _videoRecPreviewEl.querySelector('.video-rec-preview-retake').addEventListener('click', function () {
-                _videoRecPreviewEl.style.display = 'none';
+                setDisplay(_videoRecPreviewEl, 'none');
                 if (_videoRecPreviewData) {
                     URL.revokeObjectURL(_videoRecPreviewData.url);
                     _videoRecPreviewData = null;
                 }
-                _videoRecModal.style.display = 'flex';
+                setDisplay(_videoRecModal, 'flex');
                 _videoRecFacing = _videoRecFacing || 'environment';
                 startCameraStreamForVideo();
             });
@@ -11184,9 +11189,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!_videoRecPreviewData) return;
                 var blob = _videoRecPreviewData.blob;
                 var url = _videoRecPreviewData.url;
-                _videoRecPreviewEl.style.display = 'none';
+                setDisplay(_videoRecPreviewEl, 'none');
                 // Close the recording modal if it's still visible
-                if (_videoRecModal) _videoRecModal.style.display = 'none';
+                if (_videoRecModal) setDisplay(_videoRecModal, 'none');
                 closeVideoRecording();
                 var file = new File([blob], 'Video_' + Date.now() + '.webm', { type: 'video/webm' });
                 if (url) URL.revokeObjectURL(url);
@@ -11195,7 +11200,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 showUploadModal();
             });
             _videoRecPreviewEl.querySelector('.video-rec-preview-cancel').addEventListener('click', function () {
-                _videoRecPreviewEl.style.display = 'none';
+                setDisplay(_videoRecPreviewEl, 'none');
                 if (_videoRecPreviewData) {
                     URL.revokeObjectURL(_videoRecPreviewData.url);
                     _videoRecPreviewData = null;
@@ -11204,7 +11209,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         
-        _videoRecModal.style.display = 'flex';
+        setDisplay(_videoRecModal, 'flex');
         _videoRecFacing = 'environment';
         startCameraStreamForVideo();
     }
@@ -11238,9 +11243,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         _videoRecZoomSlider.max = _videoRecZoomMax;
                         _videoRecZoomSlider.step = (caps.zoom.step !== undefined) ? caps.zoom.step : 0.1;
                     }
-                    if (zoomRow) zoomRow.style.display = '';
+                    if (zoomRow) setDisplay(zoomRow, ''); zoomRow.classList.remove('u-cb458930');;
                 } else {
-                    if (zoomRow) zoomRow.style.display = 'none';
+                    if (zoomRow) setDisplay(zoomRow, 'none');
                 }
             }
             // Re-enable flash if it was on
@@ -11383,9 +11388,9 @@ document.addEventListener('DOMContentLoaded', () => {
         _videoRecTimer = setInterval(updateVideoRecTimer, 200);
         // Show the finish (✓) button and hide cancel during recording
         var finishBtn = document.getElementById('video-rec-finish-btn');
-        if (finishBtn) { finishBtn.style.display = 'flex'; }
+        if (finishBtn) { setDisplay(finishBtn, 'flex'); }
         var cancelBtn = document.querySelector('.video-rec-cancel');
-        if (cancelBtn) { cancelBtn.style.display = 'none'; }
+        if (cancelBtn) { setDisplay(cancelBtn, 'none'); }
         // Change button to recording state: white circle with red square inside
         var btn = document.getElementById('video-rec-toggle-btn');
         if (btn) {
@@ -11414,11 +11419,11 @@ document.addEventListener('DOMContentLoaded', () => {
             toggleBtn.style.boxShadow = '', toggleBtn.classList.remove('u-fd59c43f', 'u-50e90d8f', 'u-9456933b'), toggleBtn.classList.add('u-9456933b');
         }
         var finishBtn = document.getElementById('video-rec-finish-btn');
-        if (finishBtn) finishBtn.style.display = 'none';
+        if (finishBtn) setDisplay(finishBtn, 'none');
         var cancelBtn = document.querySelector('.video-rec-cancel');
-        if (cancelBtn) cancelBtn.style.display = 'flex';
+        if (cancelBtn) setDisplay(cancelBtn, 'flex');
         closeCameraStreamForVideo();
-        _videoRecModal.style.display = 'none';
+        setDisplay(_videoRecModal, 'none');
         _videoRecorder = null;
         // Show preview instead of directly uploading
         var url = URL.createObjectURL(blob);
@@ -11438,7 +11443,7 @@ document.addEventListener('DOMContentLoaded', () => {
             var s = elapsed % 60;
             durationEl.textContent = 'Duration: ' + m + ':' + (s < 10 ? '0' : '') + s;
         }
-        _videoRecPreviewEl.style.display = 'flex';
+        setDisplay(_videoRecPreviewEl, 'flex');
     }
     
     function closeVideoRecording() {
@@ -11456,8 +11461,8 @@ document.addEventListener('DOMContentLoaded', () => {
         _videoRecorder = null;
         _videoRecChunks = [];
         _videoRecFlashOn = false;
-        if (_videoRecFlashOverlay) _videoRecFlashOverlay.style.display = 'none';
-        if (_videoBrightnessCtrl) _videoBrightnessCtrl.style.display = 'none';
+        if (_videoRecFlashOverlay) setDisplay(_videoRecFlashOverlay, 'none');
+        if (_videoBrightnessCtrl) setDisplay(_videoBrightnessCtrl, 'none');
         
         if (_videoRecStream) {
             // Turn off torch before stopping
@@ -11470,12 +11475,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (_videoRecVideo) _videoRecVideo.srcObject = null;
         // Clean up video preview overlay
-        if (_videoRecPreviewEl) _videoRecPreviewEl.style.display = 'none';
+        if (_videoRecPreviewEl) setDisplay(_videoRecPreviewEl, 'none');
         if (_videoRecPreviewData) {
             URL.revokeObjectURL(_videoRecPreviewData.url);
             _videoRecPreviewData = null;
         }
-        if (_videoRecModal) _videoRecModal.style.display = 'none';
+        if (_videoRecModal) setDisplay(_videoRecModal, 'none');
     }
     
     // Simple click-to-record audio (bar shows Send + Cancel immediately) with live waveform
@@ -11504,11 +11509,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     function showRecordingBar(show) {
-        if (recordingBar) recordingBar.style.display = show ? '' : 'none';
-        if (recordingSendBtn) recordingSendBtn.style.display = show ? '' : 'none';
-        if (recordingCancelBtn) recordingCancelBtn.style.display = show ? '' : 'none';
+        if (recordingBar) setDisplay(recordingBar, show ? '' : 'none');
+        if (recordingSendBtn) setDisplay(recordingSendBtn, show ? '' : 'none');
+        if (recordingCancelBtn) setDisplay(recordingCancelBtn, show ? '' : 'none');
         if (recordingWaveformCanvas) {
-            recordingWaveformCanvas.style.display = show ? '' : 'none';
+            setDisplay(recordingWaveformCanvas, show ? '' : 'none');
             if (show) {
                 recordingWaveformCanvas.width = recordingWaveformCanvas.offsetWidth || 120;
                 recordingWaveformCanvas.height = recordingWaveformCanvas.offsetHeight || 32;
@@ -11805,7 +11810,7 @@ document.addEventListener('DOMContentLoaded', () => {
             gallery.querySelectorAll('.msg-gallery-item').forEach(item => {
                 const isTarget = parseInt(item.dataset.idx) === idx;
                 item.classList.toggle('active', isTarget);
-                item.style.display = isTarget ? '' : 'none';
+                setDisplay(item, isTarget ? '' : 'none');
             });
             // Update strip
             gallery.querySelectorAll('.msg-gallery-strip-item').forEach(item => {
@@ -11881,7 +11886,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var modal = document.getElementById(modalId);
         if (!modal) return;
         modal.addEventListener('click', function (e) {
-            if (e.target === modal) modal.style.display = 'none';
+            if (e.target === modal) setDisplay(modal, 'none');
         });
     }
     // Apply to all relevant modals
@@ -11919,7 +11924,7 @@ document.addEventListener('DOMContentLoaded', () => {
     /** Hide a layer that has no closer of its own (panels, drawers, bubbles). */
     function boxHideLayer(el) {
         el.classList.remove('open', 'active', 'show');
-        if (window.getComputedStyle(el).display !== 'none') el.style.display = 'none';
+        if (window.getComputedStyle(el).display !== 'none') setDisplay(el, 'none');
     }
 
     /**
@@ -11982,7 +11987,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 closeUploadModal();
                 return true;
             }
-            el.style.display = 'none';
+            setDisplay(el, 'none');
             if (el.id === 'settings-modal') {
                 if (window._stopRingTrimPreview) window._stopRingTrimPreview();
                 if (window._stopNotifTrimPreview) window._stopNotifTrimPreview();
@@ -12058,13 +12063,13 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('cancel-server-choice').addEventListener('click', () => hideModal('server-choice-modal'));
     document.getElementById('choice-create-server').addEventListener('click', () => {
         hideModal('server-choice-modal');
-        document.getElementById('create-server-modal').style.display = 'flex';
+        setDisplay(document.getElementById('create-server-modal'), 'flex');
         document.getElementById('new-server-name').value = '';
         document.getElementById('new-server-name').focus();
     });
     document.getElementById('choice-join-server').addEventListener('click', () => {
         hideModal('server-choice-modal');
-        document.getElementById('join-server-modal').style.display = 'flex';
+        setDisplay(document.getElementById('join-server-modal'), 'flex');
         document.getElementById('invite-code-input').value = '';
         document.getElementById('invite-code-input').focus();
     });
@@ -12108,7 +12113,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('leave-server-btn').addEventListener('click', leaveServer);
     document.getElementById('server-settings-btn').addEventListener('click', openServerSettings);
     document.getElementById('close-server-settings').addEventListener('click', () => {
-        document.getElementById('server-settings-modal').style.display = 'none';
+        setDisplay(document.getElementById('server-settings-modal'), 'none');
     });
     
     // Server picture upload
@@ -12126,7 +12131,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 serverPictureCropState.image = img;
                 serverPictureCropState.naturalWidth = img.naturalWidth;
                 serverPictureCropState.naturalHeight = img.naturalHeight;
-                document.getElementById('server-picture-crop-container').style.display = 'block';
+                setDisplay(document.getElementById('server-picture-crop-container'), 'block');
                 var cropImg = document.getElementById('server-picture-crop-image');
                 cropImg.src = ev.target.result;
                 cropImg.onload = function () {
@@ -12144,14 +12149,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         frame.style.width = dispW + 'px';
                         frame.style.height = dispH + 'px';
                         cropImg.style.cssText = 'width:' + dispW + 'px;height:' + dispH + 'px;display:block;position:absolute;top:0;left:0;';
-                        document.getElementById('server-picture-crop-overlay').style.display = '';
+                        setDisplay(document.getElementById('server-picture-crop-overlay'), ''); document.getElementById('server-picture-crop-overlay').classList.remove('u-cb458930');;
                         initServerPictureCropBox(cropImg);
                         document.getElementById('server-picture-crop-info').textContent = 'Drag or resize the square to select the area to keep. It will be resized to 420x420.';
                     } else {
                         frame.style.width = '';
                         frame.style.height = 'auto';
                         cropImg.style.cssText = 'width:100%;display:block;';
-                        document.getElementById('server-picture-crop-overlay').style.display = 'none';
+                        setDisplay(document.getElementById('server-picture-crop-overlay'), 'none');
                         document.getElementById('server-picture-crop-info').textContent = 'Image is already ' + img.naturalWidth + 'x' + img.naturalHeight + '. It will be saved as-is.';
                         serverPictureCropState.cropX = 0;
                         serverPictureCropState.cropY = 0;
@@ -12166,7 +12171,7 @@ document.addEventListener('DOMContentLoaded', () => {
         e.target.value = '';
     });
     document.getElementById('server-picture-crop-cancel').addEventListener('click', function () {
-        document.getElementById('server-picture-crop-container').style.display = 'none';
+        setDisplay(document.getElementById('server-picture-crop-container'), 'none');
         if (serverPictureCropState.cleanupCropListeners) serverPictureCropState.cleanupCropListeners();
         serverPictureCropState = { file: null, image: null, naturalWidth: 0, naturalHeight: 0, cropX: 0, cropY: 0, cropSize: 420, maxCropSize: 0 };
     });
@@ -12276,7 +12281,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!modal || !video) return;
 
         closeQrScanner();
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
 
         navigator.mediaDevices.getUserMedia({ video: { facingMode: _qrScannerFacing, width: { ideal: 640 }, height: { ideal: 640 } } }).then(function (stream) {
             qrScannerStream = stream;
@@ -12330,7 +12335,7 @@ document.addEventListener('DOMContentLoaded', () => {
             qrScannerTimer = requestAnimationFrame(scanFrame);
         }).catch(function () {
             alert('Camera access denied.');
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
         });
     }
 
@@ -12340,7 +12345,7 @@ document.addEventListener('DOMContentLoaded', () => {
         var modal = document.getElementById('qr-scanner-modal');
         var video = document.getElementById('qr-scanner-video');
         if (video) video.srcObject = null;
-        if (modal) modal.style.display = 'none';
+        if (modal) setDisplay(modal, 'none');
     }
 
     // Wire scan buttons
@@ -12484,9 +12489,9 @@ async function getRingtoneUrl() {
 
 function showNotifPlaying() {
     var stopBtn = document.getElementById('notif-sound-stop-btn');
-    if (stopBtn) stopBtn.style.display = '';
+    if (stopBtn) setDisplay(stopBtn, ''); stopBtn.classList.remove('u-cb458930');;
     var testBtn = document.getElementById('notif-sound-test-btn');
-    if (testBtn) testBtn.style.display = 'none';
+    if (testBtn) setDisplay(testBtn, 'none');
     var dur = _notifCurrentDuration > 0 ? _notifCurrentDuration * 1000 : 1500;
     startNotifVisualizer(dur);
 }
@@ -12504,11 +12509,11 @@ function stopNotifVisualizer() {
     if (_notifVisTimer) { clearTimeout(_notifVisTimer); _notifVisTimer = null; }
     if (_notifVisCtx) { try { _notifVisCtx.close(); } catch (e) {} _notifVisCtx = null; }
     var canvas = document.getElementById('notif-visualizer');
-    if (canvas) canvas.style.display = 'none';
+    if (canvas) setDisplay(canvas, 'none');
     var stopBtn = document.getElementById('notif-sound-stop-btn');
-    if (stopBtn) stopBtn.style.display = 'none';
+    if (stopBtn) setDisplay(stopBtn, 'none');
     var testBtn = document.getElementById('notif-sound-test-btn');
-    if (testBtn) testBtn.style.display = '';
+    if (testBtn) setDisplay(testBtn, ''); testBtn.classList.remove('u-cb458930');;
 }
 
 function playNotificationSound(force) {
@@ -12686,11 +12691,11 @@ function stopRingVisualizer() {
     if (_ringVisTimer) { clearTimeout(_ringVisTimer); _ringVisTimer = null; }
     if (_ringVisCtx) { try { _ringVisCtx.close(); } catch (e) {} _ringVisCtx = null; }
     var canvas = document.getElementById('ringtone-visualizer');
-    if (canvas) canvas.style.display = 'none';
+    if (canvas) setDisplay(canvas, 'none');
     var stopBtn = document.getElementById('ringtone-stop-btn');
-    if (stopBtn) stopBtn.style.display = 'none';
+    if (stopBtn) setDisplay(stopBtn, 'none');
     var testBtn = document.getElementById('ringtone-test-btn');
-    if (testBtn) testBtn.style.display = '';
+    if (testBtn) setDisplay(testBtn, ''); testBtn.classList.remove('u-cb458930');;
 }
 
 function startRingVisualizer(durationMs) {
@@ -12701,7 +12706,7 @@ function startRingVisualizer(durationMs) {
     if (_ringVisTimer) { clearTimeout(_ringVisTimer); _ringVisTimer = null; }
     if (_ringVisCtx) { try { _ringVisCtx.close(); } catch (e) {} _ringVisCtx = null; }
 
-    canvas.style.display = '';
+    setDisplay(canvas, ''); canvas.classList.remove('u-cb458930');;
     canvas.width = canvas.offsetWidth || 280;
     canvas.height = canvas.offsetHeight || 50;
 
@@ -12710,7 +12715,7 @@ function startRingVisualizer(durationMs) {
     try {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         _ringVisCtx = audioCtx;
-    } catch (e) { canvas.style.display = 'none'; return; }
+    } catch (e) { setDisplay(canvas, 'none'); return; }
     var analyser = audioCtx.createAnalyser();
     analyser.fftSize = 64;
     var bufferLength = analyser.frequencyBinCount;
@@ -12729,12 +12734,12 @@ function startRingVisualizer(durationMs) {
         var elapsed = Date.now() - startTime;
         if (elapsed > duration) {
             audioCtx.close();
-            canvas.style.display = 'none';
+            setDisplay(canvas, 'none');
             _ringVisTimer = null;
             var stopBtn = document.getElementById('ringtone-stop-btn');
-            if (stopBtn) stopBtn.style.display = 'none';
+            if (stopBtn) setDisplay(stopBtn, 'none');
             var testBtn = document.getElementById('ringtone-test-btn');
-            if (testBtn) testBtn.style.display = '';
+            if (testBtn) setDisplay(testBtn, ''); testBtn.classList.remove('u-cb458930');;
             return;
         }
         _ringVisTimer = setTimeout(draw, 50);
@@ -12771,7 +12776,7 @@ function startNotifVisualizer(durationMs) {
     if (_notifVisTimer) { clearTimeout(_notifVisTimer); _notifVisTimer = null; }
     if (_notifVisCtx) { try { _notifVisCtx.close(); } catch (e) {} _notifVisCtx = null; }
 
-    canvas.style.display = '';
+    setDisplay(canvas, ''); canvas.classList.remove('u-cb458930');;
     canvas.width = canvas.offsetWidth || 280;
     canvas.height = canvas.offsetHeight || 50;
 
@@ -12782,7 +12787,7 @@ function startNotifVisualizer(durationMs) {
     try {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         _notifVisCtx = audioCtx;
-    } catch (e) { canvas.style.display = 'none'; return; }
+    } catch (e) { setDisplay(canvas, 'none'); return; }
     var analyser = audioCtx.createAnalyser();
     analyser.fftSize = 64;
     var bufferLength = analyser.frequencyBinCount;
@@ -12804,7 +12809,7 @@ function startNotifVisualizer(durationMs) {
         var elapsed = Date.now() - startTime;
         if (elapsed > duration) {
             audioCtx.close();
-            canvas.style.display = 'none';
+            setDisplay(canvas, 'none');
             _notifVisTimer = null;
             return;
         }
@@ -12986,10 +12991,10 @@ function showMissedActivityNotification(newDms, newServerMsgs) {
     var toast = document.getElementById('mention-toast');
     if (toast) {
         toast.innerHTML = icon('send') + ' ' + escapeHtml(msg);
-        toast.style.display = 'block';
+        setDisplay(toast, 'block');
         toast.style.background = '', toast.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), toast.classList.add('u-b57bdb15');
         toast.onclick = function () {
-            toast.style.display = 'none';
+            setDisplay(toast, 'none');
             toast.onclick = null;
             // Clear missed-summary badge keys since user is acknowledging them
             delete unreadDms['__missed__'];
@@ -13006,7 +13011,7 @@ function showMissedActivityNotification(newDms, newServerMsgs) {
         };
         setTimeout(function () {
             if (toast.style.display !== 'none') {
-                toast.style.display = 'none';
+                setDisplay(toast, 'none');
                 toast.onclick = null;
             }
         }, 10000);
@@ -13215,7 +13220,7 @@ async function restoreNotificationSoundFromServer() {
                 var fileNameEl = document.getElementById('notif-sound-file-name');
                 if (fileNameEl && displayName) {
                     fileNameEl.textContent = displayName;
-                    fileNameEl.style.display = '';
+                    setDisplay(fileNameEl, ''); fileNameEl.classList.remove('u-cb458930');;
                 }
                 resolve();
             };
@@ -13301,7 +13306,7 @@ async function restoreRingtoneFromServer() {
                 var fileNameEl = document.getElementById('ringtone-file-name');
                 if (fileNameEl && displayName) {
                     fileNameEl.textContent = displayName;
-                    fileNameEl.style.display = '';
+                    setDisplay(fileNameEl, ''); fileNameEl.classList.remove('u-cb458930');;
                 }
                 resolve();
             };
@@ -13373,7 +13378,7 @@ function updateMentionsBadge() {
     for (var sid in unreadMentionsByServer) {
         if (unreadMentionsByServer.hasOwnProperty(sid)) total += unreadMentionsByServer[sid];
     }
-    badge.style.display = total > 0 ? '' : 'none';
+    setDisplay(badge, total > 0 ? '' : 'none');
 }
 
 function clearAllMentionItems() {
@@ -13392,7 +13397,7 @@ function clearAllMentionItems() {
 
 function openMentionsInbox() {
     var panel = document.getElementById('mentions-panel');
-    if (panel) panel.style.display = 'flex';
+    if (panel) setDisplay(panel, 'flex');
     var btn = document.getElementById('mentions-strip-btn');
     if (btn) btn.classList.add('active');
     // Clear missed-summary badge keys when user opens the inbox to read them
@@ -13406,7 +13411,7 @@ function openMentionsInbox() {
 
 function closeMentionsInbox() {
     var panel = document.getElementById('mentions-panel');
-    if (panel) panel.style.display = 'none';
+    if (panel) setDisplay(panel, 'none');
     var btn = document.getElementById('mentions-strip-btn');
     if (btn) btn.classList.remove('active');
 }
@@ -13431,9 +13436,9 @@ function renderMentionsInbox() {
         if (item.senderId && item.senderProfilePic) {
             var picCacheKey = item.senderId + ':' + item.senderProfilePic;
             if (profilePicCache[picCacheKey]) {
-                senderAvatar = '<img src="' + profilePicCache[picCacheKey] + '" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0;">';
+                senderAvatar = '<img src="' + profilePicCache[picCacheKey] + '"  class="u-a7754d2b">';
             } else {
-                senderAvatar = '<div data-profile-pic-load="' + picCacheKey + '" style="width:36px;height:36px;border-radius:50%;background:var(--accent);color:var(--bg-primary);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0;overflow:hidden;">' + (item.senderUsername || '?').charAt(0).toUpperCase() + '</div>';
+                senderAvatar = '<div data-profile-pic-load="' + picCacheKey + '"  class="u-d59eb349">' + (item.senderUsername || '?').charAt(0).toUpperCase() + '</div>';
                 getProfilePicUrl(item.senderProfilePic, item.senderId);
             }
         }
@@ -13878,7 +13883,7 @@ function showMentionToast(username, serverId, channelId, messageId) {
     // Clear any previous auto-hide timeout to avoid race conditions
     if (_mentionToastTimer) clearTimeout(_mentionToastTimer);
     toast.textContent = 'New mention from @' + (username || 'Someone');
-    toast.style.display = '';
+    setDisplay(toast, ''); toast.classList.remove('u-cb458930');;
     toast.classList.remove('u-170bef3e', 'u-4ff789dc'), toast.classList.add('u-170bef3e');
     toast.onclick = function () {
         navigateToMessage(serverId, channelId, null, messageId);
@@ -13886,7 +13891,7 @@ function showMentionToast(username, serverId, channelId, messageId) {
     // Auto-hide after 5 seconds
     _mentionToastTimer = setTimeout(function () {
         toast.classList.remove('u-170bef3e', 'u-4ff789dc'), toast.classList.add('u-4ff789dc');
-        setTimeout(function () { toast.style.display = 'none'; }, 300);
+        setTimeout(function () { setDisplay(toast, 'none'); }, 300);
     }, 5000);
 }
 
@@ -13933,7 +13938,7 @@ function setupMentionAutocomplete() {
     const input = document.getElementById('message-input');
     const container = document.createElement('div');
     container.className = 'mention-dropdown';
-    container.style.display = 'none';
+    setDisplay(container, 'none');
     input.parentNode.appendChild(container);
 
     let activeIndex = -1;
@@ -13988,12 +13993,12 @@ function setupMentionAutocomplete() {
                    (m.username && m.username.toLowerCase().indexOf(filterLower) === 0);
         });
         if (!isOpen) {
-            container.style.display = 'none';
+            setDisplay(container, 'none');
             return;
         }
         if (filtered.length === 0) {
             // Show a hint instead of a blank dropdown
-            container.style.display = 'block';
+            setDisplay(container, 'block');
             container.innerHTML = '<div class="mention-empty">' +
                 (candidates.length === 0
                     ? (viewMode === 'dms' ? 'No conversations available' : 'No members loaded')
@@ -14001,7 +14006,7 @@ function setupMentionAutocomplete() {
                 '</div>';
             return;
         }
-        container.style.display = 'block';
+        setDisplay(container, 'block');
         container.innerHTML = '';
         filtered.forEach(function(m, idx) {
             var item = document.createElement('div');
@@ -14061,7 +14066,7 @@ function setupMentionAutocomplete() {
         input.value = before + '@' + username + ' ' + after;
         var newPos = before.length + username.length + 2;
         input.setSelectionRange(newPos, newPos);
-        container.style.display = 'none';
+        setDisplay(container, 'none');
         isOpen = false;
         input.focus();
     }
@@ -14071,13 +14076,13 @@ function setupMentionAutocomplete() {
         var text = input.value;
         var lastAtIndex = text.lastIndexOf('@', cursorPos - 1);
         if (lastAtIndex === -1 || (lastAtIndex > 0 && text[lastAtIndex - 1].match(/[a-zA-Z0-9_]/))) {
-            container.style.display = 'none';
+            setDisplay(container, 'none');
             isOpen = false;
             return;
         }
         var afterAt = text.substring(lastAtIndex + 1, cursorPos);
         if (afterAt.indexOf(' ') !== -1 || afterAt.indexOf('@') !== -1) {
-            container.style.display = 'none';
+            setDisplay(container, 'none');
             isOpen = false;
             return;
         }
@@ -14110,13 +14115,13 @@ function setupMentionAutocomplete() {
                 if (username) selectMention(username);
             }
         } else if (e.key === 'Escape') {
-            container.style.display = 'none';
+            setDisplay(container, 'none');
             isOpen = false;
         }
     });
 
     input.addEventListener('blur', function() {
-        setTimeout(function() { container.style.display = 'none'; isOpen = false; }, 200);
+        setTimeout(function() { setDisplay(container, 'none'); isOpen = false; }, 200);
     });
 }
 
@@ -14530,6 +14535,7 @@ function connectWebSocket(t) {
                 // credentials; killing the new session over it is the loop.
                 const live = token();
                 if (live && _wsAuthToken && live !== _wsAuthToken) break;
+                try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 window.location.href = 'login.html';
@@ -14543,6 +14549,7 @@ function connectWebSocket(t) {
                 } else {
                     flashToast('This device was signed out from another device.', 'error');
                 }
+                try { localStorage.setItem('e2e_session_ended', '1'); } catch (_) {}
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 setTimeout(function () { window.location.href = 'login.html'; }, 1500);
@@ -14957,9 +14964,9 @@ function connectWebSocket(t) {
                     if (prevViewMode === 'dms' && viewMode !== 'dms') {
                         viewMode = 'dms';
                         document.getElementById('server-name').textContent = 'Direct Messages';
-                        document.getElementById('invite-btn').style.display = 'none';
-                        document.getElementById('server-settings-btn').style.display = 'none';
-                        document.getElementById('members-toggle').style.display = 'none';
+                        setDisplay(document.getElementById('invite-btn'), 'none');
+                        setDisplay(document.getElementById('server-settings-btn'), 'none');
+                        setDisplay(document.getElementById('members-toggle'), 'none');
                         document.getElementById('members-panel').classList.remove('open');
                         membersPanelOpen = false;
                         // Re-render DM sidebar since loadServers may have overwritten the channel list
@@ -15063,9 +15070,9 @@ function connectWebSocket(t) {
                     if (wasInDmView && viewMode !== 'dms') {
                         viewMode = 'dms';
                         document.getElementById('server-name').textContent = 'Direct Messages';
-                        document.getElementById('invite-btn').style.display = 'none';
-                        document.getElementById('server-settings-btn').style.display = 'none';
-                        document.getElementById('members-toggle').style.display = 'none';
+                        setDisplay(document.getElementById('invite-btn'), 'none');
+                        setDisplay(document.getElementById('server-settings-btn'), 'none');
+                        setDisplay(document.getElementById('members-toggle'), 'none');
                         document.getElementById('members-panel').classList.remove('open');
                         membersPanelOpen = false;
                         renderDmSidebar();
@@ -15213,9 +15220,9 @@ function connectWebSocket(t) {
                     currentServerId = null;
                     currentChannelId = null;
                     document.getElementById('server-name').textContent = 'Direct Messages';
-                    document.getElementById('invite-btn').style.display = 'none';
-                    document.getElementById('server-settings-btn').style.display = 'none';
-                    document.getElementById('members-toggle').style.display = 'none';
+                    setDisplay(document.getElementById('invite-btn'), 'none');
+                    setDisplay(document.getElementById('server-settings-btn'), 'none');
+                    setDisplay(document.getElementById('members-toggle'), 'none');
                     var _mp = document.getElementById('members-panel');
                     if (_mp) _mp.classList.remove('open');
                     membersPanelOpen = false;
@@ -16906,7 +16913,7 @@ function renderServerList() {
     }
     function serverPicHtml(s) {
         var url = s.server_picture_file_id ? getServerPictureUrl(s.server_picture_file_id, s.id) : null;
-        if (url) return '<img src="' + url + '" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;">';
+        if (url) return '<img src="' + url + '" alt=""  class="u-771c3052">';
         if (s.server_picture_file_id) { getServerPictureUrl(s.server_picture_file_id, s.id); }
         return '';
     }
@@ -17976,9 +17983,9 @@ async function selectServer(serverId) {
     document.getElementById('message-list').innerHTML = '<div class="welcome">Select a channel to start chatting</div>';
     document.getElementById('message-input').disabled = true;
     document.getElementById('send-btn').disabled = true;
-    document.getElementById('invite-btn').style.display = hasServerPerm('INVITE_MEMBERS') ? '' : 'none';
-    document.getElementById('server-settings-btn').style.display = canOpenServerSettings() ? '' : 'none';
-    document.getElementById('members-toggle').style.display = '';
+    setDisplay(document.getElementById('invite-btn'), hasServerPerm('INVITE_MEMBERS') ? '' : 'none');
+    setDisplay(document.getElementById('server-settings-btn'), canOpenServerSettings() ? '' : 'none');
+    setDisplay(document.getElementById('members-toggle'), ''); document.getElementById('members-toggle').classList.remove('u-cb458930');;
 
     // Ensure we have the server key — retry several times to handle race conditions.
     // Also retry if the server name is blank (stale key from blob restore after rotation).
@@ -18268,7 +18275,7 @@ async function loadChannels(serverId) {
             btn.className = 'create-channel-btn';
             btn.textContent = '+ Channel';
             btn.addEventListener('click', () => {
-                document.getElementById('create-channel-modal').style.display = 'flex';
+                setDisplay(document.getElementById('create-channel-modal'), 'flex');
                 document.getElementById('new-channel-name').value = '';
                 document.getElementById('new-channel-name').focus();
             });
@@ -19230,7 +19237,7 @@ async function appendMessage(msg) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
                     (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
-                    (replyPicUrl ? '<img class="reply-author-pic" src="' + escapeAttr(replyPicUrl) + '" alt="" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">' : '') +
+                    (replyPicUrl ? '<img class="reply-author-pic u-bc5ebd57" src="' + escapeAttr(replyPicUrl) + '" alt="" >' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
             '</div>';
@@ -19278,7 +19285,7 @@ async function appendMessage(msg) {
         // Render rich media preview for forwards that contain GIF/sticker/file
         if (forwardData.gif) {
             contentHtml += '<div class="gif-message u-96ad6099" >' +
-                '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
+                '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy"  class="u-92f9d520">' +
                 '</div>';
         } else if (forwardData.sticker) {
             contentHtml += '<div class="sticker-message" data-file-id="' + escapeAttr(forwardData.sticker.file_id) + '" data-file-key="' + escapeAttr(forwardData.sticker.file_key) + '" data-mime-type="' + escapeAttr(forwardData.sticker.mime_type) + '"></div>';
@@ -19290,7 +19297,7 @@ async function appendMessage(msg) {
     } else if (gifData) {
         if (gifData.text) contentHtml += '<div class="text">' + renderEmojiText(gifData.text) + editedHtml + '<span class="time-hover">' + time + '</span></div>';
         contentHtml += '<div class="gif-message">' +
-            '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
+            '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy"  class="u-92f9d520">' +
             '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
             '</div>';
     } else if (stickerData) {
@@ -19785,7 +19792,7 @@ function setupMessageActions() {
         var hiddenContent = msgDiv.querySelector('.streamer-hidden');
         if (hiddenContent) {
             hiddenContent.classList.add('revealed');
-            revealBtn.style.display = 'none';
+            setDisplay(revealBtn, 'none');
         }
     });
 }
@@ -20402,10 +20409,10 @@ function handleReply(messageId, msgDiv) {
     const replyBar = document.getElementById('reply-bar');
     if (replyBar) {
         replyBar.innerHTML = 'Replying to <strong>@' + escapeHtml(username) + '</strong>: ' + escapeHtml(preview) + ' <button class="u-1d3db62b" id="cancel-reply" >&#x2715;</button>';
-        replyBar.style.display = 'flex';
+        setDisplay(replyBar, 'flex');
         document.getElementById('cancel-reply')?.addEventListener('click', () => {
             pendingReply = null;
-            replyBar.style.display = 'none';
+            setDisplay(replyBar, 'none');
         });
     }
     document.getElementById('message-input')?.focus();
@@ -20456,10 +20463,10 @@ function handleEdit(messageId, msgDiv) {
     const oldReply = contentEl.querySelector('.reply-quote');
     const oldForward = contentEl.querySelector('.forward-label');
     const actionsEl = msgDiv.querySelector('.message-actions');
-    if (oldText) oldText.style.display = 'none';
-    if (oldReply) oldReply.style.display = 'none';
-    if (oldForward) oldForward.style.display = 'none';
-    if (actionsEl) actionsEl.style.display = 'none';
+    if (oldText) setDisplay(oldText, 'none');
+    if (oldReply) setDisplay(oldReply, 'none');
+    if (oldForward) setDisplay(oldForward, 'none');
+    if (actionsEl) setDisplay(actionsEl, 'none');
 
     contentEl.appendChild(textarea);
     contentEl.appendChild(btnRow);
@@ -20478,10 +20485,10 @@ function handleEdit(messageId, msgDiv) {
         if (!newText) {
             textarea.remove();
             btnRow.remove();
-            if (oldText) oldText.style.display = '';
-            if (oldReply) oldReply.style.display = '';
-            if (oldForward) oldForward.style.display = '';
-            if (actionsEl) actionsEl.style.display = '';
+            if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
+            if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+            if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+            if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
             return;
         }
 
@@ -20510,19 +20517,19 @@ function handleEdit(messageId, msgDiv) {
             if (!currentDmChannelId || !currentDmOtherUser) {
                 textarea.remove();
                 btnRow.remove();
-                if (oldText) oldText.style.display = '';
-                if (oldReply) oldReply.style.display = '';
-                if (oldForward) oldForward.style.display = '';
-                if (actionsEl) actionsEl.style.display = '';
+                if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
+                if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+                if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+                if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
                 return;
             }
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 textarea.remove();
                 btnRow.remove();
-                if (oldText) oldText.style.display = '';
-                if (oldReply) oldReply.style.display = '';
-                if (oldForward) oldForward.style.display = '';
-                if (actionsEl) actionsEl.style.display = '';
+                if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
+                if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+                if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+                if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
                 return;
             }
             try {
@@ -20530,10 +20537,10 @@ function handleEdit(messageId, msgDiv) {
                 if (!kp) {
                     textarea.remove();
                     btnRow.remove();
-                    if (oldText) oldText.style.display = '';
-                    if (oldReply) oldReply.style.display = '';
-                    if (oldForward) oldForward.style.display = '';
-                    if (actionsEl) actionsEl.style.display = '';
+                    if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
+                    if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+                    if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+                    if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
                     return;
                 }
                 const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
@@ -20585,11 +20592,11 @@ function handleEdit(messageId, msgDiv) {
         if (oldText) {
             var prevTime = (oldText.querySelector('.time-hover') || {}).textContent || '';
             oldText.innerHTML = escapeHtml(newText) + (prevTime ? '<span class="time-hover">' + prevTime + '</span>' : '');
-            oldText.style.display = '';
+            setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
         }
-        if (oldReply) oldReply.style.display = '';
-        if (oldForward) oldForward.style.display = '';
-        if (actionsEl) actionsEl.style.display = '';
+        if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+        if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+        if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
         textarea.remove();
         btnRow.remove();
             // Channel edit: encrypt with server key and send as message_edit
@@ -20640,11 +20647,11 @@ function handleEdit(messageId, msgDiv) {
         if (oldText) {
             var prevTime2 = (oldText.querySelector('.time-hover') || {}).textContent || '';
             oldText.innerHTML = escapeHtml(newText) + (prevTime2 ? '<span class="time-hover">' + prevTime2 + '</span>' : '');
-            oldText.style.display = '';
+            setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
         }
-        if (oldReply) oldReply.style.display = '';
-        if (oldForward) oldForward.style.display = '';
-        if (actionsEl) actionsEl.style.display = '';
+        if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+        if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+        if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
         textarea.remove();
         btnRow.remove();
         // Immediately update the local text with new content so the editor sees the change
@@ -20652,24 +20659,24 @@ function handleEdit(messageId, msgDiv) {
             var timeSpan = oldText.querySelector('.time-hover');
             var timeHtml = timeSpan ? timeSpan.outerHTML : '';
             oldText.innerHTML = renderEmojiText(newText) + timeHtml;
-            oldText.style.display = '';
+            setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
         }
         // Add (edited) label locally
         if (contentEl && !contentEl.querySelector('.edited-label')) {
             contentEl.insertAdjacentHTML('beforeend', '<span class="edited-label">(edited)</span>');
         }
-        if (oldReply) oldReply.style.display = '';
-        if (oldForward) oldForward.style.display = '';
-        if (actionsEl) actionsEl.style.display = '';
+        if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+        if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+        if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
     });
 
     btnRow.querySelector('.edit-cancel-btn').addEventListener('click', () => {
         textarea.remove();
         btnRow.remove();
-        if (oldText) oldText.style.display = '';
-        if (oldReply) oldReply.style.display = '';
-        if (oldForward) oldForward.style.display = '';
-        if (actionsEl) actionsEl.style.display = '';
+        if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');;
+        if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');;
+        if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');;
+        if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
     });
 }
 
@@ -20770,7 +20777,7 @@ async function handleEditedMessage(msg, mode) {
         let textEl = existing.querySelector('.text');
         if (textEl) {
             textEl.innerHTML = renderEmojiText(renderText, extraEmojis) + timeHtml;
-            textEl.style.display = '';
+            setDisplay(textEl, ''); textEl.classList.remove('u-cb458930');;
         } else if (renderText) {
             // If no text element exists but the edit added text, create one.
             contentEl = contentEl || existing.querySelector('.content');
@@ -20803,7 +20810,7 @@ async function handleEditedMessage(msg, mode) {
                 // Create GIF container if it doesn't exist
                 var newGifDiv = document.createElement('div');
                 newGifDiv.className = 'gif-message';
-                newGifDiv.innerHTML = '<img src="' + escapeHtml(editGifData.url) + '" alt="' + escapeHtml(editGifData.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">';
+                newGifDiv.innerHTML = '<img src="' + escapeHtml(editGifData.url) + '" alt="' + escapeHtml(editGifData.alt || 'GIF') + '" loading="lazy"  class="u-92f9d520">';
                 contentEl.appendChild(newGifDiv);
             }
         }
@@ -20847,7 +20854,7 @@ async function handleEditedMessage(msg, mode) {
         // Restore message-actions display (may have been hidden during edit)
         var msgActions = existing.querySelector('.message-actions');
         if (msgActions) {
-            msgActions.style.display = '';
+            setDisplay(msgActions, ''); msgActions.classList.remove('u-cb458930');;
         }
     } catch (_) {}
 }
@@ -20890,7 +20897,7 @@ function handleForwardedNotification(messageId, channelId, dmChannelId) {
 function showForwardModal() {
     const modal = document.getElementById('forward-modal');
     if (modal) {
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         // Reset search input
         var searchInput = document.getElementById('forward-channel-search');
         if (searchInput) { searchInput.value = ''; }
@@ -20902,7 +20909,7 @@ function showForwardModal() {
 function showForwardAllModal() {
     const modal = document.getElementById('forward-modal');
     if (modal) {
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         loadAllForwardChannels();
     }
 }
@@ -20957,10 +20964,10 @@ async function loadAllForwardChannels() {
                 items.forEach(function(item) {
                     var term = item.getAttribute('data-search-term') || '';
                     var match = !q || term.indexOf(q) !== -1;
-                    item.style.display = match ? '' : 'none';
+                    setDisplay(item, match ? '' : 'none');
                     if (match) { anyVisible = true; anyMatch = true; }
                 });
-                srvEl.style.display = anyVisible ? '' : 'none';
+                setDisplay(srvEl, anyVisible ? '' : 'none');
             });
             // Show/hide no-results message
             var noResults = list.querySelector('.forward-no-results');
@@ -21106,7 +21113,7 @@ function setupForwardModal() {
     if (!modal) return;
     modal.addEventListener('click', (e) => {
         if (e.target === modal || e.target.id === 'cancel-forward') {
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
             pendingForward = null;
         }
     });
@@ -21124,7 +21131,7 @@ function setupForwardModal() {
             } else {
                 executeForward(targetServerId, targetServerName, targetChannelId, targetChannelName);
             }
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
             pendingForward = null;
         });
     }
@@ -21378,7 +21385,7 @@ async function sendMessage() {
     input.value = '';
     pendingReply = null;
     const replyBar = document.getElementById('reply-bar');
-    if (replyBar) replyBar.style.display = 'none';
+    if (replyBar) setDisplay(replyBar, 'none');
 }
 
 // --- DM View ---
@@ -21403,9 +21410,9 @@ async function enterDmView() {
     document.querySelectorAll('.server-icon:not(.add-server):not(.dm-strip-btn)').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('.dm-item').forEach(el => el.classList.remove('active'));
     document.getElementById('server-name').textContent = 'Direct Messages';
-    document.getElementById('invite-btn').style.display = 'none';
-    document.getElementById('server-settings-btn').style.display = 'none';
-    document.getElementById('members-toggle').style.display = 'none';
+    setDisplay(document.getElementById('invite-btn'), 'none');
+    setDisplay(document.getElementById('server-settings-btn'), 'none');
+    setDisplay(document.getElementById('members-toggle'), 'none');
     document.getElementById('members-panel').classList.remove('open');
     membersPanelOpen = false;
     document.getElementById('channel-name').textContent = 'Select a conversation';
@@ -21576,7 +21583,7 @@ function renderDmSidebar() {
     html += '<button class="key-action-btn u-886a61a0" id="regen-friend-code-btn" title="Generate new friend code" >' + icon('refresh') + '</button>';
     html += '</div>';
     html += '<div id="friend-code-status" class="friend-code-status u-01a658d0" ></div>';
-    html += '<div id="friend-qr-container" class="qr-code-container u-e1ff6bda" style="display:none">';
+    html += '<div id="friend-qr-container" class="qr-code-container u-e1ff6bda u-cb458930" >';
     html += '<div id="friend-qr-canvas" class="qr-code-canvas"></div>';
     html += '<p class="qr-warning">' + icon('warning') + ' This shows your friend code. Only show to trusted people.</p>';
     html += '<div class="qr-actions">';
@@ -21684,7 +21691,7 @@ function renderDmSidebar() {
         } else if (_callState === 'waiting') {
             callBadge = '<span class="dm-waiting-dot" title="In a call — waiting for the other person"><svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#icon-phone"/></svg></span>';
         } else if (_callState === 'connected') {
-            callBadge = '<span class="dm-connected-dot" title="In call">&#127908;</span>';
+            callBadge = '<span class="dm-connected-dot" title="In call">' + icon('mic') + '</span>';
         } else if (_wc) {
             var _waitingForUs = _wc.waitingUserId && user && _wc.waitingUserId !== user.id;
             callBadge = _waitingForUs
@@ -21895,7 +21902,7 @@ function renderDmSidebar() {
                 var name = (item.querySelector('.dm-name') || {}).textContent || '';
                 var username = (item.getAttribute('data-username') || '').toLowerCase();
                 var hay = (name + ' ' + username).toLowerCase();
-                item.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+                setDisplay(item, (!q || hay.indexOf(q) !== -1) ? '' : 'none');
             });
             // Hide gaps next to hidden items
             gaps.forEach(function(gap) {
@@ -21909,9 +21916,9 @@ function renderDmSidebar() {
                 // The 'top' gap: show only if first item is visible
                 if (gap.classList.contains('top')) {
                     var firstItem = document.querySelector('#dm-list .dm-item[data-dm-id]');
-                    gap.style.display = (firstItem && firstItem.style.display !== 'none') ? '' : 'none';
+                    setDisplay(gap, (firstItem && firstItem.style.display !== 'none') ? '' : 'none');
                 } else {
-                    gap.style.display = (nextVisible || prevVisible) ? '' : 'none';
+                    setDisplay(gap, (nextVisible || prevVisible) ? '' : 'none');
                 }
             });
         });
@@ -21927,7 +21934,7 @@ function renderDmSidebar() {
             var input = document.getElementById('friend-code-input');
             if (input) input.value = '';
             var err = document.getElementById('add-friend-error');
-            if (err) err.style.display = 'none';
+            if (err) setDisplay(err, 'none');
             showModal('add-friend-modal');
         });
     }
@@ -21996,9 +22003,9 @@ async function selectDmChannel(dmChannelId, otherUserId, otherUsername, element)
     document.getElementById('send-btn').disabled = false;
 
     // Hide server-specific buttons when viewing a DM
-    document.getElementById('invite-btn').style.display = 'none';
-    document.getElementById('server-settings-btn').style.display = 'none';
-    document.getElementById('members-toggle').style.display = 'none';
+    setDisplay(document.getElementById('invite-btn'), 'none');
+    setDisplay(document.getElementById('server-settings-btn'), 'none');
+    setDisplay(document.getElementById('members-toggle'), 'none');
     var _mp = document.getElementById('members-panel');
     if (_mp) _mp.classList.remove('open');
     membersPanelOpen = false;
@@ -22056,10 +22063,10 @@ function updateDmStripWaiting() {
     var el2 = document.getElementById('dm-strip-for-us');
     var vm = window.VoiceManager;
     if (!vm || !dmConversations || !dmConversations.length) {
-        el.style.display = 'none';
+        setDisplay(el, 'none');
         el.classList.remove('calling');
         el.classList.remove('connected');
-        if (el2) el2.style.display = 'none';
+        if (el2) setDisplay(el2, 'none');
         return;
     }
     var state = null; // 'calling' | 'waiting' | 'connected' — the ACTIVE call
@@ -22084,34 +22091,34 @@ function updateDmStripWaiting() {
         if (wc && wc.waitingUserId && selfId && wc.waitingUserId !== selfId) forUs = true;
     }
     if (state === 'calling') {
-        el.style.display = 'flex';
+        setDisplay(el, 'flex');
         el.classList.add('calling');
         el.classList.remove('connected');
         el.innerHTML = icon('phone');
         el.title = 'Call ringing';
     } else if (state === 'waiting') {
-        el.style.display = 'flex';
+        setDisplay(el, 'flex');
         el.classList.remove('calling');
         el.classList.remove('connected');
         el.innerHTML = icon('phone');
         el.title = 'In a call — waiting for the other person';
     } else if (state === 'connected') {
-        el.style.display = 'flex';
+        setDisplay(el, 'flex');
         el.classList.remove('calling');
         el.classList.add('connected');
         el.innerHTML = icon('mic');
         el.title = 'In a call';
     } else {
-        el.style.display = 'none';
+        setDisplay(el, 'none');
         el.classList.remove('calling');
         el.classList.remove('connected');
     }
     if (el2) {
         if (forUs) {
-            el2.style.display = 'flex';
+            setDisplay(el2, 'flex');
             el2.title = 'Someone is waiting for you to join their call';
         } else {
-            el2.style.display = 'none';
+            setDisplay(el2, 'none');
         }
     }
 }
@@ -22166,19 +22173,19 @@ function updateDmWaitingBanner() {
     if (!banner) return;
     var vm = window.VoiceManager;
     if (!vm || !currentDmChannelId || viewMode !== 'dms') {
-        banner.style.display = 'none';
+        setDisplay(banner, 'none');
         return;
     }
     var wc = vm.getWaitingCall ? vm.getWaitingCall(currentDmChannelId) : null;
     if (!wc) {
-        banner.style.display = 'none';
+        setDisplay(banner, 'none');
         return;
     }
     var isMe = wc.waitingUserId && user && wc.waitingUserId === user.id;
     if (isMe) {
         // We are the one waiting — the call panel / mini bar already shows
         // "Waiting for <name>…", so hide the banner (it's for the OTHER side).
-        banner.style.display = 'none';
+        setDisplay(banner, 'none');
         return;
     }
     // The other person is waiting — show a banner inviting us to join.
@@ -22197,7 +22204,7 @@ function updateDmWaitingBanner() {
         text.innerHTML = wName + ' is waiting for you to join the call';
     }
     if (joinBtn) joinBtn.textContent = 'Join Call';
-    banner.style.display = 'flex';
+    setDisplay(banner, 'flex');
     // The incoming-waiting bar and the banner both live at the top of the chat
     // area. Once this DM is open the banner IS the indicator (same info, same
     // Join action) — hide the bar so it can't overlap and intercept the
@@ -22206,20 +22213,20 @@ function updateDmWaitingBanner() {
     var inc = vm.getIncomingCall ? vm.getIncomingCall() : null;
     if (inc && inc.dmChannelId === currentDmChannelId && inc.waiting) {
         var barEl = document.getElementById('incoming-call-bar');
-        if (barEl) barEl.style.display = 'none';
+        if (barEl) setDisplay(barEl, 'none');
     }
     if (joinBtn) {
         joinBtn.onclick = function () {
             if (!vm.joinWaitingCall || !currentDmOtherUser) return;
             vm.joinWaitingCall(currentDmChannelId, currentDmOtherUser.id, currentDmOtherUser.username || otherName);
-            banner.style.display = 'none';
+            setDisplay(banner, 'none');
         };
     }
     // No close/dismiss button — while someone is waiting for us the indicator
     // stays until they stop waiting (leave, close tab, server restart,
     // unfriend) or we join the call.
     var closeBtn = document.getElementById('dm-waiting-close-btn');
-    if (closeBtn) closeBtn.style.display = 'none';
+    if (closeBtn) setDisplay(closeBtn, 'none');
 }
 
 async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
@@ -22660,7 +22667,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
                     (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
-                    (replyPicUrl ? '<img class="reply-author-pic" src="' + escapeAttr(replyPicUrl) + '" alt="" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">' : '') +
+                    (replyPicUrl ? '<img class="reply-author-pic u-bc5ebd57" src="' + escapeAttr(replyPicUrl) + '" alt="" >' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
             '</div>';
@@ -22704,7 +22711,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         // Render rich media preview for forwards that contain GIF/sticker/file
         if (forwardData.gif) {
             contentHtml += '<div class="gif-message u-96ad6099" >' +
-                '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
+                '<img src="' + escapeHtml(forwardData.gif.url) + '" alt="' + escapeHtml(forwardData.gif.alt || 'GIF') + '" loading="lazy"  class="u-92f9d520">' +
                 '</div>';
         } else if (forwardData.sticker) {
             contentHtml += '<div class="sticker-message" data-file-id="' + escapeAttr(forwardData.sticker.file_id) + '" data-file-key="' + escapeAttr(forwardData.sticker.file_key) + '" data-mime-type="' + escapeAttr(forwardData.sticker.mime_type) + '"></div>';
@@ -22716,7 +22723,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     } else if (gifData) {
         if (gifData.text) contentHtml += '<div class="text">' + renderEmojiText(gifData.text) + '<span class="time-hover">' + time + '</span></div>';
         contentHtml += '<div class="gif-message">' +
-            '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy" style="max-width:300px;max-height:300px;border-radius:8px;cursor:pointer">' +
+            '<img src="' + escapeHtml(gifData.url) + '" alt="' + escapeHtml(gifData.alt || 'GIF') + '" loading="lazy"  class="u-92f9d520">' +
             '<button class="media-download-btn" title="Download" data-url="' + escapeHtml(gifData.url) + '" data-filename="sticker.gif"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg></button>' +
             '</div>';
     } else if (stickerData) {
@@ -23074,7 +23081,7 @@ async function sendDmMessage() {
     input.value = '';
     pendingReply = null;
     const replyBar = document.getElementById('reply-bar');
-    if (replyBar) replyBar.style.display = 'none';
+    if (replyBar) setDisplay(replyBar, 'none');
 }
 
 async function unfriend(otherUserId, otherUsername) {
@@ -23142,7 +23149,7 @@ async function loadMembers(serverId) {
         if (!Array.isArray(members) || members.length === 0) return;
 
         const leaveBtn = document.getElementById('leave-server-btn');
-        leaveBtn.style.display = '';
+        setDisplay(leaveBtn, ''); leaveBtn.classList.remove('u-cb458930');;
 
         members.forEach(m => {
             const div = document.createElement('div');
@@ -23270,7 +23277,7 @@ function updateMemberListItem(userId) {
         if (avatarEl && cache.profile_picture_file_id) {
             var picUrl = getProfilePicUrl(cache.profile_picture_file_id, userId);
             if (picUrl) {
-                avatarEl.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">';
+                avatarEl.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt=""  class="u-b8da8611">';
                 avatarEl.style.background = '', avatarEl.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), avatarEl.classList.add('u-a8869dbe');
             } else if (!avatarEl.hasAttribute('data-profile-pic-load')) {
                 avatarEl.setAttribute('data-profile-pic-load', userId + ':' + cache.profile_picture_file_id);
@@ -23427,13 +23434,13 @@ async function deleteChannel(channelId, channelName) {
 
 async function openServerSettings() {
     if (!currentServerId || !canOpenServerSettings()) return;
-    document.getElementById('server-settings-modal').style.display = 'flex';
+    setDisplay(document.getElementById('server-settings-modal'), 'flex');
     // Each section is shown only to whoever holds the permission for it — the
     // owner can hand moderation/server/role management to roles instead of
     // doing everything himself.
     var sec = function (id, can) {
         var el = document.getElementById(id);
-        if (el) el.style.display = can ? '' : 'none';
+        if (el) setDisplay(el, can ? '' : 'none');
     };
     var canServer = hasServerPerm('MANAGE_SERVER');
     sec('server-settings-picture-section', canServer);
@@ -23533,7 +23540,7 @@ async function unbanUser(targetUserId, username) {
 // --- Server Actions ---
 
 function showAddServerMenu() {
-    document.getElementById('server-choice-modal').style.display = 'flex';
+    setDisplay(document.getElementById('server-choice-modal'), 'flex');
 }
 
 var _creatingServer = false;
@@ -23725,7 +23732,7 @@ async function showInviteModal() {
 
     // Hide QR container when opening
     const inviteQrContainer = document.getElementById('invite-qr-container');
-    if (inviteQrContainer) inviteQrContainer.style.display = 'none';
+    if (inviteQrContainer) setDisplay(inviteQrContainer, 'none');
 
     const toggleBtn = document.getElementById('toggle-invite-btn');
     const copyBtn = document.getElementById('copy-invite-btn');
@@ -23750,7 +23757,7 @@ async function showInviteModal() {
     if (qrBtn) {
         qrBtn.onclick = async () => {
             if (!(await uiConfirm('Anyone who photographs this QR code can join this server. Continue?'))) return;
-            inviteQrContainer.style.display = 'block';
+            setDisplay(inviteQrContainer, 'block');
             const inviteQrCanvas = document.getElementById('invite-qr-canvas');
             inviteQrCanvas.innerHTML = '';
             try {
@@ -23769,7 +23776,7 @@ async function showInviteModal() {
     const hideInviteQrBtn = document.getElementById('hide-invite-qr-btn');
     if (hideInviteQrBtn) {
         hideInviteQrBtn.onclick = () => {
-            inviteQrContainer.style.display = 'none';
+            setDisplay(inviteQrContainer, 'none');
         };
     }
 
@@ -23799,7 +23806,7 @@ async function showInviteModal() {
         };
     }
 
-    document.getElementById('invite-modal').style.display = 'flex';
+    setDisplay(document.getElementById('invite-modal'), 'flex');
 }
 
 // --- Ownership transfer (server settings) ---
@@ -23815,14 +23822,14 @@ async function loadOwnershipSection() {
     _ownershipTarget = null;
     _ownershipMembers = [];
     var confirmRow = document.getElementById('ownership-confirm-row');
-    if (confirmRow) confirmRow.style.display = 'none';
+    if (confirmRow) setDisplay(confirmRow, 'none');
     var confirmBtn = document.getElementById('ownership-confirm-btn');
     if (confirmBtn) confirmBtn.onclick = transferOwnership;
     var cancelBtn = document.getElementById('ownership-cancel-btn');
     if (cancelBtn) cancelBtn.onclick = function () {
         _ownershipTarget = null;
         renderOwnershipMembers();
-        if (confirmRow) confirmRow.style.display = 'none';
+        if (confirmRow) setDisplay(confirmRow, 'none');
     };
     try {
         var res = await authFetch(`/api/servers/${currentServerId}/members`);
@@ -23869,7 +23876,7 @@ function renderOwnershipMembers() {
             var nameEl = document.getElementById('ownership-target-name');
             if (nameEl) nameEl.textContent = 'New owner: ' + (m.username || m.id);
             var confirmRow = document.getElementById('ownership-confirm-row');
-            if (confirmRow) confirmRow.style.display = 'flex';
+            if (confirmRow) setDisplay(confirmRow, 'flex');
         };
         list.appendChild(row);
     });
@@ -23981,7 +23988,7 @@ async function regenerateInvite() {
         if (toggleBtn) toggleBtn.innerHTML = icon('eye');
         // Hide QR container since the code changed
         const inviteQrContainer = document.getElementById('invite-qr-container');
-        if (inviteQrContainer) inviteQrContainer.style.display = 'none';
+        if (inviteQrContainer) setDisplay(inviteQrContainer, 'none');
     } catch (err) {
         console.error('Regenerate invite failed:', err);
     }
@@ -24130,7 +24137,7 @@ async function loadMyFriendCode() {
                         return;
                     }
                     if (!(await uiConfirm('Anyone who photographs this QR code can send you a friend request. Continue?'))) return;
-                    friendQrContainer.style.display = 'block';
+                    setDisplay(friendQrContainer, 'block');
                     const friendQrCanvas = document.getElementById('friend-qr-canvas');
                     friendQrCanvas.innerHTML = '';
                     try {
@@ -24148,7 +24155,7 @@ async function loadMyFriendCode() {
             const hideFriendQrBtn = document.getElementById('hide-friend-qr-btn');
             if (hideFriendQrBtn) {
                 hideFriendQrBtn.onclick = () => {
-                    friendQrContainer.style.display = 'none';
+                    setDisplay(friendQrContainer, 'none');
                 };
             }
             // Export friend QR as PNG
@@ -24226,21 +24233,21 @@ async function showFriendCodePasswordModal() {
         if (title) title.innerHTML = icon('lock') + ' Key Recovery';
         if (desc) desc.innerHTML = 'Your encryption keys need to be recovered. Enter your <strong>account password</strong> to restore them from the server backup.';
         if (recoverBtn) recoverBtn.innerHTML = icon('lock') + ' Recover Keys';
-        if (regenBtn) regenBtn.style.display = 'none';
+        if (regenBtn) setDisplay(regenBtn, 'none');
     } else {
         if (title) title.innerHTML = icon('lock') + ' Friend Code Access';
         if (desc) desc.innerHTML = 'Your friend code is encrypted. Enter your <strong>account password</strong> to access it.';
         if (recoverBtn) recoverBtn.innerHTML = icon('lock') + ' Recover Code';
-        if (regenBtn) regenBtn.style.display = '';
+        if (regenBtn) setDisplay(regenBtn, ''); regenBtn.classList.remove('u-cb458930');;
     }
     
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     const input = document.getElementById('fc-password-input');
     const errorEl = document.getElementById('fc-password-error');
     const successEl = document.getElementById('fc-password-success');
     if (input) { input.value = ''; input.focus(); }
-    if (errorEl) errorEl.style.display = 'none';
-    if (successEl) successEl.style.display = 'none';
+    if (errorEl) setDisplay(errorEl, 'none');
+    if (successEl) setDisplay(successEl, 'none');
 }
 
 async function handleFriendCodeRecover(storedPw) {
@@ -24250,12 +24257,12 @@ async function handleFriendCodeRecover(storedPw) {
     // Use verified password (either passed in or from modal input)
     var password = storedPw || (input ? input.value.trim() : '') || '';
     if (!password) {
-        if (errorEl) { errorEl.textContent = 'Please enter your password.'; errorEl.style.display = 'block'; }
-        if (successEl) successEl.style.display = 'none';
+        if (errorEl) { errorEl.textContent = 'Please enter your password.'; setDisplay(errorEl, 'block'); }
+        if (successEl) setDisplay(successEl, 'none');
         return;
     }
-    if (errorEl) errorEl.style.display = 'none';
-    if (successEl) successEl.style.display = 'none';
+    if (errorEl) setDisplay(errorEl, 'none');
+    if (successEl) setDisplay(successEl, 'none');
     
     // Check if identity keys are missing — if so, do full key recovery from blob
     var identityMissing = false;
@@ -24271,12 +24278,12 @@ async function handleFriendCodeRecover(storedPw) {
         if (myFriendCode || localStorage.getItem('e2e_friend_code')) {
             if (successEl) {
                 successEl.textContent = '✅ Keys recovered successfully! You can now use the app normally.';
-                successEl.style.display = 'block';
+                setDisplay(successEl, 'block');
             }
-            if (errorEl) errorEl.style.display = 'none';
+            if (errorEl) setDisplay(errorEl, 'none');
             var fcModal = document.getElementById('friend-code-password-modal');
             if (fcModal && fcModal.style.display !== 'none') {
-                setTimeout(function () { fcModal.style.display = 'none'; }, 2000);
+                setTimeout(function () { setDisplay(fcModal, 'none'); }, 2000);
             }
             return;
         }
@@ -24290,24 +24297,24 @@ async function handleFriendCodeRecover(storedPw) {
         if (!res.ok) {
             const err = await res.json();
             if (recoverStatusEl) { recoverStatusEl.textContent = '❌ ' + (err.error || 'Failed to fetch'); recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = err.error || 'Failed to fetch friend code from server.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = err.error || 'Failed to fetch friend code from server.'; setDisplay(errorEl, 'block'); }
             return;
         }
         const data = await res.json();
         if (recoverStatusEl) { recoverStatusEl.textContent = '⏳ Decrypting...'; }
         if (!data.encrypted_friend_code || !data.salt || !data.nonce) {
             if (recoverStatusEl) { recoverStatusEl.textContent = '❌ No encrypted code on server'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-0857ace5'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'No encrypted friend code stored on the server. Use "Generate New" to create one.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'No encrypted friend code stored on the server. Use "Generate New" to create one.'; setDisplay(errorEl, 'block'); }
             return;
         }
         if (typeof E2ECrypto === 'undefined' || !E2ECrypto.decryptWithPassword) {
             if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Crypto module missing'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'Crypto module not loaded. Please refresh the page.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Crypto module not loaded. Please refresh the page.'; setDisplay(errorEl, 'block'); }
             return;
         }
         const decrypted = E2ECrypto.decryptWithPassword(data.encrypted_friend_code, password, data.salt, data.nonce);
         if (!decrypted) {
-            if (errorEl) { errorEl.textContent = 'Wrong password or corrupted data. Cannot decrypt friend code.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Wrong password or corrupted data. Cannot decrypt friend code.'; setDisplay(errorEl, 'block'); }
             if (!errorEl) { alert('Wrong password or corrupted data. Cannot decrypt friend code.'); }
             return;
         }
@@ -24325,16 +24332,16 @@ async function handleFriendCodeRecover(storedPw) {
             el.dataset.visible = '0';
             el.textContent = '••••••••••••••••';
         }
-        if (successEl) { successEl.textContent = 'Friend code recovered successfully! It is now stored locally.'; successEl.style.display = 'block'; }
-        if (errorEl) errorEl.style.display = 'none';
+        if (successEl) { successEl.textContent = 'Friend code recovered successfully! It is now stored locally.'; setDisplay(successEl, 'block'); }
+        if (errorEl) setDisplay(errorEl, 'none');
         // Close modal if visible
         var fcModal = document.getElementById('friend-code-password-modal');
         if (fcModal && fcModal.style.display !== 'none') {
-            setTimeout(function () { fcModal.style.display = 'none'; }, 2000);
+            setTimeout(function () { setDisplay(fcModal, 'none'); }, 2000);
         }
     } catch (e) {
         if (recoverStatusEl) { recoverStatusEl.textContent = '❌ Failed to fetch friend code'; recoverStatusEl.style.color = '', recoverStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), recoverStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { recoverStatusEl.textContent = ''; }, 4000); }
-        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; errorEl.style.display = 'block'; }
+        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; setDisplay(errorEl, 'block'); }
         if (!errorEl) { alert('Network error. Is the server running?'); }
     }
 }
@@ -24359,14 +24366,14 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         const res = await authFetch('/api/key-blob');
         if (!res.ok) {
             if (statusEl) { statusEl.textContent = '❌ Failed to fetch key backup'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'Failed to fetch key backup from server.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Failed to fetch key backup from server.'; setDisplay(errorEl, 'block'); }
             return false;
         }
         
         const blobData = await res.json();
         if (!blobData.encrypted_blob || !blobData.salt || !blobData.nonce) {
             if (statusEl) { statusEl.textContent = '❌ No key backup on server'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-0857ace5'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'No key backup found on the server. You may need to log in again.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'No key backup found on the server. You may need to log in again.'; setDisplay(errorEl, 'block'); }
             return false;
         }
         
@@ -24380,7 +24387,7 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         const bundle = E2ECrypto.decryptKeyBundle(blobData.encrypted_blob, password, blobData.salt, blobData.nonce);
         if (!bundle) {
             if (statusEl) { statusEl.textContent = '❌ Wrong password'; statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-3cbcede7'); setTimeout(function() { statusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'Wrong password. Cannot decrypt key backup.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Wrong password. Cannot decrypt key backup.'; setDisplay(errorEl, 'block'); }
             return false;
         }
         
@@ -24418,7 +24425,7 @@ async function _recoverFromBlob(password, errorEl, successEl) {
         
         return true;
     } catch (e) {
-        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; errorEl.style.display = 'block'; }
+        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; setDisplay(errorEl, 'block'); }
         return false;
     }
 }
@@ -24437,8 +24444,8 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
         rawPw = input.value.trim();
     }
     if (!rawPw) {
-        if (errorEl) { errorEl.textContent = 'Please enter your password to authorize regeneration.'; errorEl.style.display = 'block'; }
-        if (successEl) successEl.style.display = 'none';
+        if (errorEl) { errorEl.textContent = 'Please enter your password to authorize regeneration.'; setDisplay(errorEl, 'block'); }
+        if (successEl) setDisplay(successEl, 'none');
         return;
     }
     // Hash the raw password like login does (fetch auth-params, decrypt hash_key, compute HMAC)
@@ -24459,18 +24466,18 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
         } catch (_) {}
     }
     if (!password) {
-        if (errorEl) { errorEl.textContent = 'Failed to verify password. Please try again.'; errorEl.style.display = 'block'; }
+        if (errorEl) { errorEl.textContent = 'Failed to verify password. Please try again.'; setDisplay(errorEl, 'block'); }
         return;
     }
     if (!password) {
-        if (errorEl) { errorEl.textContent = 'Please enter your password to authorize regeneration.'; errorEl.style.display = 'block'; }
-        if (successEl) successEl.style.display = 'none';
+        if (errorEl) { errorEl.textContent = 'Please enter your password to authorize regeneration.'; setDisplay(errorEl, 'block'); }
+        if (successEl) setDisplay(successEl, 'none');
         return;
     }
     if (regenStatusEl) regenStatusEl.textContent = '';
     if (!(await uiConfirm('Are you sure? Your old friend code will stop working immediately. Anyone who had it will no longer be able to send you friend requests.'))) return;
-    if (errorEl) errorEl.style.display = 'none';
-    if (successEl) successEl.style.display = 'none';
+    if (errorEl) setDisplay(errorEl, 'none');
+    if (successEl) setDisplay(successEl, 'none');
     // Show loading state
     if (regenStatusEl) { regenStatusEl.textContent = '⏳ Generating new friend code...'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-8b490eb6'); }
     try {
@@ -24479,12 +24486,12 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
         var regen = await storeFreshFriendCode(rawPw, password);
         if (regen.cryptoFailed) {
             if (regenStatusEl) { regenStatusEl.textContent = '❌ Encryption failed'; regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = 'Encryption failed. Please try again.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Encryption failed. Please try again.'; setDisplay(errorEl, 'block'); }
             if (!errorEl) { alert('Encryption failed. Please try again.'); }
             return;
         }
         if (!regen.res) {
-            if (errorEl) { errorEl.textContent = 'Could not allocate a friend code. Please try again.'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = 'Could not allocate a friend code. Please try again.'; setDisplay(errorEl, 'block'); }
             if (!errorEl) { alert('Could not allocate a friend code. Please try again.'); }
             return;
         }
@@ -24493,7 +24500,7 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
         var newCode = regen.code;
         if (!res.ok) {
             if (regenStatusEl) { regenStatusEl.textContent = '❌ ' + (data.error || 'Server rejected'); regenStatusEl.style.color = '', regenStatusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), regenStatusEl.classList.add('u-3cbcede7'); setTimeout(function() { regenStatusEl.textContent = ''; }, 4000); }
-            if (errorEl) { errorEl.textContent = data.error || 'Failed to regenerate friend code. Wrong password?'; errorEl.style.display = 'block'; }
+            if (errorEl) { errorEl.textContent = data.error || 'Failed to regenerate friend code. Wrong password?'; setDisplay(errorEl, 'block'); }
             if (!errorEl) { alert(data.error || 'Failed to regenerate friend code.'); }
             return;
         }
@@ -24509,15 +24516,15 @@ async function handleFriendCodeRegenerate(preverifiedPw) {
             el.dataset.visible = '0';
             el.textContent = '••••••••••••••••';
         }
-        if (successEl) { successEl.textContent = 'New friend code generated and saved!'; successEl.style.display = 'block'; }
-        if (errorEl) errorEl.style.display = 'none';
+        if (successEl) { successEl.textContent = 'New friend code generated and saved!'; setDisplay(successEl, 'block'); }
+        if (errorEl) setDisplay(errorEl, 'none');
         // Close modal if visible
         var fcModal = document.getElementById('friend-code-password-modal');
         if (fcModal && fcModal.style.display !== 'none') {
-            setTimeout(function () { fcModal.style.display = 'none'; }, 2000);
+            setTimeout(function () { setDisplay(fcModal, 'none'); }, 2000);
         }
     } catch (e) {
-        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; errorEl.style.display = 'block'; }
+        if (errorEl) { errorEl.textContent = 'Network error. Is the server running?'; setDisplay(errorEl, 'block'); }
         if (!errorEl) { alert('Network error. Is the server running?'); }
     }
 }
@@ -24577,7 +24584,7 @@ async function loadFriendRequestBadge() {
             pendingFriendRequests = Array.isArray(requests) ? requests.length : 0;
             const badge = document.getElementById('friend-request-badge');
             if (badge) {
-                badge.style.display = pendingFriendRequests > 0 ? 'block' : 'none';
+                setDisplay(badge, pendingFriendRequests > 0 ? 'block' : 'none');
             }
             updateDmStripBadge();
         }
@@ -24591,14 +24598,14 @@ function updateDmStripBadge() {
     const badge = document.getElementById('dm-strip-badge');
     if (!badge) return;
     const hasNotifications = Object.keys(unreadDms).length > 0 || pendingFriendRequests > 0;
-    badge.style.display = hasNotifications ? '' : 'none';
+    setDisplay(badge, hasNotifications ? '' : 'none');
 }
 
 async function sendFriendRequest() {
     const code = document.getElementById('friend-code-input').value.trim().toUpperCase();
     if (!code) return;
     const errDiv = document.getElementById('add-friend-error');
-    errDiv.style.display = 'none';
+    setDisplay(errDiv, 'none');
     try {
         const res = await authFetch('/api/friends/request', {
             method: 'POST',
@@ -24611,11 +24618,11 @@ async function sendFriendRequest() {
             loadFriendRequestBadge();
         } else {
             errDiv.textContent = data.error || 'Failed to send request';
-            errDiv.style.display = 'block';
+            setDisplay(errDiv, 'block');
         }
     } catch (_) {
         errDiv.textContent = 'Server error';
-        errDiv.style.display = 'block';
+        setDisplay(errDiv, 'block');
     }
 }
 
@@ -24684,9 +24691,9 @@ async function acceptFriendRequest(requestId) {
                     currentServerId = null;
                     currentChannelId = null;
                     document.getElementById('server-name').textContent = 'Direct Messages';
-                    document.getElementById('invite-btn').style.display = 'none';
-                    document.getElementById('server-settings-btn').style.display = 'none';
-                    document.getElementById('members-toggle').style.display = 'none';
+                    setDisplay(document.getElementById('invite-btn'), 'none');
+                    setDisplay(document.getElementById('server-settings-btn'), 'none');
+                    setDisplay(document.getElementById('members-toggle'), 'none');
                     var membersPanel = document.getElementById('members-panel');
                     if (membersPanel) membersPanel.classList.remove('open');
                     membersPanelOpen = false;
@@ -24719,13 +24726,13 @@ async function declineFriendRequest(requestId) {
 
 function hideModal(id) {
     const el = document.getElementById(id);
-    if (el) el.style.display = 'none';
+    if (el) setDisplay(el, 'none');
 }
 
 function showModal(id) {
     const el = document.getElementById(id);
     if (el) {
-        el.style.display = 'flex';
+        setDisplay(el, 'flex');
     }
 }
 
@@ -24917,7 +24924,7 @@ function applyStreamerMode(enabled) {
     // Toggle 🔴 LIVE badge in sidebar footer
     var badge = document.getElementById('streamer-badge');
     if (badge) {
-        badge.style.display = enabled ? 'inline-block' : 'none';
+        setDisplay(badge, enabled ? 'inline-block' : 'none');
     }
     // Hide or show DM previews that are already rendered
     var dmPreviews = document.querySelectorAll('.dm-preview');
@@ -27095,14 +27102,14 @@ function showUploadModal() {
     const errorEl = document.getElementById('upload-error');
     const confirmBtn = document.getElementById('confirm-upload');
 
-    progressContainer.style.display = 'none';
-    errorEl.style.display = 'none';
+    setDisplay(progressContainer, 'none');
+    setDisplay(errorEl, 'none');
     confirmBtn.disabled = false;
     confirmBtn.textContent = selectedFiles.length > 1 ? 'Upload All (' + selectedFiles.length + ')' : 'Upload';
 
     renderUploadPreview();
     _showUploadQuickActions();
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
 }
 
 function renderUploadPreview() {
@@ -27222,7 +27229,7 @@ function _closeUploadModalNow() {
     // Also clean up the gallery nav
     const galleryNav = document.querySelector('.upload-gallery');
     if (galleryNav) galleryNav.remove();
-    modal.style.display = 'none';
+    setDisplay(modal, 'none');
     selectedFiles = [];
     currentFileIndex = 0;
     if (_uploadAbortController) { _uploadAbortController.abort(); _uploadAbortController = null; }
@@ -27231,9 +27238,9 @@ function _closeUploadModalNow() {
     const addMoreInput = document.getElementById('add-more-file-input');
     if (addMoreInput) addMoreInput.value = '';
     const addMoreBtn = document.getElementById('add-more-files');
-    if (addMoreBtn) addMoreBtn.style.display = '';
+    if (addMoreBtn) setDisplay(addMoreBtn, ''); addMoreBtn.classList.remove('u-cb458930');;
     const qa = document.getElementById('upload-quick-actions');
-    if (qa) qa.style.display = 'none';
+    if (qa) setDisplay(qa, 'none');
 }
 
 // ===== Upload Quick Actions (Edit / Mirror / Rotate) =====
@@ -27248,12 +27255,12 @@ function _clearUploadEditState(idx) {
 }
 function _showUploadQuickActions() {
     var qa = document.getElementById('upload-quick-actions');
-    if (!qa || selectedFiles.length === 0) { if (qa) qa.style.display = 'none'; return; }
+    if (!qa || selectedFiles.length === 0) { if (qa) setDisplay(qa, 'none'); return; }
     var file = selectedFiles[currentFileIndex];
     var isText = file && isEditableTextFile(file.name, file.type);
     var isSheet = file && isSheetFile(file.name, file.type);
     var isMedia = file && (file.type.startsWith('image/') || file.type.startsWith('video/') || file.type.startsWith('audio/') || file.type === 'application/pdf' || isText || isSheet);
-    qa.style.display = isMedia ? 'flex' : 'none';
+    setDisplay(qa, isMedia ? 'flex' : 'none');
     // Audio/PDF/Text/Spreadsheet get Edit only: the mirror/rotate quick buttons
     // transform image/video previews, while the other edits live inside the
     // edit modal.
@@ -27262,7 +27269,7 @@ function _showUploadQuickActions() {
     var hideQuickTransform = isAudio || isPdf || isText || isSheet;
     ['upload-btn-mirror', 'upload-btn-rotate-left', 'upload-btn-rotate-right'].forEach(function(id) {
         var b = document.getElementById(id);
-        if (b) b.style.display = hideQuickTransform ? 'none' : '';
+        if (b) setDisplay(b, hideQuickTransform ? 'none' : '');
     });
 }
 function _applyUploadTransformsToPreview() {
@@ -27384,13 +27391,13 @@ function _photoDiscardDrawing() {
     if (s.drawStartIdx >= 0 && s.drawStartIdx < s.history.length) _photoRestore(s.drawStartIdx);
     s.drawing = false; s.drawStartIdx = -1;
     var da = document.getElementById('photo-draw-actions');
-    if (da) da.style.display = 'none';
+    if (da) setDisplay(da, 'none');
 }
 function _photoCommitDrawing() {
     var s = photoEditState;
     s.drawing = false; s.drawStartIdx = -1;
     var da = document.getElementById('photo-draw-actions');
-    if (da) da.style.display = 'none';
+    if (da) setDisplay(da, 'none');
     _photoCommitHistory();
 }
 function _photoUndo() {
@@ -27434,12 +27441,12 @@ function _photoSetTool(tool) {
     if (btn) btn.classList.add('active');
     var isDraw = tool === 'brush' || tool === 'airbrush';
     var bs = document.getElementById('photo-brush-settings');
-    if (bs) bs.style.display = isDraw ? 'flex' : 'none';
+    if (bs) setDisplay(bs, isDraw ? 'flex' : 'none');
     var cs = document.getElementById('photo-crop-settings');
-    if (cs) cs.style.display = tool === 'crop' ? 'flex' : 'none';
+    if (cs) setDisplay(cs, tool === 'crop' ? 'flex' : 'none');
     var ov = document.getElementById('photo-crop-overlay');
-    if (tool === 'crop') { if (ov) ov.style.display = 'block'; _photoCropInit(); }
-    else if (ov) ov.style.display = 'none';
+    if (tool === 'crop') { if (ov) setDisplay(ov, 'block'); _photoCropInit(); }
+    else if (ov) setDisplay(ov, 'none');
 }
 function _photoSyncOverlay() {
     var s = photoEditState;
@@ -27582,7 +27589,7 @@ function _photoDrawInit() {
         _photoApplyStrokeStyle();
         s.ctx.stroke(); s.ctx.globalAlpha = 1; s.ctx.shadowBlur = 0;
         var da = document.getElementById('photo-draw-actions');
-        if (da) da.style.display = 'flex';
+        if (da) setDisplay(da, 'flex');
         e.preventDefault();
     }
     function onMove(e) {
@@ -27618,7 +27625,7 @@ function openPhotoEditModal(file) {
     var s = photoEditState;
     s.history = []; s.historyIdx = -1; s.drawing = false; s.drawStartIdx = -1;
     var da = document.getElementById('photo-draw-actions');
-    if (da) da.style.display = 'none';
+    if (da) setDisplay(da, 'none');
     var img = new Image();
     img.src = URL.createObjectURL(file);
     img.onload = function() {
@@ -27629,7 +27636,7 @@ function openPhotoEditModal(file) {
         s.ctx.drawImage(img, 0, 0);
         _photoCommitHistory();
         if (!_photoDrawInited) { _photoDrawInit(); _photoDrawInited = true; }
-        document.getElementById('photo-edit-modal').style.display = 'flex';
+        setDisplay(document.getElementById('photo-edit-modal'), 'flex');
         _photoSetTool('brush');
     };
 }
@@ -27639,8 +27646,8 @@ function closePhotoEditModal() {
     s.img = null; s.canvas = null; s.ctx = null;
     s.history = []; s.historyIdx = -1; s.drawStartIdx = -1; s.drawing = false; s._rect = null;
     var da = document.getElementById('photo-draw-actions');
-    if (da) da.style.display = 'none';
-    document.getElementById('photo-edit-modal').style.display = 'none';
+    if (da) setDisplay(da, 'none');
+    setDisplay(document.getElementById('photo-edit-modal'), 'none');
 }
 async function _photoEditConfirm() {
     var s = photoEditState;
@@ -27793,11 +27800,11 @@ function _videoSetTool(tool) {
     var btn = tool ? document.getElementById('video-tool-' + tool) : null;
     if (btn) btn.classList.add('active');
     var ov = document.getElementById('video-crop-overlay');
-    if (ov) ov.style.display = tool === 'crop' ? 'block' : 'none';
+    if (ov) setDisplay(ov, tool === 'crop' ? 'block' : 'none');
     var tl = document.getElementById('video-cut-timeline');
-    if (tl) tl.style.display = tool === 'cut' ? 'block' : 'none';
+    if (tl) setDisplay(tl, tool === 'cut' ? 'block' : 'none');
     var cs = document.getElementById('video-crop-settings');
-    if (cs) cs.style.display = tool === 'crop' ? 'flex' : 'none';
+    if (cs) setDisplay(cs, tool === 'crop' ? 'flex' : 'none');
     if (tool === 'crop') _videoCropInit();
     if (tool === 'cut') _videoBuildCutStrip();
     _videoUpdateCropPreview();
@@ -27857,7 +27864,7 @@ function _videoUpdateCropPreview() {
     var ov = document.getElementById('video-crop-overlay');
     var box = document.getElementById('video-crop-box');
     if (!panel || !pv || !ov || !box || !s.canvas || !s.ctx) return;
-    if (s.tool !== 'crop' || ov.style.display === 'none') { panel.style.display = 'none'; return; }
+    if (s.tool !== 'crop' || ov.style.display === 'none') { setDisplay(panel, 'none'); return; }
     var l = parseInt(box.style.left), t = parseInt(box.style.top);
     var w = parseInt(box.style.width), h = parseInt(box.style.height);
     var OVW = ov.clientWidth, OVH = ov.clientHeight;
@@ -27874,7 +27881,7 @@ function _videoUpdateCropPreview() {
     pctx.imageSmoothingEnabled = true;
     pctx.clearRect(0, 0, pv.width, pv.height);
     pctx.drawImage(s.canvas, x, y, cw, ch, 0, 0, dw, dh);
-    panel.style.display = 'block';
+    setDisplay(panel, 'block');
 }
 function _videoCropBind() {
     var box = document.getElementById('video-crop-box');
@@ -27953,9 +27960,9 @@ function _videoCropApply() {
 }
 function _videoCropCancel() {
     var ov = document.getElementById('video-crop-overlay');
-    if (ov) ov.style.display = 'none';
+    if (ov) setDisplay(ov, 'none');
     var cs = document.getElementById('video-crop-settings');
-    if (cs) cs.style.display = 'none';
+    if (cs) setDisplay(cs, 'none');
     _videoSetTool(null);
 }
 function _videoCutInit() {
@@ -28129,7 +28136,7 @@ function _videoCutTogglePreview() {
     if (btn) { btn.innerHTML = icon('stop') + ' Stop Preview'; btn.classList.add('active'); }
     s.video.muted = false;
     var ph = document.getElementById('video-cut-playhead');
-    if (ph) ph.style.display = 'block';
+    if (ph) setDisplay(ph, 'block');
     s.video.currentTime = startT;
     var p = s.video.play();
     if (p && p.catch) p.catch(function() { _videoCutStopPreview(); });
@@ -28153,7 +28160,7 @@ function _videoCutStopPreview() {
     var btn = document.getElementById('video-cut-play');
     if (btn) { btn.innerHTML = icon('play') + ' Preview'; btn.classList.remove('active'); }
     var ph = document.getElementById('video-cut-playhead');
-    if (ph) ph.style.display = 'none';
+    if (ph) setDisplay(ph, 'none');
     if (!s.video) return;
     try { s.video.pause(); } catch (e) {}
     s.video.muted = true;
@@ -28173,7 +28180,7 @@ function openVideoEditModal(file) {
     if (s._blobUrl) URL.revokeObjectURL(s._blobUrl);
     s._blobUrl = URL.createObjectURL(file);
     var err = document.getElementById('video-edit-error');
-    if (err) { err.style.display = 'none'; }
+    if (err) { setDisplay(err, 'none'); }
     s.video.muted = true; s.video.playsInline = true; s.video.preload = 'auto';
     s.video.src = s._blobUrl;
     s.video.onloadedmetadata = function() {
@@ -28184,7 +28191,7 @@ function openVideoEditModal(file) {
     s.video.onseeked = function() { if (s.canvas) _videoRenderFrame(); if (!s._ready) _videoReadyToEdit(); };
     s.video.onerror = function() {
         var err = document.getElementById('video-edit-error');
-        if (err) { err.textContent = 'Failed to load video for editing.'; err.style.display = 'block'; }
+        if (err) { err.textContent = 'Failed to load video for editing.'; setDisplay(err, 'block'); }
     };
 }
 function _videoReadyToEdit() {
@@ -28198,7 +28205,7 @@ function _videoReadyToEdit() {
     _videoRenderFrame();
     _videoPushHistory();
     _videoCutInit();
-    document.getElementById('video-edit-modal').style.display = 'flex';
+    setDisplay(document.getElementById('video-edit-modal'), 'flex');
     // Open with no tool forced: the user picks Crop / Cut themselves.
     _videoSetTool(null);
     // Must run AFTER the tool reset: _videoCutStopPreview (fired by
@@ -28234,14 +28241,14 @@ function closeVideoEditModal() {
     s.video = null; s.canvas = null; s.ctx = null; s._ready = false;
     s.crop = null; s.history = []; s.historyIdx = -1;
     var pp = document.getElementById('video-crop-preview');
-    if (pp) pp.style.display = 'none';
-    document.getElementById('video-edit-modal').style.display = 'none';
+    if (pp) setDisplay(pp, 'none');
+    setDisplay(document.getElementById('video-edit-modal'), 'none');
 }
 async function _videoEditConfirm() {
     var s = videoEditState;
     if (!s.video || !s.video.videoWidth) return;
     var err = document.getElementById('video-edit-error');
-    if (err) err.style.display = 'none';
+    if (err) setDisplay(err, 'none');
     // WYSIWYG: if the crop box is open, apply it so the upload matches what
     // the user sees in the editor.
     var ov = document.getElementById('video-crop-overlay');
@@ -28255,7 +28262,7 @@ async function _videoEditConfirm() {
         closeVideoEditModal(); renderUploadPreview(); _showUploadQuickActions();
     } catch (ex) {
         console.error('Video export failed:', ex);
-        if (err) { err.textContent = 'Video export failed: ' + (ex && ex.message ? ex.message : ex); err.style.display = 'block'; }
+        if (err) { err.textContent = 'Video export failed: ' + (ex && ex.message ? ex.message : ex); setDisplay(err, 'block'); }
     }
 }
 function _videoExport(file, cutStart, cutEnd, rotations, mirrored, cropBox) {
@@ -28590,7 +28597,7 @@ function _audioCutTogglePreview() {
     _audioPreviewPlaying = true;
     if (btn) { btn.innerHTML = icon('stop') + ' Stop Preview'; btn.classList.add('active'); }
     var ph = document.getElementById('audio-cut-playhead');
-    if (ph) ph.style.display = 'block';
+    if (ph) setDisplay(ph, 'block');
     var t0 = ctx.currentTime;
     _audioPreviewTimer = setInterval(function() {
         if (!_audioPreviewPlaying) return;
@@ -28609,7 +28616,7 @@ function _audioCutStopPreview() {
     var btn = document.getElementById('audio-cut-play');
     if (btn) { btn.innerHTML = icon('play') + ' Preview'; btn.classList.remove('active'); }
     var ph = document.getElementById('audio-cut-playhead');
-    if (ph) ph.style.display = 'none';
+    if (ph) setDisplay(ph, 'none');
     var dur = (s.buffer && s.buffer.duration > 0) ? s.buffer.duration : 1;
     var posEl = document.getElementById('audio-cut-pos');
     if (posEl) posEl.textContent = _vFmt(s.cutStart * dur);
@@ -28815,15 +28822,15 @@ function _mp3WithId3(frames) {
 function openAudioEditModal(file) {
     var s = audioEditState;
     var err = document.getElementById('audio-edit-error');
-    if (err) err.style.display = 'none';
+    if (err) setDisplay(err, 'none');
     var reader = new FileReader();
     reader.onerror = function() {
-        if (err) { err.textContent = 'Could not read that audio file.'; err.style.display = 'block'; }
+        if (err) { err.textContent = 'Could not read that audio file.'; setDisplay(err, 'block'); }
     };
     reader.onload = function() {
         var ctx = _audioGetCtx();
         if (!ctx) {
-            if (err) { err.textContent = 'Audio editing is not supported in this browser.'; err.style.display = 'block'; }
+            if (err) { err.textContent = 'Audio editing is not supported in this browser.'; setDisplay(err, 'block'); }
             return;
         }
         ctx.decodeAudioData(reader.result).then(function(buf) {
@@ -28838,9 +28845,9 @@ function openAudioEditModal(file) {
             _audioMirrorUI();
             _audioUpdateHistoryBtns();
             _audioCutInit();
-            document.getElementById('audio-edit-modal').style.display = 'flex';
+            setDisplay(document.getElementById('audio-edit-modal'), 'flex');
         }).catch(function() {
-            if (err) { err.textContent = 'Could not decode that audio file.'; err.style.display = 'block'; }
+            if (err) { err.textContent = 'Could not decode that audio file.'; setDisplay(err, 'block'); }
         });
     };
     reader.readAsArrayBuffer(file);
@@ -28852,13 +28859,13 @@ function closeAudioEditModal() {
     s.buffer = null; s.srcFile = null;
     s.history = []; s.historyIdx = -1;
     s.cutStart = 0; s.cutEnd = 1; s.reversed = false; s.gain = 1;
-    document.getElementById('audio-edit-modal').style.display = 'none';
+    setDisplay(document.getElementById('audio-edit-modal'), 'none');
 }
 async function _audioEditConfirm() {
     var s = audioEditState;
     if (!s.buffer || !s.srcFile) return;
     var err = document.getElementById('audio-edit-error');
-    if (err) err.style.display = 'none';
+    if (err) setDisplay(err, 'none');
     _audioCutStopPreview();
     try {
         var out = await encodeEditedAudio(s.srcFile, s.buffer, s.cutStart, s.cutEnd, s.reversed, s.gain);
@@ -28870,7 +28877,7 @@ async function _audioEditConfirm() {
         _showUploadQuickActions();
     } catch (ex) {
         console.error('Audio export failed:', ex);
-        if (err) { err.textContent = 'Audio export failed: ' + (ex && ex.message ? ex.message : ex); err.style.display = 'block'; }
+        if (err) { err.textContent = 'Audio export failed: ' + (ex && ex.message ? ex.message : ex); setDisplay(err, 'block'); }
     }
 }
 // ─── Text editor modal (upload modal) ───────────────────────────────
@@ -28892,31 +28899,31 @@ function openTextEditorModal(file) {
             // Width/height use viewport units and the rows wrap, so the editor
             // is usable on a phone (a fixed 800px box with a 400px-min textarea
             // overflowed the screen).
-            modal.innerHTML = '<div class="u-7807d2f6" style="display:flex">'
-                + '<div class="u-a2f68c06" style="display:flex">'
+            modal.innerHTML = '<div class="u-7807d2f6 u-f7dbba7a" >'
+                + '<div class="u-a2f68c06 u-f7dbba7a" >'
                 + '<span class="u-f72d3dfa" ><svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg> Edit Text</span>'
                 + '<span class="u-0fd6d726" id="text-edit-filename" ></span></div>'
                 + '<div class="u-4dc2ab2b" >'
                 + '<textarea class="u-83fbfbba" id="text-edit-area" ></textarea>'
                 + '</div>'
-                + '<div class="u-1965b8db" style="display:flex">'
-                + '<div class="u-33fcd4c3" style="display:flex">'
+                + '<div class="u-1965b8db u-f7dbba7a" >'
+                + '<div class="u-33fcd4c3 u-f7dbba7a" >'
                 + '<button class="u-4eba1e04" id="text-edit-undo" >' + icon('undo') + ' Undo</button>'
                 + '<button class="u-4eba1e04" id="text-edit-redo" >' + icon('redo') + ' Redo</button>'
                 + '<span class="u-3b5a9e24" id="text-edit-info" ></span></div>'
-                + '<div class="u-33fcd4c3" style="display:flex">'
+                + '<div class="u-33fcd4c3 u-f7dbba7a" >'
                 + '<button class="u-ea740c70" id="text-edit-cancel" >Cancel</button>'
                 + '<button class="u-911b78f9" id="text-edit-confirm" >' + icon('check') + ' Save & Upload</button>'
                 + '</div></div></div>';
             document.body.appendChild(modal);
             // Event handlers
             document.getElementById('text-edit-cancel').onclick = function () {
-                modal.style.display = 'none';
+                setDisplay(modal, 'none');
             };
             document.getElementById('text-edit-confirm').onclick = function () {
                 var editedText = document.getElementById('text-edit-area').value;
                 if (editedText === _textEditorState.originalText) {
-                    modal.style.display = 'none';
+                    setDisplay(modal, 'none');
                     return;
                 }
                 var ext = _textEditorState.fileName.split('.').pop().toLowerCase() || 'txt';
@@ -28949,7 +28956,7 @@ function openTextEditorModal(file) {
                 var newFile = new File([blob], _textEditorState.fileName, { type: blob.type, lastModified: Date.now() });
                 selectedFiles[currentFileIndex] = newFile;
                 _clearUploadEditState(currentFileIndex);
-                modal.style.display = 'none';
+                setDisplay(modal, 'none');
                 renderUploadPreview();
                 _showUploadQuickActions();
             };
@@ -28971,7 +28978,7 @@ function openTextEditorModal(file) {
         var lines = text.split('\n').length;
         var chars = text.length;
         document.getElementById('text-edit-info').textContent = lines + ' lines · ' + chars + ' chars';
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         area.focus();
     };
     reader.readAsText(file);
@@ -29076,21 +29083,21 @@ function _sheetBuildModal() {
         // Viewport-sized with wrapping rows: usable on a phone as well as a
         // desktop, same contract as the text editor above.
         modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:10000;display:none;align-items:center;justify-content:center';
-        modal.innerHTML = '<div class="u-3c519abc" style="display:flex">'
-            + '<div class="u-a2f68c06" style="display:flex">'
+        modal.innerHTML = '<div class="u-3c519abc u-f7dbba7a" >'
+            + '<div class="u-a2f68c06 u-f7dbba7a" >'
             + '<span class="u-f72d3dfa" ><svg class="ui-icon" width="16" height="16"><use href="#icon-edit"/></svg> Edit Spreadsheet</span>'
             + '<span class="u-0e71be35" id="sheet-edit-filename" ></span></div>'
-            + '<div class="u-74c8be1e" id="sheet-edit-tabs" style="display:flex"></div>'
+            + '<div class="u-74c8be1e u-f7dbba7a" id="sheet-edit-tabs" ></div>'
             + '<div class="u-234d094d" id="sheet-edit-body" ></div>'
-            + '<div class="u-1965b8db" style="display:flex">'
+            + '<div class="u-1965b8db u-f7dbba7a" >'
             + '<span class="u-557c1505" id="sheet-edit-info" ></span>'
-            + '<div class="u-33fcd4c3" style="display:flex">'
+            + '<div class="u-33fcd4c3 u-f7dbba7a" >'
             + '<button class="u-ea740c70" id="sheet-edit-cancel" >Cancel</button>'
             + '<button class="u-911b78f9" id="sheet-edit-confirm" >Save &amp; Upload</button>'
             + '</div></div></div>';
         document.body.appendChild(modal);
         document.getElementById('sheet-edit-cancel').onclick = function () {
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
         };
         document.getElementById('sheet-edit-confirm').onclick = _sheetSaveEdits;
     }
@@ -29102,7 +29109,7 @@ function _sheetBuildModal() {
     wb.SheetNames.forEach(function (name, idx) {
         var table = _sheetRenderTable(wb.Sheets[name]);
         table.dataset.sheet = name;
-        table.style.display = idx === 0 ? '' : 'none';
+        setDisplay(table, idx === 0 ? '' : 'none');
         body.appendChild(table);
     });
     var tabs = document.getElementById('sheet-edit-tabs');
@@ -29114,7 +29121,7 @@ function _sheetBuildModal() {
             (idx === 0 ? '#4fc3f7' : '#2a2a3e') + ';color:#e0e0e0;cursor:pointer;font-size:12px';
         tab.onclick = function () {
             body.querySelectorAll('table[data-sheet]').forEach(function (t) {
-                t.style.display = t.dataset.sheet === name ? '' : 'none';
+                setDisplay(t, t.dataset.sheet === name ? '' : 'none');
             });
             tabs.querySelectorAll('button').forEach(function (b) { b.style.background = '', b.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), b.classList.add('u-abab0ce8'); });
             tab.style.background = '', tab.classList.remove('u-a8869dbe', 'u-8bedf092', 'u-7d7d7972', 'u-2a771314', 'u-a09de3c8', 'u-b57bdb15', 'u-abab0ce8', 'u-57cd45d1', 'u-e571f7db'), tab.classList.add('u-57cd45d1');
@@ -29123,7 +29130,7 @@ function _sheetBuildModal() {
     });
     document.getElementById('sheet-edit-info').textContent =
         wb.SheetNames.length + (wb.SheetNames.length === 1 ? ' sheet' : ' sheets') + ' · click a cell to edit';
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
 }
 
 function _sheetApplyEdits(ws, table) {
@@ -29184,7 +29191,7 @@ function _sheetSaveEdits() {
         var newFile = new File([blob], st.fileName, { type: st.mime, lastModified: Date.now() });
         selectedFiles[currentFileIndex] = newFile;
         _clearUploadEditState(currentFileIndex);
-        document.getElementById('sheet-edit-modal').style.display = 'none';
+        setDisplay(document.getElementById('sheet-edit-modal'), 'none');
         renderUploadPreview();
         _showUploadQuickActions();
     } catch (e) {
@@ -29344,10 +29351,10 @@ async function startFileUpload() {
 
     confirmBtn.disabled = true;
     confirmBtn.textContent = 'Uploading...';
-    progressContainer.style.display = 'block';
-    errorEl.style.display = 'none';
+    setDisplay(progressContainer, 'block');
+    setDisplay(errorEl, 'none');
     const addMoreBtn = document.getElementById('add-more-files');
-    if (addMoreBtn) addMoreBtn.style.display = 'none';
+    if (addMoreBtn) setDisplay(addMoreBtn, 'none');
 
     const totalFiles = selectedFiles.length;
     let uploadedFiles = 0;
@@ -29473,7 +29480,7 @@ async function startFileUpload() {
         }
         console.error('File upload failed:', err);
         errorEl.textContent = err.message || 'Upload failed';
-        errorEl.style.display = 'block';
+        setDisplay(errorEl, 'block');
         confirmBtn.disabled = false;
         confirmBtn.textContent = 'Retry';
     }
@@ -29725,7 +29732,7 @@ function updateGalleryState(gallery, idx) {
     gallery.querySelectorAll('.msg-gallery-item').forEach(item => {
         const isTarget = parseInt(item.dataset.idx) === idx;
         item.classList.toggle('active', isTarget);
-        item.style.display = isTarget ? '' : 'none';
+        setDisplay(item, isTarget ? '' : 'none');
     });
     gallery.querySelectorAll('.msg-gallery-strip-item').forEach(item => {
         item.classList.toggle('active', parseInt(item.dataset.idx) === idx);
@@ -29758,8 +29765,8 @@ function buildMultiFileCardHtml(files) {
     // File items container - only one visible at a time
     html += '<div class="msg-gallery-items">';
     files.forEach((f, idx) => {
-        const activeClass = idx === 0 ? ' active' : '';
-        const display = idx === 0 ? '' : ' style="display:none"';
+        const activeClass = idx === 0 ? ' active' : ' u-cb458930';
+        const display = '';
         html += '<div class="msg-gallery-item' + activeClass + '" data-idx="' + idx + '"' + display + '>';
         html += buildFileCardHtml(f);
         html += '</div>';
@@ -30041,7 +30048,7 @@ async function loadMediaPreview(container, fileData) {
             // Document preview — show file info with preview button (don't auto-open modal)
             try {
                 var docIcon = getFileIcon(fileData.mime_type, fileData.filename);
-                container.innerHTML = '<div class="doc-preview-hint" style="display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--bg-secondary,rgba(255,255,255,0.05));border-radius:8px;cursor:pointer;transition:background .15s" ' +
+                container.innerHTML = '<div class="doc-preview-hint u-3f2cd525"  ' +
                     'title="Click to preview">' +
                     '<span class="u-81351bd1" >' + docIcon + '</span>' +
                     '<div class="u-59eddc67" >' +
@@ -30692,7 +30699,7 @@ function openMediaViewer(url, type, fileData, galleryItems) {
     content.parentElement.querySelectorAll('.gallery-nav-btn-viewer').forEach(b => b.remove());
 
     if (type === 'image') {
-        controls.style.display = 'none';
+        setDisplay(controls, 'none');
         const img = document.createElement('img');
         img.src = url;
         img.draggable = false;
@@ -30752,8 +30759,8 @@ function openMediaViewer(url, type, fileData, galleryItems) {
         video.playsInline = true;
         content.appendChild(video);
 
-        controls.style.display = 'flex';
-        document.getElementById('audio-controls').style.display = 'none';
+        setDisplay(controls, 'flex');
+        setDisplay(document.getElementById('audio-controls'), 'none');
         setupVideoControls(video);
     } else if (type === 'audio') {
         const audio = document.createElement('audio');
@@ -30769,13 +30776,13 @@ function openMediaViewer(url, type, fileData, galleryItems) {
         audio.style.cssText = 'visibility:hidden;position:absolute;height:0;overflow:hidden';
         content.appendChild(audio);
 
-        controls.style.display = 'none';
+        setDisplay(controls, 'none');
         const audioControls = document.getElementById('audio-controls');
-        audioControls.style.display = 'flex';
+        setDisplay(audioControls, 'flex');
         setupAudioControls(audio);
     } else if (type === 'text') {
-        controls.style.display = 'none';
-        document.getElementById('audio-controls').style.display = 'none';
+        setDisplay(controls, 'none');
+        setDisplay(document.getElementById('audio-controls'), 'none');
 
         const fullText = (fileData && fileData.fullText) ? fileData.fullText : '';
         const filename = (fileData && fileData.filename) ? fileData.filename : '';
@@ -30842,7 +30849,7 @@ function openMediaViewer(url, type, fileData, galleryItems) {
         document.addEventListener('keydown', viewerKeyHandler);
     }
 
-    viewer.style.display = 'flex';
+    setDisplay(viewer, 'flex');
     document.body.classList.remove('u-69824400'), document.body.classList.add('u-69824400');
 }
 
@@ -30874,8 +30881,8 @@ function navigateViewer(direction) {
     content.innerHTML = '';
 
     if (item.type === 'image') {
-        videoControls.style.display = 'none';
-        audioControls.style.display = 'none';
+        setDisplay(videoControls, 'none');
+        setDisplay(audioControls, 'none');
         const img = document.createElement('img');
         img.src = item.url;
         img.draggable = false;
@@ -30903,8 +30910,8 @@ function navigateViewer(direction) {
         video.playsInline = true;
         video.onerror = () => { content.innerHTML = '<div class="u-a6f880c2" >Failed to load video</div>'; };
         content.appendChild(video);
-        videoControls.style.display = 'flex';
-        audioControls.style.display = 'none';
+        setDisplay(videoControls, 'flex');
+        setDisplay(audioControls, 'none');
         setupVideoControls(video);
     } else if (item.type === 'audio') {
         const audio = document.createElement('audio');
@@ -30912,12 +30919,12 @@ function navigateViewer(direction) {
         audio.controls = false;
         audio.onerror = () => { content.innerHTML = '<div class="u-a6f880c2" >Failed to load audio</div>'; };
         content.appendChild(audio);
-        videoControls.style.display = 'none';
-        audioControls.style.display = 'flex';
+        setDisplay(videoControls, 'none');
+        setDisplay(audioControls, 'flex');
         setupAudioControls(audio);
     } else if (item.type === 'text') {
-        videoControls.style.display = 'none';
-        audioControls.style.display = 'none';
+        setDisplay(videoControls, 'none');
+        setDisplay(audioControls, 'none');
 
         const fullText = item.fullText || '';
         const fileData = item.fileData || {};
@@ -31004,11 +31011,11 @@ function closeMediaViewer() {
     const img = content.querySelector('img');
     // Do NOT revoke - shared with inline preview
     content.innerHTML = '';
-    viewer.style.display = 'none';
+    setDisplay(viewer, 'none');
     document.body.style.overflow = '', document.body.classList.remove('u-69824400');
     viewerZoomed = false;
-    document.getElementById('video-controls').style.display = 'none';
-    document.getElementById('audio-controls').style.display = 'none';
+    setDisplay(document.getElementById('video-controls'), 'none');
+    setDisplay(document.getElementById('audio-controls'), 'none');
     viewer.classList.remove('cinema-mode', 'cinema-hide');
     // Remove keyboard listener
     document.removeEventListener('keydown', viewerKeyHandler);
@@ -31527,7 +31534,7 @@ function setupDisappearingButton() {
         if (attachBtn) attachBtn.classList.toggle('disappear-armed', _disappearingTtl > 0);
         btn.title = _disappearingTtl > 0 ? 'Disappearing messages: ' + (_disappearingTtl >= 86400 ? '24h' : _disappearingTtl >= 3600 ? '1h' : _disappearingTtl >= 60 ? '1m' : _disappearingTtl + 's') : 'Disappearing messages';
         if (attachBtn) attachBtn.title = _disappearingTtl > 0 ? 'Attach file — disappearing ON (' + (_disappearingTtl >= 86400 ? '24h' : _disappearingTtl >= 3600 ? '1h' : _disappearingTtl >= 60 ? '1m' : _disappearingTtl + 's') + ')' : 'Attach file';
-        menu.style.display = 'none';
+        setDisplay(menu, 'none');
         menu.querySelectorAll('.disappear-option').forEach(function (o) {
             o.classList.toggle('active', parseInt(o.getAttribute('data-ttl'), 10) === _disappearingTtl);
         });
@@ -31535,7 +31542,7 @@ function setupDisappearingButton() {
 
     btn.addEventListener('click', function (e) {
         e.stopPropagation();
-        menu.style.display = menu.style.display === 'none' ? 'flex' : 'none';
+        setDisplay(menu, menu.style.display === 'none' ? 'flex' : 'none');
     });
     menu.querySelectorAll('.disappear-option').forEach(function (o) {
         o.addEventListener('click', function () {
@@ -31543,7 +31550,7 @@ function setupDisappearingButton() {
         });
     });
     document.addEventListener('click', function (e) {
-        if (!menu.contains(e.target) && !btn.contains(e.target)) menu.style.display = 'none';
+        if (!menu.contains(e.target) && !btn.contains(e.target)) setDisplay(menu, 'none');
     });
     setTtl(0);
 }
@@ -31562,9 +31569,9 @@ function setupPollButton() {
     function flashPollError(msg) {
         if (!errorEl) return;
         errorEl.textContent = msg;
-        errorEl.style.display = 'block';
+        setDisplay(errorEl, 'block');
         clearTimeout(errorEl._t);
-        errorEl._t = setTimeout(function () { errorEl.style.display = 'none'; }, 2600);
+        errorEl._t = setTimeout(function () { setDisplay(errorEl, 'none'); }, 2600);
     }
 
     function makeOptionRow(value) {
@@ -31596,17 +31603,17 @@ function setupPollButton() {
         optionsList.innerHTML = '';
         optionsList.appendChild(makeOptionRow(''));
         optionsList.appendChild(makeOptionRow(''));
-        if (errorEl) errorEl.style.display = 'none';
+        if (errorEl) setDisplay(errorEl, 'none');
     }
 
     function openPollModal() {
         if (!currentChannelId && !currentDmChannelId) return;
         resetPollModal();
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         setTimeout(function () { questionInput.focus(); }, 60);
     }
 
-    function closePollModal() { modal.style.display = 'none'; }
+    function closePollModal() { setDisplay(modal, 'none'); }
 
     if (pollBtn) pollBtn.addEventListener('click', openPollModal);
     window.openCreatePollModal = openPollModal;
@@ -31649,7 +31656,7 @@ function setupStickerPanel() {
 
     btn.addEventListener('click', async () => {
         stickerPanelOpen = !stickerPanelOpen;
-        panel.style.display = stickerPanelOpen ? 'flex' : 'none';
+        setDisplay(panel, stickerPanelOpen ? 'flex' : 'none');
         if (stickerPanelOpen) {
             await loadUserStickers();
             renderPanelTab(activePanelTab);
@@ -31659,7 +31666,7 @@ function setupStickerPanel() {
     document.addEventListener('click', (e) => {
         if (stickerPanelOpen && !panel.contains(e.target) && e.target !== btn && !btn.contains(e.target)) {
             stickerPanelOpen = false;
-            panel.style.display = 'none';
+            setDisplay(panel, 'none');
         }
     });
 
@@ -31699,7 +31706,7 @@ function renderEmojiGrid(container, searchQuery) {
         var clearBtn = document.createElement('button');
         clearBtn.className = 'emoji-search-clear';
         clearBtn.innerHTML = icon('close');
-        clearBtn.style.display = 'none';
+        setDisplay(clearBtn, 'none');
         searchInput.addEventListener('input', function() {
             renderEmojiGrid(container, this.value);
         });
@@ -31714,7 +31721,7 @@ function renderEmojiGrid(container, searchQuery) {
     var searchInput = searchBar.querySelector('input');
     if (searchInput) searchInput.value = searchQuery || '';
     var clearBtn = searchBar.querySelector('.emoji-search-clear');
-    if (clearBtn) clearBtn.style.display = searchQuery ? 'flex' : 'none';
+    if (clearBtn) setDisplay(clearBtn, searchQuery ? 'flex' : 'none');
     
     // Clear only the grid content below the search bar (NOT the search bar itself)
     while (container.lastChild && container.lastChild !== searchBar) {
@@ -32244,7 +32251,7 @@ function renderStickerGrid(container) {
         const clearBtn = document.createElement('button');
         clearBtn.className = 'emoji-search-clear';
         clearBtn.innerHTML = icon('close');
-        clearBtn.style.display = 'none';
+        setDisplay(clearBtn, 'none');
         clearBtn.title = 'Clear search';
         searchBar.appendChild(searchInput);
         searchBar.appendChild(clearBtn);
@@ -32269,7 +32276,7 @@ function renderStickerGrid(container) {
             filtered = filtered.filter(function(s) { return !emojiCache || !emojiCache[s.sticker_name]; });
             grid.innerHTML = '';
             renderStickerItems(grid, filtered);
-            if (clearBtn) clearBtn.style.display = q ? 'flex' : 'none';
+            if (clearBtn) setDisplay(clearBtn, q ? 'flex' : 'none');
         }
         searchInput.addEventListener('input', (e) => {
             filterStickerGrid(e.target.value.toLowerCase());
@@ -32348,7 +32355,7 @@ function renderGifPanel(container, searchQuery) {
         var clearBtn = document.createElement('button');
         clearBtn.className = 'emoji-search-clear';
         clearBtn.innerHTML = icon('close');
-        clearBtn.style.display = 'none';
+        setDisplay(clearBtn, 'none');
         clearBtn.title = 'Clear search';
         clearBtn.addEventListener('click', function() {
             renderGifPanel(container, '');
@@ -32361,7 +32368,7 @@ function renderGifPanel(container, searchQuery) {
     var searchInput = searchBar.querySelector('input');
     if (searchInput) searchInput.value = searchQuery || '';
     var clearBtn = searchBar.querySelector('.emoji-search-clear');
-    if (clearBtn) clearBtn.style.display = searchQuery ? 'flex' : 'none';
+    if (clearBtn) setDisplay(clearBtn, searchQuery ? 'flex' : 'none');
 
     var query = searchQuery ? searchQuery.trim().toLowerCase() : '';
 
@@ -32445,14 +32452,14 @@ function showStickerProgress(label, pct) {
     const fill = document.getElementById('sticker-send-fill');
     const labelEl = container ? container.querySelector('.sticker-send-label') : null;
     if (!container || !fill) return;
-    container.style.display = 'block';
+    setDisplay(container, 'block');
     if (labelEl) labelEl.textContent = label || 'Sending sticker...';
     fill.style.width = Math.min(100, Math.max(0, pct)) + '%';
 }
 
 function hideStickerProgress() {
     const container = document.getElementById('sticker-send-progress');
-    if (container) container.style.display = 'none';
+    if (container) setDisplay(container, 'none');
 }
 
 function setStickerSendingCooldown(active) {
@@ -32586,7 +32593,7 @@ async function sendStickerMessage(sticker) {
             stickerInput.value = '';
             pendingReply = null;
             const replyBar = document.getElementById('reply-bar');
-            if (replyBar) replyBar.style.display = 'none';
+            if (replyBar) setDisplay(replyBar, 'none');
         }
 
         showStickerProgress('Sending...', 90);
@@ -32682,7 +32689,7 @@ async function sendStickerMessage(sticker) {
     setStickerSendingCooldown(false);
     stickerPanelOpen = false;
     const panel = document.getElementById('sticker-panel');
-    if (panel) panel.style.display = 'none';
+    if (panel) setDisplay(panel, 'none');
 }
 
 // ===== Upload Sticker/GIF Panel (opens the crop modal) =====
@@ -32690,10 +32697,10 @@ function renderUploadStickerPanel(container) {
     const wrap = document.createElement('div');
     wrap.style.cssText = 'padding:16px;text-align:center;';
     wrap.innerHTML = '<p class="u-696ae0ee" >Add to your personal collection</p>' +
-        '<div class="u-a142aabb" style="display:flex">' +
+        '<div class="u-a142aabb u-f7dbba7a" >' +
         '<button class="u-79fb88bd" id="sticker-upload-trigger" >' + icon('image') + ' Upload Sticker</button>' +
         '<button class="u-2b9c48bc" id="gif-upload-trigger" >' + icon('video') + ' Upload GIF</button>' +
-        '<button class="u-5f6fbce5" id="emoji-upload-trigger" >😊 Upload Emoji</button>' +
+        '<button class="u-5f6fbce5" id="emoji-upload-trigger" >' + icon('upload') + ' Upload Emoji</button>' +
         '</div>' +
         '<p class="u-a4bd636e" >Emoji: small inline images • use :emoji_name: in messages to insert</p>' +
         '<p class="u-30016dd2" >Stickers: cropped to square • GIFs always uploaded as-is</p>' +
@@ -32707,7 +32714,7 @@ function renderUploadStickerPanel(container) {
             if (typeof closeStickerPanel === 'function') {
                 closeStickerPanel();
             } else {
-                document.getElementById('sticker-panel').style.display = 'none';
+                setDisplay(document.getElementById('sticker-panel'), 'none');
             }
         });
     }
@@ -32715,9 +32722,9 @@ function renderUploadStickerPanel(container) {
     wrap.querySelector('#sticker-upload-trigger').addEventListener('click', () => {
         const modal = document.getElementById('sticker-upload-modal');
         if (!modal) return;
-        modal.style.display = 'flex';
-        document.getElementById('sticker-upload-step-choose').style.display = '';
-        document.getElementById('sticker-upload-step-crop').style.display = 'none';
+        setDisplay(modal, 'flex');
+        setDisplay(document.getElementById('sticker-upload-step-choose'), ''); document.getElementById('sticker-upload-step-choose').classList.remove('u-cb458930');;
+        setDisplay(document.getElementById('sticker-upload-step-crop'), 'none');
         resetStickerUpload();
         stickerUploadMode = 'sticker'; // set AFTER reset
         document.getElementById('sticker-upload-input').accept = 'image/*';
@@ -32731,9 +32738,9 @@ function renderUploadStickerPanel(container) {
     wrap.querySelector('#gif-upload-trigger').addEventListener('click', () => {
         const modal = document.getElementById('sticker-upload-modal');
         if (!modal) return;
-        modal.style.display = 'flex';
-        document.getElementById('sticker-upload-step-choose').style.display = '';
-        document.getElementById('sticker-upload-step-crop').style.display = 'none';
+        setDisplay(modal, 'flex');
+        setDisplay(document.getElementById('sticker-upload-step-choose'), ''); document.getElementById('sticker-upload-step-choose').classList.remove('u-cb458930');;
+        setDisplay(document.getElementById('sticker-upload-step-crop'), 'none');
         resetStickerUpload();
         stickerUploadMode = 'gif'; // set AFTER reset so it doesn't get overwritten
         document.getElementById('sticker-upload-input').accept = '.gif,image/gif';
@@ -32747,9 +32754,9 @@ function renderUploadStickerPanel(container) {
     wrap.querySelector('#emoji-upload-trigger').addEventListener('click', () => {
         const modal = document.getElementById('sticker-upload-modal');
         if (!modal) return;
-        modal.style.display = 'flex';
-        document.getElementById('sticker-upload-step-choose').style.display = '';
-        document.getElementById('sticker-upload-step-crop').style.display = 'none';
+        setDisplay(modal, 'flex');
+        setDisplay(document.getElementById('sticker-upload-step-choose'), ''); document.getElementById('sticker-upload-step-choose').classList.remove('u-cb458930');;
+        setDisplay(document.getElementById('sticker-upload-step-crop'), 'none');
         resetStickerUpload();
         stickerUploadMode = 'emoji'; // set AFTER reset so it doesn't get overwritten
         document.getElementById('sticker-upload-input').accept = 'image/*';
@@ -32802,7 +32809,7 @@ function setupStickerUploadModal() {
             // Cancel during the transfer stops it and deletes the partial file.
             var stickerFile = _stickerUploadAbort;
             if (stickerFile) { try { stickerFile.abort(); } catch (_) {} }
-            document.getElementById('sticker-upload-modal').style.display = 'none';
+            setDisplay(document.getElementById('sticker-upload-modal'), 'none');
             resetStickerUpload();
         });
     }
@@ -32822,15 +32829,15 @@ function loadImageForCrop(file) {
             stickerCropState.naturalHeight = img.naturalHeight;
 
             // Hide step 1, show step 2
-            document.getElementById('sticker-upload-step-choose').style.display = 'none';
-            document.getElementById('sticker-upload-step-crop').style.display = 'block';
+            setDisplay(document.getElementById('sticker-upload-step-choose'), 'none');
+            setDisplay(document.getElementById('sticker-upload-step-crop'), 'block');
 
             const cropImg = document.getElementById('sticker-crop-image');
             cropImg.src = e.target.result;
             cropImg.onload = () => {
                 if (stickerUploadMode === 'emoji') {
                     // Emoji: show crop UI, will be cropped to a square then resized to inline size
-                    document.getElementById('sticker-crop-overlay').style.display = '';
+                    setDisplay(document.getElementById('sticker-crop-overlay'), ''); document.getElementById('sticker-crop-overlay').classList.remove('u-cb458930');;
                     document.getElementById('sticker-crop-info').textContent =
                         'Emoji: ' + img.naturalWidth + '×' + img.naturalHeight + ' — crop a square region. It will be resized to fit inline.';
                     const confirmBtn = document.getElementById('confirm-sticker-upload');
@@ -32838,7 +32845,7 @@ function loadImageForCrop(file) {
                     initCropBox(cropImg);
                 } else if (stickerUploadMode === 'gif') {
                     // GIFs are always uploaded as-is to preserve animation, no cropping
-                    document.getElementById('sticker-crop-overlay').style.display = 'none';
+                    setDisplay(document.getElementById('sticker-crop-overlay'), 'none');
                     document.getElementById('sticker-crop-info').textContent =
                         'GIF: ' + img.naturalWidth + '×' + img.naturalHeight + ' — uploaded as-is with animation preserved.';
                 } else {
@@ -32847,7 +32854,7 @@ function loadImageForCrop(file) {
                         initCropBox(cropImg);
                     } else {
                         // Image within limit — no adjustable crop box; show full image
-                        document.getElementById('sticker-crop-overlay').style.display = 'none';
+                        setDisplay(document.getElementById('sticker-crop-overlay'), 'none');
                         document.getElementById('sticker-crop-info').textContent =
                             'Image is already ' + img.naturalWidth + '×' + img.naturalHeight + '. It will be saved as-is.';
                         const confirmBtn = document.getElementById('confirm-sticker-upload');
@@ -32880,7 +32887,7 @@ function initCropBox(cropImg) {
     const handle = document.getElementById('sticker-crop-handle');
     const container = document.getElementById('sticker-crop-container');
 
-    overlay.style.display = '';
+    setDisplay(overlay, ''); overlay.classList.remove('u-cb458930');;
 
     const displayW = cropImg.offsetWidth || cropImg.clientWidth;
     const displayH = cropImg.offsetHeight || cropImg.clientHeight;
@@ -33001,14 +33008,14 @@ function resetStickerUpload() {
         needsCrop: false, cropX: 0, cropY: 0, cropSize: 0, maxCropSize: 420,
     };
     stickerUploadMode = 'sticker';
-    document.getElementById('sticker-upload-step-choose').style.display = '';
-    document.getElementById('sticker-upload-step-crop').style.display = 'none';
-    document.getElementById('sticker-crop-overlay').style.display = '';
+    setDisplay(document.getElementById('sticker-upload-step-choose'), ''); document.getElementById('sticker-upload-step-choose').classList.remove('u-cb458930');;
+    setDisplay(document.getElementById('sticker-upload-step-crop'), 'none');
+    setDisplay(document.getElementById('sticker-crop-overlay'), ''); document.getElementById('sticker-crop-overlay').classList.remove('u-cb458930');;
     document.getElementById('sticker-upload-input').value = '';
     document.getElementById('sticker-upload-input').accept = 'image/*';
     document.getElementById('sticker-upload-name').value = '';
-    document.getElementById('sticker-upload-error').style.display = 'none';
-    document.getElementById('sticker-upload-progress').style.display = 'none';
+    setDisplay(document.getElementById('sticker-upload-error'), 'none');
+    setDisplay(document.getElementById('sticker-upload-progress'), 'none');
     // Reset modal title
     const title = document.querySelector('#sticker-upload-modal h3');
     if (title) title.textContent = 'Upload Sticker/GIF';
@@ -33023,12 +33030,12 @@ async function processAndUploadSticker() {
 
     const name = ((nameInput && nameInput.value.trim()) || stickerCropState.file.name.replace(/\.[^.]+$/, '')).replace(/[^a-zA-Z0-9_]/g, '_');
     if (!name) {
-        if (errorDiv) { errorDiv.textContent = 'Enter a sticker name'; errorDiv.style.display = 'block'; }
+        if (errorDiv) { errorDiv.textContent = 'Enter a sticker name'; setDisplay(errorDiv, 'block'); }
         return;
     }
 
-    if (errorDiv) errorDiv.style.display = 'none';
-    if (progressContainer) progressContainer.style.display = 'block';
+    if (errorDiv) setDisplay(errorDiv, 'none');
+    if (progressContainer) setDisplay(progressContainer, 'block');
     if (progressText) progressText.textContent = 'Processing image...';
     if (progressFill) progressFill.style.width = '2%';
 
@@ -33191,7 +33198,7 @@ async function processAndUploadSticker() {
 
         // Success: close modal and refresh sticker/emoji cache
         const wasEmoji = stickerUploadMode === 'emoji';
-        document.getElementById('sticker-upload-modal').style.display = 'none';
+        setDisplay(document.getElementById('sticker-upload-modal'), 'none');
         resetStickerUpload();
         await loadUserStickers(); // refresh cache for next time
         if (wasEmoji) {
@@ -33202,9 +33209,9 @@ async function processAndUploadSticker() {
         // Whatever reached the server belongs to a cancelled/failed upload: the
         // sticker was never registered, so no message can reference it.
         if (stickerFileId) _purgeUploadFiles([stickerFileId]);
-        if (progressContainer) progressContainer.style.display = 'none';
+        if (progressContainer) setDisplay(progressContainer, 'none');
         if (e && e.name === 'AbortError') return;   // cancelled — the modal is gone
-        if (errorDiv) { errorDiv.textContent = e.message || 'Upload failed'; errorDiv.style.display = 'block'; }
+        if (errorDiv) { errorDiv.textContent = e.message || 'Upload failed'; setDisplay(errorDiv, 'block'); }
     } finally {
         _stickerUploadAbort = null;
     }
@@ -33214,7 +33221,7 @@ async function processAndUploadSticker() {
 function showDmForwardModal() {
     const modal = document.getElementById('dm-forward-modal');
     if (!modal) return;
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     // Reset search input
     var dmSearchInput = document.getElementById('dm-forward-search');
     if (dmSearchInput) { dmSearchInput.value = ''; }
@@ -33224,7 +33231,7 @@ function showDmForwardModal() {
     if (cancelBtn && !cancelBtn._dmfSetup) {
         cancelBtn._dmfSetup = true;
         cancelBtn.addEventListener('click', () => {
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
             pendingForward = null;
         });
     }
@@ -33233,7 +33240,7 @@ function showDmForwardModal() {
         modal._dmfSetup = true;
         modal.addEventListener('click', (e) => {
             if (e.target === modal) {
-                modal.style.display = 'none';
+                setDisplay(modal, 'none');
                 pendingForward = null;
             }
         });
@@ -33261,12 +33268,12 @@ async function loadDmForwardList() {
             var fwdPicFileId = c.other_profile_picture_file_id || (userDisplayNameCache[c.other_user_id] && userDisplayNameCache[c.other_user_id].profile_picture_file_id);
             var fwdPicUrl = fwdPicFileId ? getProfilePicUrl(fwdPicFileId, c.other_user_id) : null;
             var fwdPicCacheKey = (c.other_user_id && fwdPicFileId) ? (c.other_user_id + ':' + fwdPicFileId) : '';
-            var avatarHtml = fwdPicUrl ? '<img src="' + fwdPicUrl + '" alt="" style="width:32px;height:32px;border-radius:50%;object-fit:cover;flex-shrink:0;">' : '<div style="width:32px;height:32px;border-radius:50%;background:var(--accent);color:var(--bg-primary);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0;overflow:hidden;"' + (fwdPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(fwdPicCacheKey) + '"' : '') + '>' + initial + '</div>';
+            var avatarHtml = fwdPicUrl ? '<img src="' + fwdPicUrl + '" alt=""  class="u-43655c2c">' : '<div ' + (fwdPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(fwdPicCacheKey) + '"' : '') + ' class="u-2ae370e7">' + initial + '</div>';
             var fwdColor = (_fwdCache && _fwdCache.username_color) || null;
             var fwdBorderColor = (_fwdCache && _fwdCache.username_border_color) || null;
             var fwdNameStyle = fwdColor ? 'font-size:14px;color:' + fwdColor + ';text-shadow:' + getDisplayNameTextShadow(fwdColor, fwdBorderColor) : 'font-size:14px;color:var(--text-primary)';
             var usernameHtml = (c.other_username && fwdDisplayName !== c.other_username) ? '<span class="u-dfc3cbc1" >@' + escapeHtml(c.other_username) + '</span>' : '';
-            html += '<div class="dm-forward-item" data-user-id="' + c.other_user_id + '" data-username="' + escapeAttr(c.other_username) + '" data-dm-channel-id="' + escapeAttr(c.dm_channel_id || '') + '" data-search-term="' + escapeAttr((fwdDisplayName + ' ' + (c.other_username || '')).toLowerCase()) + '" style="display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;border-radius:6px;border-bottom:1px solid var(--bg-border);transition:background .15s;">' +
+            html += '<div class="dm-forward-item u-e8e6b296" data-user-id="' + c.other_user_id + '" data-username="' + escapeAttr(c.other_username) + '" data-dm-channel-id="' + escapeAttr(c.dm_channel_id || '') + '" data-search-term="' + escapeAttr((fwdDisplayName + ' ' + (c.other_username || '')).toLowerCase()) + '" >' +
                 avatarHtml +
                 '<span style="' + fwdNameStyle + ';">' + escapeHtml(fwdDisplayName) + usernameHtml + '</span>' +
                 '</div>';
@@ -33284,7 +33291,7 @@ async function loadDmForwardList() {
                 const username = item.dataset.username;
                 const dmChannelId = item.dataset.dmChannelId;
                 executeDmForward(userId, username, dmChannelId);
-                document.getElementById('dm-forward-modal').style.display = 'none';
+                setDisplay(document.getElementById('dm-forward-modal'), 'none');
                 pendingForward = null;
             });
         });
@@ -33302,7 +33309,7 @@ async function loadDmForwardList() {
             list.querySelectorAll('.dm-forward-item').forEach(function(item) {
                 var term = item.getAttribute('data-search-term') || '';
                 var match = !q || term.indexOf(q) !== -1;
-                item.style.display = match ? '' : 'none';
+                setDisplay(item, match ? '' : 'none');
                 if (match) anyMatch = true;
             });
             // Show/hide no-results message
@@ -34304,7 +34311,7 @@ function setupProfileCropModal() {
     if (!modal) return;
     
     document.getElementById('cancel-profile-crop')?.addEventListener('click', function () {
-        modal.style.display = 'none';
+        setDisplay(modal, 'none');
         profileCropState = { file: null, image: null, naturalWidth: 0, naturalHeight: 0, cropX: 0, cropY: 0, cropSize: 420, maxCropSize: 0, isDragging: false, isResizing: false, dragStartX: 0, dragStartY: 0, startLeft: 0, startTop: 0, startSize: 0 };
     });
     
@@ -34503,9 +34510,9 @@ function openProfileCrop(file) {
             cropImg.src = e.target.result;
             
             // Show crop step
-            document.getElementById('profile-crop-modal').style.display = 'flex';
-            document.getElementById('profile-crop-progress').style.display = 'none';
-            document.getElementById('profile-crop-error').style.display = 'none';
+            setDisplay(document.getElementById('profile-crop-modal'), 'flex');
+            setDisplay(document.getElementById('profile-crop-progress'), 'none');
+            setDisplay(document.getElementById('profile-crop-error'), 'none');
             
             // Init crop box centered
             setTimeout(function () {
@@ -34547,7 +34554,7 @@ function initProfileCropBox(cropImg) {
     cropBox.style.top = startTop + 'px';
     cropBox.style.width = initSize + 'px';
     cropBox.style.height = initSize + 'px';
-    overlay.style.display = '';
+    setDisplay(overlay, ''); overlay.classList.remove('u-cb458930');;
     
     // Store crop state in natural image coordinates
     var scaleX = cropImg.naturalWidth / displayW;
@@ -34645,8 +34652,8 @@ async function processAndUploadProfilePic() {
     var errorDiv = document.getElementById('profile-crop-error');
     
     if (!profileCropState.image) return;
-    if (errorDiv) errorDiv.style.display = 'none';
-    if (progressContainer) progressContainer.style.display = 'block';
+    if (errorDiv) setDisplay(errorDiv, 'none');
+    if (progressContainer) setDisplay(progressContainer, 'block');
     if (progressText) progressText.textContent = 'Processing image...';
     if (progressFill) progressFill.style.width = '2%';
     
@@ -34748,7 +34755,7 @@ async function processAndUploadProfilePic() {
         }
         
         // Close modal
-        document.getElementById('profile-crop-modal').style.display = 'none';
+        setDisplay(document.getElementById('profile-crop-modal'), 'none');
         profileCropState = { file: null, image: null, naturalWidth: 0, naturalHeight: 0, cropX: 0, cropY: 0, cropSize: 420, maxCropSize: 0, isDragging: false, isResizing: false, dragStartX: 0, dragStartY: 0, startLeft: 0, startTop: 0, startSize: 0 };
         
         var status = document.getElementById('profile-save-status');
@@ -34757,8 +34764,8 @@ async function processAndUploadProfilePic() {
         await loadMyProfile();
         await loadDmConversations();
     } catch (e) {
-        if (errorDiv) { errorDiv.textContent = e.message || 'Failed to upload profile picture'; errorDiv.style.display = 'block'; }
-        if (progressContainer) progressContainer.style.display = 'none';
+        if (errorDiv) { errorDiv.textContent = e.message || 'Failed to upload profile picture'; setDisplay(errorDiv, 'block'); }
+        if (progressContainer) setDisplay(progressContainer, 'none');
     }
 }
 
@@ -34798,9 +34805,9 @@ async function processAndUploadServerPicture() {
     var statusDiv = document.getElementById('server-picture-upload-status');
     
     if (!serverPictureCropState.image || !currentServerId) return;
-    if (errorDiv) errorDiv.style.display = 'none';
-    if (statusDiv) statusDiv.style.display = 'none';
-    if (progressContainer) progressContainer.style.display = 'block';
+    if (errorDiv) setDisplay(errorDiv, 'none');
+    if (statusDiv) setDisplay(statusDiv, 'none');
+    if (progressContainer) setDisplay(progressContainer, 'block');
     if (progressText) progressText.textContent = 'Processing image...';
     if (progressFill) progressFill.style.width = '2%';
     
@@ -34907,18 +34914,18 @@ async function processAndUploadServerPicture() {
         
         // Reset crop state and hide crop UI
         serverPictureCropState = { file: null, image: null, naturalWidth: 0, naturalHeight: 0, cropX: 0, cropY: 0, cropSize: 420, maxCropSize: 0 };
-        document.getElementById('server-picture-crop-container').style.display = 'none';
-        if (progressContainer) progressContainer.style.display = 'none';
-        if (statusDiv) { statusDiv.textContent = 'Server picture updated!'; statusDiv.style.display = 'block'; }
+        setDisplay(document.getElementById('server-picture-crop-container'), 'none');
+        if (progressContainer) setDisplay(progressContainer, 'none');
+        if (statusDiv) { statusDiv.textContent = 'Server picture updated!'; setDisplay(statusDiv, 'block'); }
         
         // Reload server list to show picture
         renderServerList();
         updateServerSettingsPreview();
         
-        setTimeout(function () { if (statusDiv) statusDiv.style.display = 'none'; }, 3000);
+        setTimeout(function () { if (statusDiv) setDisplay(statusDiv, 'none'); }, 3000);
     } catch (e) {
-        if (errorDiv) { errorDiv.textContent = e.message || 'Failed to upload server picture'; errorDiv.style.display = 'block'; }
-        if (progressContainer) progressContainer.style.display = 'none';
+        if (errorDiv) { errorDiv.textContent = e.message || 'Failed to upload server picture'; setDisplay(errorDiv, 'block'); }
+        if (progressContainer) setDisplay(progressContainer, 'none');
     }
 }
 
@@ -34953,10 +34960,10 @@ async function removeServerPicture() {
         }
         renderServerList();
         updateServerSettingsPreview();
-        document.getElementById('server-picture-remove-btn').style.display = 'none';
+        setDisplay(document.getElementById('server-picture-remove-btn'), 'none');
         var statusDiv = document.getElementById('server-picture-upload-status');
-        if (statusDiv) { statusDiv.textContent = 'Server picture removed'; statusDiv.style.display = 'block'; }
-        setTimeout(function () { if (statusDiv) statusDiv.style.display = 'none'; }, 3000);
+        if (statusDiv) { statusDiv.textContent = 'Server picture removed'; setDisplay(statusDiv, 'block'); }
+        setTimeout(function () { if (statusDiv) setDisplay(statusDiv, 'none'); }, 3000);
     } catch (e) {
         alert('Failed to connect to server');
     }
@@ -34965,7 +34972,7 @@ async function removeServerPicture() {
 function initServerPictureCropBox(serverPicCropImg) {
     var overlay = document.getElementById('server-picture-crop-overlay');
     if (!overlay) return;
-    overlay.style.display = '';
+    setDisplay(overlay, ''); overlay.classList.remove('u-cb458930');;
     
     var displayW = serverPicCropImg.offsetWidth || serverPicCropImg.clientWidth;
     var displayH = serverPicCropImg.offsetHeight || serverPicCropImg.clientHeight;
@@ -35104,16 +35111,16 @@ function updateServerSettingsPreview() {
     if (srv.server_picture_file_id) {
         var picUrl = getServerPictureUrl(srv.server_picture_file_id, srv.id);
         if (picUrl) {
-            preview.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt="" style="width:100%;height:100%;object-fit:cover;">';
+            preview.innerHTML = '<img src="' + escapeAttr(picUrl) + '" alt=""  class="u-fc4f3d10">';
         } else {
             // Trigger async fetch; show fallback for now
             getServerPictureUrl(srv.server_picture_file_id, srv.id);
             preview.innerHTML = '<span class="u-38fd0e12" >' + escapeHtml(serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
         }
-        if (removeBtn) removeBtn.style.display = '';
+        if (removeBtn) setDisplay(removeBtn, ''); removeBtn.classList.remove('u-cb458930');;
     } else {
         preview.innerHTML = '<span class="u-38fd0e12" >' + escapeHtml(serverName ? serverName.charAt(0).toUpperCase() : '#') + '</span>';
-        if (removeBtn) removeBtn.style.display = 'none';
+        if (removeBtn) setDisplay(removeBtn, 'none');
     }
 }
 
@@ -35421,7 +35428,7 @@ async function openDeviceVerify(userId, displayName) {
     var digitsEl = document.getElementById('device-verify-digits');
     if (emojiEl) emojiEl.textContent = '\u2026';
     if (digitsEl) digitsEl.textContent = '';
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     try {
         var res = await authFetch('/api/identity/' + encodeURIComponent(userId));
         if (!res || !res.ok) throw new Error('identity unavailable');
@@ -35451,7 +35458,7 @@ async function openDeviceVerify(userId, displayName) {
     }
     var cancel = document.getElementById('device-verify-cancel');
     if (cancel) cancel.addEventListener('click', function () {
-        document.getElementById('device-verify-modal').style.display = 'none';
+        setDisplay(document.getElementById('device-verify-modal'), 'none');
     });
     var confirm = document.getElementById('device-verify-confirm');
     if (confirm) confirm.addEventListener('click', function () {
@@ -35460,7 +35467,7 @@ async function openDeviceVerify(userId, displayName) {
             // check reads, so a later key change now raises its warning here.
             E2ECrypto.verifyFingerprint(_verifyTarget.userId, _verifyTarget.fingerprint);
         }
-        document.getElementById('device-verify-modal').style.display = 'none';
+        setDisplay(document.getElementById('device-verify-modal'), 'none');
         if (_verifyTarget) _renderDeviceVerifyStatus(_verifyTarget.userId);
         if (typeof showToast === 'function') showToast('Device verified \u2014 you will be warned if that key ever changes.');
     });
@@ -35485,22 +35492,22 @@ async function openProfileModal(userId) {
     
     var modal = document.getElementById('profile-modal');
     if (!modal) return;
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     
     // Show loading state
-    document.getElementById('profile-view').style.display = 'block';
+    setDisplay(document.getElementById('profile-view'), 'block');
     document.getElementById('profile-modal-display-name').textContent = 'Loading...';
     document.getElementById('profile-modal-nickname').textContent = '';
     document.getElementById('profile-modal-description').textContent = '';
     document.getElementById('profile-modal-avatar').innerHTML = '<div class="u-619874db" >...</div>';
     document.getElementById('profile-modal-username-tag').textContent = '';
-    document.getElementById('profile-edit-btn').style.display = 'none';
+    setDisplay(document.getElementById('profile-edit-btn'), 'none');
 
     // 5.4: verifying a device key is about OTHER people's keys.
     var _verifyRow = document.getElementById('profile-verify-row');
     if (_verifyRow) {
         var _isOwnProfile = (userId === (user && user.id));
-        _verifyRow.style.display = _isOwnProfile ? 'none' : 'flex';
+        setDisplay(_verifyRow, _isOwnProfile ? 'none' : 'flex');
         if (!_isOwnProfile) _renderDeviceVerifyStatus(userId);
     }
     
@@ -35712,16 +35719,16 @@ function renderProfileView(data, decrypted, uid) {
     
     // Set nickname
     document.getElementById('profile-modal-nickname').textContent = nickname || '';
-    document.getElementById('profile-modal-nickname').style.display = nickname ? 'block' : 'none';
+    setDisplay(document.getElementById('profile-modal-nickname'), nickname ? 'block' : 'none');
     
     // Set description with clickable links
     var descEl = document.getElementById('profile-modal-description');
     if (description) {
         descEl.innerHTML = linkifyText(escapeHtml(description));
-        descEl.style.display = 'block';
+        setDisplay(descEl, 'block');
     } else {
         descEl.textContent = '';
-        descEl.style.display = 'none';
+        setDisplay(descEl, 'none');
     }
     
     // Set username tag
@@ -35792,9 +35799,9 @@ function renderProfileView(data, decrypted, uid) {
     // Show edit button only for own profile
     var editBtn = document.getElementById('profile-edit-btn');
     if (isOwn) {
-        editBtn.style.display = 'block';
+        setDisplay(editBtn, 'block');
     } else {
-        editBtn.style.display = 'none';
+        setDisplay(editBtn, 'none');
     }
 }
 
@@ -35877,8 +35884,8 @@ function linkifyText(text) {
 }
 
 function closeProfileModal() {
-    document.getElementById('profile-modal').style.display = 'none';
-    document.getElementById('profile-view').style.display = 'block';
+    setDisplay(document.getElementById('profile-modal'), 'none');
+    setDisplay(document.getElementById('profile-view'), 'block');
     
     // Close edit modal if open
     if (profileEditModalOpen) closeProfileEditModal();
@@ -35886,8 +35893,8 @@ function closeProfileModal() {
     // Clean up any crops
     if (bannerCropState) cancelBannerCrop();
     if (pfpCropState) cancelPfpCrop();
-    document.getElementById('profile-banner-crop-container').style.display = 'none';
-    document.getElementById('profile-pfp-crop-container').style.display = 'none';
+    setDisplay(document.getElementById('profile-banner-crop-container'), 'none');
+    setDisplay(document.getElementById('profile-pfp-crop-container'), 'none');
     
     profileModalUserId = null;
     profileEditMode = false;
@@ -35900,18 +35907,18 @@ function openProfileEditModal() {
     profileEditModalOpen = true;
     var modal = document.getElementById('profile-edit-modal');
     if (!modal) return;
-    modal.style.display = 'flex';
+    setDisplay(modal, 'flex');
     renderProfileEdit();
 }
 
 function closeProfileEditModal() {
     profileEditModalOpen = false;
     var modal = document.getElementById('profile-edit-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) setDisplay(modal, 'none');
     if (bannerCropState) cancelBannerCrop();
     if (pfpCropState) cancelPfpCrop();
-    document.getElementById('profile-banner-crop-container').style.display = 'none';
-    document.getElementById('profile-pfp-crop-container').style.display = 'none';
+    setDisplay(document.getElementById('profile-banner-crop-container'), 'none');
+    setDisplay(document.getElementById('profile-pfp-crop-container'), 'none');
 }
 
 // === Handlers wired in DOMContentLoaded ===
@@ -35921,7 +35928,7 @@ function renderProfileEdit() {
     if (!profileOriginalData) return;
     
     var editBtn = document.getElementById('profile-edit-btn');
-    if (editBtn) editBtn.style.display = 'none';
+    if (editBtn) setDisplay(editBtn, 'none');
     
     var data = profileOriginalData.data;
     var decrypted = profileOriginalData.decrypted || {};
@@ -35949,18 +35956,18 @@ function renderProfileEdit() {
     
     // Show/hide remove buttons based on whether images exist
     if (data.profile_picture_file_id) {
-        document.getElementById('profile-avatar-remove-btn').style.display = '';
+        setDisplay(document.getElementById('profile-avatar-remove-btn'), ''); document.getElementById('profile-avatar-remove-btn').classList.remove('u-cb458930');;
     } else {
-        document.getElementById('profile-avatar-remove-btn').style.display = 'none';
+        setDisplay(document.getElementById('profile-avatar-remove-btn'), 'none');
     }
     if (data.profile_banner_file_id) {
-        document.getElementById('profile-banner-remove-btn').style.display = '';
+        setDisplay(document.getElementById('profile-banner-remove-btn'), ''); document.getElementById('profile-banner-remove-btn').classList.remove('u-cb458930');;
     } else {
-        document.getElementById('profile-banner-remove-btn').style.display = 'none';
+        setDisplay(document.getElementById('profile-banner-remove-btn'), 'none');
     }
     // Hide any active crop containers
-    document.getElementById('profile-banner-crop-container').style.display = 'none';
-    document.getElementById('profile-pfp-crop-container').style.display = 'none';
+    setDisplay(document.getElementById('profile-banner-crop-container'), 'none');
+    setDisplay(document.getElementById('profile-pfp-crop-container'), 'none');
     
     // Initialize the live preview
     updateProfileEditPreview();
@@ -36002,7 +36009,7 @@ function updateProfileEditPreview() {
     if (nnPreview) {
         var nn = document.getElementById('profile-edit-nickname').value || '';
         nnPreview.textContent = nn;
-        nnPreview.style.display = nn ? 'block' : 'none';
+        setDisplay(nnPreview, nn ? 'block' : 'none');
     }
     
     // Update description preview
@@ -36011,10 +36018,10 @@ function updateProfileEditPreview() {
         var desc = document.getElementById('profile-edit-description').value || '';
         if (desc) {
             descPreview.innerHTML = linkifyText(escapeHtml(desc));
-            descPreview.style.display = 'block';
+            setDisplay(descPreview, 'block');
         } else {
             descPreview.textContent = '';
-            descPreview.style.display = 'none';
+            setDisplay(descPreview, 'none');
         }
     }
     
@@ -36179,16 +36186,25 @@ function isLightColor(hex) {
 // This prevents the raw password from appearing in localStorage if the storage is
 // leaked or backed up; the device key is regenerated on every logout/clear.
 function getDeviceWrappingKey() {
+    // Do NOT mint a new device key when one is missing: a missing device key
+    // means storage was reclaimed (or cleared) and any e2e_encrypted_password
+    // written under the old key is undecryptable. Minting a fresh key here
+    // would silently orphan that password AND make the login page think a
+    // genuine session is still present (device key present -> wipe), which is
+    // exactly the backgrounding data-loss path. Callers that genuinely need to
+    // STORE a password generate the key themselves (see storeEncryptedPassword).
+    var key = localStorage.getItem('e2e_device_key');
+    if (!key) return null;
+    return new Uint8Array(E2ECrypto.base64ToArrayBuffer(key));
+}
+
+function storeEncryptedPassword(password) {
     var key = localStorage.getItem('e2e_device_key');
     if (!key) {
         key = E2ECrypto.arrayBufferToBase64(E2ECrypto.randomBytes(32));
         localStorage.setItem('e2e_device_key', key);
     }
-    return new Uint8Array(E2ECrypto.base64ToArrayBuffer(key));
-}
-
-function storeEncryptedPassword(password) {
-    var deviceKey = getDeviceWrappingKey();
+    var deviceKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(key));
     var encrypted = E2ECrypto.encodeEncryptedFileKey(btoa(password), deviceKey);
     localStorage.setItem('e2e_encrypted_password', encrypted);
     localStorage.removeItem('e2e_password'); // Remove legacy plaintext
@@ -36217,6 +36233,7 @@ function loadDecryptedPassword() {
     var encrypted = localStorage.getItem('e2e_encrypted_password');
     if (encrypted) {
         var deviceKey = getDeviceWrappingKey();
+        if (!deviceKey) return null;
         var decryptedB64 = E2ECrypto.decodeEncryptedFileKey(encrypted, deviceKey);
         if (decryptedB64) {
             try { return atob(decryptedB64); } catch (_) {}
@@ -36317,7 +36334,7 @@ async function verifyStoredPassword() {
 async function saveProfile() {
     var statusEl = document.getElementById('profile-edit-status');
     if (!statusEl) return;
-    statusEl.style.display = 'block';
+    setDisplay(statusEl, 'block');
     statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-5872de20');
     statusEl.textContent = 'Saving...';
     
@@ -36491,7 +36508,7 @@ async function saveProfile() {
             renderProfileView(data2, profileData, user.id);
         }
         
-        document.getElementById('profile-edit-modal').style.display = 'none';
+        setDisplay(document.getElementById('profile-edit-modal'), 'none');
         profileEditMode = false;
         
         // Reset the pending-upload globals so a later save in the same session
@@ -36522,7 +36539,7 @@ async function saveProfile() {
             });
         }, 600);
         
-        setTimeout(function() { statusEl.style.display = 'none'; }, 2000);
+        setTimeout(function() { setDisplay(statusEl, 'none'); }, 2000);
     } catch (e) {
         statusEl.textContent = 'Error saving profile: ' + e.message;
         statusEl.style.color = '', statusEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'), statusEl.classList.add('u-497726e8');
@@ -36546,7 +36563,7 @@ function openBannerCrop(file) {
     reader.onload = function(e) {
         var dataUrl = e.target.result;
         cropImg.src = dataUrl;
-        container.style.display = 'block';
+        setDisplay(container, 'block');
         container.style.width = '';
         
         cropImg.onload = function() {
@@ -36567,7 +36584,7 @@ function openBannerCrop(file) {
             
             cropImg.style.width = dispW + 'px';
             cropImg.style.height = dispH + 'px';
-            cropImg.style.display = 'block';
+            setDisplay(cropImg, 'block');
             
             // Use image dimensions as the crop area (no overflow, no black space)
             var effectiveW = dispW;
@@ -36759,7 +36776,7 @@ function updateBannerLivePreview() {
 }
 
 function cancelBannerCrop() {
-    document.getElementById('profile-banner-crop-container').style.display = 'none';
+    setDisplay(document.getElementById('profile-banner-crop-container'), 'none');
     if (bannerCropState && bannerCropState._cleanup) {
         bannerCropState._cleanup();
     }
@@ -36810,8 +36827,8 @@ async function processBannerCrop() {
         profileBannerFileKey = uploadResult.fileKey;
         _removeBannerFlag = false;
         // Show remove button for the newly uploaded banner
-        document.getElementById('profile-banner-remove-btn').style.display = '';
-        document.getElementById('profile-banner-crop-container').style.display = 'none';
+        setDisplay(document.getElementById('profile-banner-remove-btn'), ''); document.getElementById('profile-banner-remove-btn').classList.remove('u-cb458930');;
+        setDisplay(document.getElementById('profile-banner-crop-container'), 'none');
         if (bannerCropState && bannerCropState._cleanup) bannerCropState._cleanup();
         bannerCropState = null;
         canvas.width = 0;
@@ -36836,7 +36853,7 @@ function openPfpCrop(file) {
     reader.onload = function(e) {
         var dataUrl = e.target.result;
         cropImg.src = dataUrl;
-        container.style.display = 'block';
+        setDisplay(container, 'block');
         container.style.width = '';
         
         cropImg.onload = function() {
@@ -36857,7 +36874,7 @@ function openPfpCrop(file) {
             
             cropImg.style.width = dispW + 'px';
             cropImg.style.height = dispH + 'px';
-            cropImg.style.display = 'block';
+            setDisplay(cropImg, 'block');
             
             // Use image dimensions as the crop area (no overflow, no black space)
             var effectiveW = dispW;
@@ -37043,7 +37060,7 @@ function updatePfpLivePreview() {
 }
 
 function cancelPfpCrop() {
-    document.getElementById('profile-pfp-crop-container').style.display = 'none';
+    setDisplay(document.getElementById('profile-pfp-crop-container'), 'none');
     if (pfpCropState && pfpCropState._cleanup) {
         pfpCropState._cleanup();
     }
@@ -37110,14 +37127,14 @@ async function processPfpCrop() {
             console.warn('PFP thumbnail upload failed (avatars will use the full picture):', e);
         }
         _removePfpFlag = false;
-        document.getElementById('profile-pfp-crop-container').style.display = 'none';
+        setDisplay(document.getElementById('profile-pfp-crop-container'), 'none');
         if (pfpCropState && pfpCropState._cleanup) pfpCropState._cleanup();
         pfpCropState = null;
         canvas.width = 0;
         canvas.height = 0;
         
         // Show remove button
-        document.getElementById('profile-avatar-remove-btn').style.display = '';
+        setDisplay(document.getElementById('profile-avatar-remove-btn'), ''); document.getElementById('profile-avatar-remove-btn').classList.remove('u-cb458930');;
     } catch (e) {
         alert('PFP crop failed: ' + e.message);
     }
@@ -37231,16 +37248,16 @@ function extractUrls(text) {
 document.addEventListener('error', function (e) {
     var t = e.target;
     if (t && t.tagName === 'IMG' && t.classList && t.classList.contains('link-preview-thumb') && t.parentElement) {
-        t.parentElement.style.display = 'none';
+        setDisplay(t.parentElement, 'none');
     }
 }, true);
 
 function buildLinkPreviewHtml(preview) {
     if (!preview) return '';
-    var html = '<div class="link-preview-card u-87cb356c" style="display:flex">';
+    var html = '<div class="link-preview-card u-87cb356c u-f7dbba7a" >';
     if (preview.image) {
-        html += '<div class="u-36f0b566" style="display:flex">';
-        html += '<img src="' + escapeHtml(preview.image) + '" alt="" style="width:100%;height:100%;object-fit:cover" class="link-preview-thumb">';
+        html += '<div class="u-36f0b566 u-f7dbba7a" >';
+        html += '<img src="' + escapeHtml(preview.image) + '" alt=""  class="link-preview-thumb u-fc4f3d10">';
         html += '</div>';
     }
     html += '<div class="u-b1c7aec9" >';
@@ -37252,7 +37269,7 @@ function buildLinkPreviewHtml(preview) {
     }
     if (preview.description) {
         var desc = preview.description.length > 120 ? preview.description.substring(0, 120) + '…' : preview.description;
-        html += '<div class="u-5ebbd878" style="display:-webkit-box">' + escapeHtml(desc) + '</div>';
+        html += '<div class="u-5ebbd878 u-6bd26208" >' + escapeHtml(desc) + '</div>';
     }
     if (preview.domain) {
         html += '<div class="u-adb28073" >' + escapeHtml(preview.domain) + '</div>';

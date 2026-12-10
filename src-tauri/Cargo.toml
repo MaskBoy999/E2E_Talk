@@ -1,6 +1,6 @@
 [package]
 name = "e2e-chat-app"
-version = "0.2.55"
+version = "0.2.56"
 description = "E2E Chat — native desktop shell for the encrypted chat app"
 authors = ["E2E Chat"]
 edition = "2021"
@@ -31,7 +31,7 @@ tauri-plugin-desktop-control = { path = "plugins/desktop-control" }
 tauri-plugin-box-shell = { path = "plugins/box-shell" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 # TOFU certificate pinning (src/cert_probe.rs). rustls must be the SAME 0.23.x
 # reqwest uses, so `use_preconfigured_tls` recognises the config; `ring` is the
 # provider reqwest's rustls-tls feature already enables.

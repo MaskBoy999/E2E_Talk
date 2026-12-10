@@ -26,10 +26,10 @@
 //!
 //! Two consequences worth stating plainly:
 //!
-//! * the button is **always** visible in the app — connected, disconnected,
-//!   unreachable, blank — and only "Hide this button" removes it, for the rest
-//!   of that run (`hidden` in [`super::AppState`] is memory-only, so reopening
-//!   the app always brings it back);
+//! * the button is visible only while the saved host has been unreachable for
+//!   60 seconds (see `watch_host_reachability` in `lib.rs`); while the host
+//!   answers it stays hidden. "Hide this button" still removes it for the rest
+//!   of that run (`hidden` in [`super::AppState`] is memory-only).
 //! * **the wipe does not need the page either.** The page half is still asked
 //!   for over [`WIPE_REQUESTED_EVENT`] (it can sign out server-side while the
 //!   token exists), but the shell's half — the WebView's own storage through
@@ -244,6 +244,20 @@ pub fn sync(app: &tauri::AppHandle) {
         return;
     };
     if hidden {
+        if visible {
+            let _ = overlay.hide();
+        }
+        return;
+    }
+    // The overlay only appears while the saved host has been unreachable for
+    // 60 seconds. While the host answers, keep it hidden.
+    let reachable = app
+        .state::<crate::AppState>()
+        .host_unreachable
+        .lock()
+        .map(|h| !*h)
+        .unwrap_or(true);
+    if reachable {
         if visible {
             let _ = overlay.hide();
         }

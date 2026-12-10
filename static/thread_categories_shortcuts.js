@@ -235,7 +235,7 @@
 
 
 
-        panel.style.display = 'flex';
+        setDisplay(panel, 'flex');
 
 
 
@@ -281,7 +281,7 @@
 
         var panel = document.getElementById('thread-panel');
 
-        if (panel) panel.style.display = 'none';
+        if (panel) setDisplay(panel, 'none');
 
     }
 
@@ -1011,7 +1011,7 @@
 
                 // Default to the first category if available
                 window._pendingChannelCategoryId = sortedCats.length > 0 ? sortedCats[0] : null;
-                document.getElementById('create-channel-modal').style.display = 'flex';
+                setDisplay(document.getElementById('create-channel-modal'), 'flex');
 
                 document.getElementById('new-channel-name').value = '';
 
@@ -1659,7 +1659,7 @@
                 window._pendingChannelCategoryId = categoryId;
                 var modal = document.getElementById('create-channel-modal');
                 if (modal) {
-                    modal.style.display = 'flex';
+                    setDisplay(modal, 'flex');
                     var nameInput = document.getElementById('new-channel-name');
                     if (nameInput) { nameInput.value = ''; nameInput.focus(); }
                 }
@@ -1758,20 +1758,20 @@
         titleEl.textContent = title || 'Category Name';
         confirmBtn.textContent = buttonText || 'Create';
         input.value = defaultValue || '';
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         setTimeout(function () { input.focus(); input.select(); }, 50);
         var committed = false;
         function commit() {
             if (committed) return;
             committed = true;
             var val = input.value.trim();
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
             if (val) onConfirm(val);
         }
         function cancel() {
             if (committed) return;
             committed = true;
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
         }
         confirmBtn.onclick = commit;
         cancelBtn.onclick = cancel;
@@ -1788,20 +1788,20 @@
         var cancelBtn = document.getElementById('channel-rename-cancel');
         if (!modal || !input || !confirmBtn || !cancelBtn) return;
         input.value = currentName || '';
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         setTimeout(function () { input.focus(); input.select(); }, 50);
         var committed = false;
         function commit() {
             if (committed) return;
             committed = true;
             var val = input.value.trim();
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
             if (val && val !== currentName) onConfirm(val);
         }
         function cancel() {
             if (committed) return;
             committed = true;
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
         }
         confirmBtn.onclick = commit;
         cancelBtn.onclick = cancel;
@@ -1873,7 +1873,11 @@
 
         'toggle_upload': { key: 'u', shift: false, ctrl: false, label: 'Open Upload' },
 
-        'toggle_emoji_picker': { key: 'e', shift: true, ctrl: false, label: 'Toggle Emoji Picker' }
+        'toggle_emoji_picker': { key: 'e', shift: true, ctrl: false, label: 'Toggle Emoji Picker' },
+
+        'next_css_option': { key: ']', shift: false, ctrl: true, label: 'Next CSS Option' },
+
+        'prev_css_option': { key: '[', shift: false, ctrl: true, label: 'Previous CSS Option' }
 
     };
 
@@ -2234,7 +2238,8 @@
         var inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable;
 
 
-        Object.keys(DEFAULT_SHORTCUTS).forEach(function (action) {
+
+        Object.keys(DEFAULT_SHORTCUTS).forEach(function (action) {
 
             var s = getShortcut(action);
 
@@ -2247,7 +2252,8 @@
             if (inInput && !needsModifier) return;
 
 
-            if (e.ctrlKey === !!s.ctrl && e.shiftKey === !!s.shift && e.key && e.key.toLowerCase() === s.key.toLowerCase()) {
+
+            if (e.ctrlKey === !!s.ctrl && e.shiftKey === !!s.shift && e.key && e.key.toLowerCase() === s.key.toLowerCase()) {
 
                 e.preventDefault();
 
@@ -2337,7 +2343,8 @@
                 break;
 
 
-            // --- F13: New navigation shortcuts ---
+
+            // --- F13: New navigation shortcuts ---
 
             case 'nav_prev_channel':
 
@@ -2348,7 +2355,8 @@
                 break;
 
 
-            case 'nav_prev_server':
+
+            case 'nav_prev_server':
 
             case 'nav_next_server':
 
@@ -2380,12 +2388,21 @@
 
                 break;
 
+            case 'next_css_option':
+                cycleCustomCssSlot(1);
+                break;
+
+            case 'prev_css_option':
+                cycleCustomCssSlot(-1);
+                break;
+
         }
 
     }
 
 
-    // ─── Navigation helpers ───────────────────────────────────────────
+
+    // ─── Navigation helpers ───────────────────────────────────────────
 
     function navigateChannelNav(dir) {
 
@@ -2412,7 +2429,8 @@
     }
 
 
-    function navigateServerNav(dir) {
+
+    function navigateServerNav(dir) {
 
         var icons = document.querySelectorAll('.server-icon:not(.add-server)');
 
@@ -2437,7 +2455,8 @@
     }
 
 
-    function editOwnLastMessage() {
+
+    function editOwnLastMessage() {
 
         var messages = document.querySelectorAll('.message[data-sender]');
 
@@ -2462,7 +2481,8 @@
     }
 
 
-    function replyToLastMessage() {
+
+    function replyToLastMessage() {
 
         var messages = document.querySelectorAll('.message[data-mid]');
 
@@ -2491,7 +2511,8 @@
     }
 
 
-    function showReplyBar(messageId, senderName) {
+
+    function showReplyBar(messageId, senderName) {
 
         var bar = document.getElementById('reply-bar');
 
@@ -2509,9 +2530,9 @@
 
         var replyBarClose = bar.querySelector('.reply-bar-close');
 
-        if (replyBarClose) replyBarClose.addEventListener('click', function () { bar.style.display = 'none'; });
+        if (replyBarClose) replyBarClose.addEventListener('click', function () { setDisplay(bar, 'none'); });
 
-        bar.style.display = 'flex';
+        setDisplay(bar, 'flex');
 
         bar.setAttribute('data-reply-to', messageId);
 
@@ -2682,13 +2703,378 @@
         ].join('\n')
     };
 
+    // Protect CSS comments (which may contain braces) from the block scanner.
+    function _cssProtectComments(css) {
+        var stash = [];
+        var out = String(css).replace(/\/\*[\s\S]*?\*\//g, function (m) {
+            stash.push(m);
+            return '/*@@CSSDBG' + (stash.length - 1) + '@@*/';
+        });
+        return { text: out, stash: stash };
+    }
+    function _cssRestoreComments(text, stash) {
+        return String(text).replace(/\/\*@@CSSDBG(\d+)@@\*\//g, function (_m, i) {
+            return stash[+i] != null ? stash[+i] : _m;
+        });
+    }
+
+    function _promoteCustomCssDecls(decls) {
+        return String(decls).split(';').map(function (part) {
+            if (!part.trim()) return part;
+            // Leave at-rules / nested constructs alone (should not reach here).
+            var idx = part.indexOf(':');
+            if (idx < 0) return part;
+            var prop = part.slice(0, idx);
+            var value = part.slice(idx + 1);
+            // Property names must be valid identifiers-ish; skip bogus parts.
+            if (!/^\s*[A-Za-z_-][A-Za-z0-9_-]*\s*$/.test(prop)) return part;
+            if (/!important\b/i.test(value)) return part;
+            // Avoid promoting declarations whose value is empty.
+            if (!value.trim()) return part;
+            return prop + ':' + value + ' !important';
+        }).join(';');
+    }
+
+    function _promoteCustomCssDecls(decls) {
+        // Harden declaration splitting: respect quoted strings and parentheses so
+        // values like content: "a;b" or background: url(x;y) are not split on
+        // the inner semicolons. Property/value split uses the first colon that is
+        // not inside quotes/parens.
+        var parts = [];
+        var s = String(decls);
+        var buf = '';
+        var quote = '';
+        var depth = 0;
+        for (var k = 0; k < s.length; k++) {
+            var ch = s.charAt(k);
+            if (quote) {
+                buf += ch;
+                if (ch === quote && s.charAt(k - 1) !== '\\') quote = '';
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+                buf += ch;
+            } else if (ch === '(') {
+                depth++;
+                buf += ch;
+            } else if (ch === ')') {
+                if (depth > 0) depth--;
+                buf += ch;
+            } else if (ch === ';' && depth === 0) {
+                parts.push(buf);
+                buf = '';
+            } else {
+                buf += ch;
+            }
+        }
+        if (buf.trim() !== '') parts.push(buf);
+        return parts.map(function (part) {
+            if (!part.trim()) return part;
+            // Find the property/value separator colon, respecting quotes/parens.
+            var q = '';
+            var d = 0;
+            var sep = -1;
+            for (var t = 0; t < part.length; t++) {
+                var c = part.charAt(t);
+                if (q) {
+                    if (c === q && part.charAt(t - 1) !== '\\') q = '';
+                } else if (c === '"' || c === "'") {
+                    q = c;
+                } else if (c === '(') {
+                    d++;
+                } else if (c === ')') {
+                    if (d > 0) d--;
+                } else if (c === ':' && d === 0) {
+                    sep = t;
+                    break;
+                }
+            }
+            if (sep < 0) return part;
+            var prop = part.slice(0, sep);
+            var value = part.slice(sep + 1);
+            if (!/^\s*[A-Za-z_-][A-Za-z0-9_-]*\s*$/.test(prop)) return part;
+            if (/!important\b/i.test(value)) return part;
+            if (!value.trim()) return part;
+            return prop + ':' + value + ' !important';
+        }).join(';');
+    }
+
+    function _importantifyCustomCss(cssText, promote) {
+        // Null/undefined/non-string safe.
+        if (cssText == null) return '';
+        cssText = String(cssText);
+        if (cssText.trim() === '') return '';
+        if (promote === undefined) promote = true;
+        var prot = _cssProtectComments(cssText);
+        var css = prot.text;
+        var stash = prot.stash;
+        var out = '';
+        var i = 0;
+        var len = css.length;
+        var guard = 0;
+        while (i < len && guard < 100000) {
+            guard++;
+            var idx = css.indexOf('{', i);
+            if (idx === -1) { out += css.slice(i); break; }
+            var selector = css.slice(i, idx).trim();
+            out += css.slice(i, idx);
+            // find matching close brace
+            var depth = 1;
+            var j = idx + 1;
+            while (j < len && depth > 0) {
+                if (css[j] === '{') depth++;
+                else if (css[j] === '}') depth--;
+                j++;
+            }
+            if (depth !== 0) {
+                // unmatched brace: keep the rest verbatim and stop
+                out += css.slice(idx);
+                break;
+            }
+            var inner = css.slice(idx + 1, j - 1);
+            // @keyframes (and vendor variants) must keep their inner declarations
+            // unpromoted: !important inside keyframe rules is ignored/dropped by
+            // browsers, which would silently kill the animation.
+            var isKeyframes = /^@(?:-webkit-|-moz-|-o-)?keyframes\b/i.test(selector);
+            var childPromote = promote && !isKeyframes;
+            if (inner.indexOf('{') === -1) {
+                // declaration block
+                if (childPromote) {
+                    out += '{' + _promoteCustomCssDecls(inner) + '}';
+                } else {
+                    out += '{' + inner + '}';
+                }
+            } else {
+                // container block (@media, @supports, @keyframes, ...)
+                out += '{' + _importantifyCustomCss(inner, childPromote) + '}';
+            }
+            i = j;
+        }
+        out = _cssRestoreComments(out, stash);
+        return out;
+    }
+
+    // ── Custom CSS debugger ────────────────────────────────────────────
+    // Validates custom CSS and flags problems with line numbers + reasons.
+    // Returns an array of { line, reason, snippet }.
+    function _cssLineAt(css, index) {
+        var line = 1;
+        for (var k = 0; k < index && k < css.length; k++) {
+            if (css.charCodeAt(k) === 10) line++;
+        }
+        return line;
+    }
+
+    function debugCustomCss(cssText) {
+        var issues = [];
+        var push = function (line, reason, snippet) {
+            issues.push({ line: line, reason: reason, snippet: snippet == null ? '' : String(snippet).slice(0, 120) });
+        };
+        if (cssText == null) {
+            push(1, 'CSS is null or undefined', cssText);
+            _logCustomCssIssues(issues);
+            return issues;
+        }
+        if (typeof cssText !== 'string') {
+            try { cssText = String(cssText); }
+            catch (_e) { push(1, 'CSS could not be converted to a string', cssText); _logCustomCssIssues(issues); return issues; }
+        }
+        if (cssText.trim() === '') {
+            // Empty is allowed; not an error.
+            _logCustomCssIssues(issues);
+            return issues;
+        }
+        // Brace balance check with line numbers.
+        var depth = 0;
+        for (var i = 0; i < cssText.length; i++) {
+            var ch = cssText[i];
+            if (ch === '{') depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth < 0) {
+                    push(_cssLineAt(cssText, i), 'Unexpected closing brace }', cssText.slice(Math.max(0, i - 20), i + 1));
+                    depth = 0;
+                }
+            }
+        }
+        if (depth > 0) {
+            push(_cssLineAt(cssText, cssText.length - 1), 'Unclosed block: ' + depth + ' opening brace(s) never closed', '');
+        }
+        // Parse each top-level block and validate selectors + declarations.
+        var prot = _cssProtectComments(cssText);
+        var css = prot.text;
+        var i2 = 0;
+        var len2 = css.length;
+        var guard2 = 0;
+        while (i2 < len2 && guard2 < 100000) {
+            guard2++;
+            var openIdx = css.indexOf('{', i2);
+            if (openIdx === -1) break;
+            var selector = css.slice(i2, openIdx).trim();
+            var d = 1;
+            var j2 = openIdx + 1;
+            while (j2 < len2 && d > 0) {
+                if (css[j2] === '{') d++;
+                else if (css[j2] === '}') d--;
+                j2++;
+            }
+            if (d !== 0) break;
+            var inner = css.slice(openIdx + 1, j2 - 1);
+            var line = _cssLineAt(cssText, openIdx);
+            // Only validate declaration blocks (no nested braces).
+            if (inner.indexOf('{') === -1) {
+                if (selector === '') {
+                    push(line, 'Empty selector before {', '');
+                } else {
+                    // Validate selector syntax if possible.
+                    try {
+                        if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                            // querySelector throws on invalid selectors.
+                            document.querySelector(selector.split(',')[0].trim() || '*');
+                        }
+                    } catch (e) {
+                        push(line, 'Invalid selector: ' + (e && e.message ? e.message : e), selector);
+                    }
+                }
+                // Validate declarations.
+                var parts = inner.split(';');
+                for (var p = 0; p < parts.length; p++) {
+                    var part = parts[p].trim();
+                    if (!part) continue;
+                    var cidx = part.indexOf(':');
+                    if (cidx < 0) {
+                        push(line, 'Declaration missing ":"', part);
+                        continue;
+                    }
+                    var propName = part.slice(0, cidx).trim();
+                    var propVal = part.slice(cidx + 1).trim();
+                    if (!propName) {
+                        push(line, 'Empty property name', part);
+                        continue;
+                    }
+                    if (!propVal) {
+                        push(line, 'Empty value for property "' + propName + '"', part);
+                        continue;
+                    }
+                    if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(propName)) {
+                        // Allow custom properties (--foo).
+                        if (!/^--[A-Za-z0-9_-]+$/.test(propName)) {
+                            push(line, 'Invalid property name "' + propName + '"', part);
+                        }
+                    }
+                }
+            }
+            i2 = j2;
+        }
+        // CSSOM parse check: insert into a temporary style and see if the browser
+        // dropped any rules (best-effort; not all invalidities are detectable).
+        try {
+            if (typeof document !== 'undefined') {
+                var tmp = document.createElement('style');
+                tmp.textContent = cssText;
+                document.head.appendChild(tmp);
+                // Force parse
+                var rules = tmp.sheet ? tmp.sheet.cssRules : null;
+                if (tmp.sheet && typeof tmp.sheet.cssRules !== 'undefined' && tmp.sheet.cssRules === null) {
+                    push(1, 'Browser could not parse the stylesheet (cssRules is null)', '');
+                }
+                document.head.removeChild(tmp);
+            }
+        } catch (e) {
+            push(1, 'CSSOM parse threw: ' + (e && e.message ? e.message : e), '');
+        }
+        _logCustomCssIssues(issues);
+        return issues;
+    }
+
+    function _logCustomCssIssues(issues) {
+        try {
+            if (!issues || issues.length === 0) {
+                if (typeof console !== 'undefined' && console.info) console.info('[CustomCSS Debugger] No issues found.');
+                return;
+            }
+            if (typeof console !== 'undefined' && console.warn) {
+                console.warn('[CustomCSS Debugger] ' + issues.length + ' issue(s) found:');
+                for (var k = 0; k < issues.length; k++) {
+                    var it = issues[k];
+                    console.warn('  line ' + it.line + ': ' + it.reason + (it.snippet ? '  →  ' + it.snippet : ''));
+                }
+            }
+        } catch (_e) {}
+    }
+
+    // Runtime DOM guard: flag null/undefined/elements without classList.
+    function debugCustomCssDom(root) {
+        var issues = [];
+        var push = function (reason, el) {
+            issues.push({ reason: reason, element: el == null ? null : (el.nodeName || typeof el) });
+        };
+        var scope = (root && typeof root.querySelectorAll === 'function') ? root : (typeof document !== 'undefined' ? document : null);
+        if (!scope) { push('No document available', null); _logCustomCssDomIssues(issues); return issues; }
+        var all;
+        try { all = scope.querySelectorAll ? scope.querySelectorAll('*') : []; }
+        catch (e) { push('querySelectorAll failed: ' + (e && e.message ? e.message : e), null); _logCustomCssDomIssues(issues); return issues; }
+        // Check a representative set plus common roots.
+        var candidates = [];
+        try { candidates = Array.prototype.slice.call(all); } catch (_e) { candidates = []; }
+        if (typeof document !== 'undefined') {
+            candidates.unshift(document.documentElement, document.body);
+        }
+        var seen = new Set();
+        for (var i = 0; i < candidates.length; i++) {
+            var el = candidates[i];
+            if (el == null) { push('null/undefined element encountered', el); continue; }
+            if (typeof el !== 'object') { push('Non-object element value: ' + typeof el, el); continue; }
+            if (typeof el.classList === 'undefined' || el.classList === null) {
+                push('Element has no classList', el);
+                continue;
+            }
+            // classList must support add/remove/contains
+            if (typeof el.classList.add !== 'function' || typeof el.classList.remove !== 'function' || typeof el.classList.contains !== 'function') {
+                push('classList is incomplete (missing add/remove/contains)', el);
+            }
+            // Guard against duplicate flagging of same node
+            try { if (seen.has(el)) continue; seen.add(el); } catch (_e) {}
+        }
+        _logCustomCssDomIssues(issues);
+        return issues;
+    }
+    function _logCustomCssDomIssues(issues) {
+        try {
+            if (!issues || issues.length === 0) {
+                if (typeof console !== 'undefined' && console.info) console.info('[CustomCSS Debugger:DOM] No issues found.');
+                return;
+            }
+            if (typeof console !== 'undefined' && console.warn) {
+                console.warn('[CustomCSS Debugger:DOM] ' + issues.length + ' issue(s) found:');
+                for (var k = 0; k < issues.length; k++) {
+                    var it = issues[k];
+                    console.warn('  ' + it.reason + (it.element ? '  →  ' + it.element : ''));
+                }
+            }
+        } catch (_e) {}
+    }
+
     function applyCustomCss(cssText) {
-        if (_customCssStyleEl) _customCssStyleEl.remove();
-        if (!cssText || cssText.trim() === '') return;
-        _customCssStyleEl = document.createElement('style');
-        _customCssStyleEl.id = 'custom-user-css';
-        _customCssStyleEl.textContent = cssText;
-        document.head.appendChild(_customCssStyleEl);
+        // Null/undefined safety.
+        if (cssText == null) cssText = '';
+        try {
+            if (typeof window !== 'undefined' && window.CUSTOM_CSS_DEBUG) {
+                try { debugCustomCss(cssText); } catch (_e) {}
+            }
+        } catch (_e) {}
+        if (_customCssStyleEl) { try { _customCssStyleEl.remove(); } catch (_e) {} }
+        if (typeof cssText === 'string' && cssText.trim() === '') return;
+        try {
+            _customCssStyleEl = document.createElement('style');
+            _customCssStyleEl.id = 'custom-user-css';
+            _customCssStyleEl.textContent = _importantifyCustomCss(cssText);
+            document.head.appendChild(_customCssStyleEl);
+        } catch (e) {
+            try { console.error('[CustomCSS] apply failed:', e && e.message ? e.message : e); } catch (_e) {}
+            if (typeof window !== 'undefined' && window.debugCustomCss) {
+                try { window.debugCustomCss(cssText); } catch (_e) {}
+            }
+        }
     }
 
     function loadLocalCustomCss() {
@@ -2727,21 +3113,21 @@
                         : 'The backup is encrypted on your device with the password below. Keep it safe — you will need it to import.')
                     : 'Enter the password that was used to encrypt this backup.');
         }
-        if (fieldsEl) fieldsEl.style.display = needPw ? '' : 'none';
-        if (confirmWrap) confirmWrap.style.display = (isExport && !_cssExportNoPw) ? '' : 'none';
-        if (nopwWrap) nopwWrap.style.display = isExport ? '' : 'none';
+        if (fieldsEl) setDisplay(fieldsEl, needPw ? '' : 'none');
+        if (confirmWrap) setDisplay(confirmWrap, (isExport && !_cssExportNoPw) ? '' : 'none');
+        if (nopwWrap) setDisplay(nopwWrap, isExport ? '' : 'none');
         if (nopwCb) nopwCb.checked = _cssExportNoPw;
-        if (nopwNote) nopwNote.style.display = isPlain ? '' : 'none';
-        if (errorEl) errorEl.style.display = 'none';
+        if (nopwNote) setDisplay(nopwNote, isPlain ? '' : 'none');
+        if (errorEl) setDisplay(errorEl, 'none');
         if (pwInput) pwInput.value = '';
         if (confirmInput) confirmInput.value = '';
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
         if (needPw && pwInput) pwInput.focus();
     }
 
     function cssPwHide() {
         var modal = document.getElementById('css-pw-modal');
-        if (modal) modal.style.display = 'none';
+        if (modal) setDisplay(modal, 'none');
         _cssPendingImport = null;
     }
 
@@ -2865,25 +3251,25 @@
                                         if (container) renderCustomCssSettings(container);
                                     }
                                 } else {
-                                    if (errorEl) { errorEl.textContent = 'Backup file is not supported.'; errorEl.style.display = ''; }
+                                    if (errorEl) { errorEl.textContent = 'Backup file is not supported.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                                 }
                             });
                         } catch (_) {
-                            if (errorEl) { errorEl.textContent = 'Backup file is corrupted.'; errorEl.style.display = ''; }
+                            if (errorEl) { errorEl.textContent = 'Backup file is corrupted.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         }
                         return;
                     }
                     // ── Import: encrypted backup ──
                     if (_cssPendingImport) {
                         if (!pw) {
-                            if (errorEl) { errorEl.textContent = 'Enter the password.'; errorEl.style.display = ''; }
+                            if (errorEl) { errorEl.textContent = 'Enter the password.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                             return;
                         }
                         var decrypted = E2ECrypto.decryptWithPassword(
                             _cssPendingImport.encrypted_private_key, pw,
                             _cssPendingImport.salt, _cssPendingImport.nonce);
                         if (!decrypted) {
-                            if (errorEl) { errorEl.textContent = 'Wrong password — could not decrypt this backup.'; errorEl.style.display = ''; }
+                            if (errorEl) { errorEl.textContent = 'Wrong password — could not decrypt this backup.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                             return;
                         }
                         try {
@@ -2897,11 +3283,11 @@
                                         if (container) renderCustomCssSettings(container);
                                     }
                                 } else {
-                                    if (errorEl) { errorEl.textContent = 'Backup file is not supported.'; errorEl.style.display = ''; }
+                                    if (errorEl) { errorEl.textContent = 'Backup file is not supported.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                                 }
                             });
                         } catch (_) {
-                            if (errorEl) { errorEl.textContent = 'Backup file is corrupted.'; errorEl.style.display = ''; }
+                            if (errorEl) { errorEl.textContent = 'Backup file is corrupted.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         }
                         return;
                     }
@@ -2912,22 +3298,22 @@
                             cssPwHide();
                             showToast('CSS exported (no password)');
                         } catch (e) {
-                            if (errorEl) { errorEl.textContent = 'Export failed: ' + e.message; errorEl.style.display = ''; }
+                            if (errorEl) { errorEl.textContent = 'Export failed: ' + e.message; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         }
                         return;
                     }
                     // ── Export with a password ──
                     if (!pw) {
-                        if (errorEl) { errorEl.textContent = 'Enter a password.'; errorEl.style.display = ''; }
+                        if (errorEl) { errorEl.textContent = 'Enter a password.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         return;
                     }
                     var confirmPw = confirmInput ? confirmInput.value : '';
                     if (pw.length < 4) {
-                        if (errorEl) { errorEl.textContent = 'Password must be at least 4 characters.'; errorEl.style.display = ''; }
+                        if (errorEl) { errorEl.textContent = 'Password must be at least 4 characters.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         return;
                     }
                     if (pw !== confirmPw) {
-                        if (errorEl) { errorEl.textContent = 'Passwords do not match.'; errorEl.style.display = ''; }
+                        if (errorEl) { errorEl.textContent = 'Passwords do not match.'; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                         return;
                     }
                     try {
@@ -2936,7 +3322,7 @@
                         cssPwHide();
                         showToast('CSS exported');
                     } catch (e) {
-                        if (errorEl) { errorEl.textContent = 'Export failed: ' + e.message; errorEl.style.display = ''; }
+                        if (errorEl) { errorEl.textContent = 'Export failed: ' + e.message; setDisplay(errorEl, ''); errorEl.classList.remove('u-cb458930');; }
                     }
                 });
             }
@@ -3026,6 +3412,12 @@
             html += (displayCss || '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
             html += '</textarea>';
 
+            // Optional debugger button
+            html += '<div style="margin:6px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
+            html += '<button class="u-5607bbc6" id="css-debug" style="font-size:12px;padding:4px 10px">Debug CSS</button>';
+            html += '<span style="font-size:11px;opacity:.6">Logs CSS issues and DOM problems to the console</span>';
+            html += '</div>';
+
             // Auto-size
             setTimeout(function () {
                 var ta = document.getElementById('custom-css-textarea');
@@ -3074,6 +3466,7 @@
             } else if (activeSlot > 0) {
                 html += '<button class="u-c8d3b8b1" id="css-copy" >' + icon('copy') + ' Copy CSS</button>';
                 html += '<button class="u-5778f204" id="css-edit-slot" >' + icon('edit') + ' Edit</button>';
+                html += '<button class="u-5607bbc6" id="css-preview-5s" >' + icon('eye') + ' Preview 5s</button>';
                 html += '<button class="u-5607bbc6" id="css-export" >' + icon('download') + ' Export</button>';
                 html += '<button class="u-5607bbc6" id="css-import-backup" >' + icon('upload') + ' Import Backup</button>';
             } else {
@@ -3251,6 +3644,42 @@
                 });
             }
 
+            // Preview for 5 seconds then revert
+            var preview5Btn = document.getElementById('css-preview-5s');
+            if (preview5Btn) {
+                preview5Btn.addEventListener('click', function () {
+                    var slot = activeSlot;
+                    var prevSlot = 0;
+                    try {
+                        fetchCssSlots().then(function (data) {
+                            prevSlot = (data && typeof data.active_slot === 'number') ? data.active_slot : 0;
+                            if (prevSlot === slot) prevSlot = 0;
+                            try { applyCustomCssSlot(slot); } catch (_e) {}
+                            try { if (typeof showToast === 'function') showToast('Previewing slot ' + slot + ' for 5s'); } catch (_e) {}
+                            setTimeout(function () {
+                                try { applyCustomCssSlot(prevSlot); } catch (_e) {}
+                                try { if (typeof showToast === 'function') showToast('Reverted to slot ' + prevSlot); } catch (_e) {}
+                            }, 5000);
+                        });
+                    } catch (_e) {
+                        try { applyCustomCssSlot(slot); } catch (_e2) {}
+                        setTimeout(function () { try { applyCustomCssSlot(0); } catch (_e3) {} }, 5000);
+                    }
+                });
+            }
+
+            // Optional CSS debugger button
+            var debugBtn = document.getElementById('css-debug');
+            if (debugBtn) {
+                debugBtn.addEventListener('click', function () {
+                    var ta = document.getElementById('custom-css-textarea');
+                    var css = ta ? ta.value : '';
+                    try { if (typeof window.debugCustomCss === 'function') window.debugCustomCss(css); } catch (_e) {}
+                    try { if (typeof window.debugCustomCssDom === 'function') window.debugCustomCssDom(document); } catch (_e) {}
+                    try { if (typeof showToast === 'function') showToast('CSS debug logged to console'); } catch (_e) {}
+                });
+            }
+
             // Export (triggers password modal for optional encryption)
             var exportBtn = document.getElementById('css-export');
             if (exportBtn) {
@@ -3318,6 +3747,69 @@
     // Auto-load active slot CSS on page load. Startup races the secure-storage
     // restore of the session token and identity key, so retry briefly instead
     // of leaving the user without CSS until they re-open the settings tab.
+    function applyCustomCssSlot(slot) {
+        slot = Math.max(0, Math.min(2, (slot | 0)));
+        try { invalidateCssSlotCache(); } catch (_e) {}
+        if (slot === 0) {
+            try {
+                authFetch('/api/user-css/active', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ active_slot: 0 })
+                }).then(function () {
+                    try { invalidateCssSlotCache(); } catch (_e) {}
+                }).catch(function () {});
+            } catch (_e) {}
+            try { invalidateCssSlotCache(); } catch (_e) {}
+            try { applyCustomCss(''); } catch (_e) {}
+            try { if (typeof showToast === 'function') showToast('CSS: Default'); } catch (_e) {}
+            return;
+        }
+        fetchCssSlots().then(function (data) {
+            var s = data && data['slot' + slot];
+            var css = (s && s.encrypted_css) ? _decryptCss(s.encrypted_css, s.nonce) : '';
+            var doApply = function () {
+                try { applyCustomCss(css); } catch (_e) {}
+                try { if (typeof showToast === 'function') showToast('CSS: Slot ' + slot); } catch (_e) {}
+            };
+            try {
+                authFetch('/api/user-css/active', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ active_slot: slot })
+                }).then(function () {
+                    try { if (_cssSlotsCache) _cssSlotsCache.active_slot = slot; } catch (_e) {}
+                    try { invalidateCssSlotCache(); } catch (_e) {}
+                    doApply();
+                }).catch(function () {
+                    try { if (_cssSlotsCache) _cssSlotsCache.active_slot = slot; } catch (_e) {}
+                    doApply();
+                });
+            } catch (_e) {
+                doApply();
+            }
+            // Apply promptly too, so the UI never waits on the PUT round-trip.
+            try { applyCustomCss(css); } catch (_e) {}
+        }).catch(function () {
+            try { applyCustomCss(''); } catch (_e) {}
+        });
+    }
+
+    function cycleCustomCssSlot(dir) {
+        fetchCssSlots().then(function (data) {
+            var cur = (data && data.active_slot) ? data.active_slot : 0;
+            var next = cur + (dir > 0 ? 1 : -1);
+            if (next > 2) next = 0;
+            if (next < 0) next = 2;
+            applyCustomCssSlot(next);
+        }).catch(function () {
+            applyCustomCssSlot(dir > 0 ? 1 : 2);
+        });
+    }
+
+    window.applyCustomCssSlot = applyCustomCssSlot;
+    window.cycleCustomCssSlot = cycleCustomCssSlot;
+
     function _loadActiveSlotCss(attempt) {
         attempt = attempt || 0;
         fetchCssSlots().then(function (data) {
@@ -3334,6 +3826,13 @@
     }
     window.renderCustomCssSettings = renderCustomCssSettings;
     window.applyCustomCss = applyCustomCss;
+    window.fetchCssSlots = fetchCssSlots;
+    window._decryptCss = _decryptCss;
+    window.invalidateCssSlotCache = invalidateCssSlotCache;
+    window._importantifyCustomCss = _importantifyCustomCss;
+    window.debugCustomCss = debugCustomCss;
+    window.debugCustomCssDom = debugCustomCssDom;
+    window.customCssDebugger = { css: debugCustomCss, dom: debugCustomCssDom, importantify: _importantifyCustomCss };
     window.invalidateCssSlotCache = invalidateCssSlotCache;
     // chat.js's startup hook calls this to restore the active CSS slot. It must
     // be on `window`: everything here lives inside an IIFE, and a bare

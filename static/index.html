@@ -25,7 +25,7 @@
 </head>
 <body>
     <!-- Inlined SVG icon sprite (hidden, referenced via <use href="#icon-name">) -->
-    <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+    <svg xmlns="http://www.w3.org/2000/svg"  class="u-cb458930">
 <symbol id="icon-camera" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></symbol>
 <symbol id="icon-dm" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H6l-2 2V4h16v12z"/></symbol>
 <symbol id="icon-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></symbol>
@@ -124,19 +124,19 @@
          one is ever shown, and the still path is untouched. See the
          "Animated wallpaper" block in chat.js. -->
     <div id="app-bg">
-        <img class="u-5621dda2" id="app-bg-anim-img" alt="" style="display:none">
-        <video class="u-5621dda2" id="app-bg-anim-video" muted loop playsinline autoplay style="display:none"></video>
+        <img class="u-5621dda2 u-cb458930" id="app-bg-anim-img" alt="" >
+        <video class="u-5621dda2 u-cb458930" id="app-bg-anim-video" muted loop playsinline autoplay ></video>
         <!-- Nothing in this file's own header makes a browser play a GIF at a
              rate other than the one baked into it, so a speed other than 1×
              decodes the frames and draws them here instead. Hidden at 1×, where
              the <img> above animates natively. -->
-        <canvas class="u-0af070d3" id="app-bg-anim-canvas" aria-hidden="true" style="display:none"></canvas>
+        <canvas class="u-0af070d3 u-cb458930" id="app-bg-anim-canvas" aria-hidden="true" ></canvas>
     </div>
     <!-- Transparent drag surface, only active while editing the background (desktop) -->
     <div id="app-bg-drag" title="Drag to move the background"></div>
     <!-- Live background-edit panel: floats over the real app so you tune every
          section while seeing the picture behind it. Desktop only. -->
-    <div id="app-bg-edit-panel" style="display:none">
+    <div id="app-bg-edit-panel">
         <div class="app-bg-edit-head">
             <div>
                 <strong>Editing background</strong>
@@ -165,7 +165,7 @@
             </select>
             <label class="app-bg-ctrl-label" for="app-bg-edit-zoom">Zoom <span id="app-bg-edit-zoom-val">100%</span></label>
             <input type="range" id="app-bg-edit-zoom" min="100" max="300" step="10" value="100" class="app-bg-zoom">
-            <span class="u-250fc4eb" id="app-bg-edit-speed-wrap" style="display:none">
+            <span class="u-250fc4eb u-cb458930" id="app-bg-edit-speed-wrap" >
                 <label class="app-bg-ctrl-label" for="app-bg-edit-speed">Speed <span id="app-bg-edit-speed-val">1×</span></label>
                 <input type="range" id="app-bg-edit-speed" min="0.25" max="3" step="0.05" value="1" class="app-bg-zoom">
             </span>
@@ -181,13 +181,13 @@
                      that opens the DM conversations, and a raw inline icon is
                      the one thing the Icons tab cannot see or replace. -->
                 <svg class="ui-icon" width="24" height="24" aria-hidden="true"><use href="#icon-dm"/></svg>
-                <span class="badge" id="dm-strip-badge" style="display:none"></span>
-                <span class="dm-strip-waiting" id="dm-strip-waiting" style="display:none" title="Call waiting"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></span>
-                <span class="dm-strip-for-us" id="dm-strip-for-us" style="display:none" title="Someone is waiting for you to join their call"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></span>
+                <span class="badge u-cb458930" id="dm-strip-badge" ></span>
+                <span class="dm-strip-waiting u-cb458930" id="dm-strip-waiting"  title="Call waiting"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></span>
+                <span class="dm-strip-for-us u-cb458930" id="dm-strip-for-us"  title="Someone is waiting for you to join their call"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg></span>
             </div>
             <div class="mentions-strip-btn" id="mentions-strip-btn" title="Notifications">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.89 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
-                <span class="badge" id="mentions-strip-badge" style="display:none"></span>
+                <span class="badge u-cb458930" id="mentions-strip-badge" ></span>
             </div>
             <div class="strip-divider"></div>
             <div id="server-list" class="server-list"></div>
@@ -199,8 +199,8 @@
             <div class="sidebar-header">
                 <h2 id="server-name">Select a server</h2>
                 <div class="sidebar-header-actions">
-                    <button class="server-settings-btn" id="server-settings-btn" style="display:none" title="Server Settings"><svg class="ui-icon" width="16" height="16"><use href="#icon-gear"/></svg></button>
-                    <button class="invite-btn" id="invite-btn" title="Invite someone" style="display:none">+</button>
+                    <button class="server-settings-btn u-cb458930" id="server-settings-btn"  title="Server Settings"><svg class="ui-icon" width="16" height="16"><use href="#icon-gear"/></svg></button>
+                    <button class="invite-btn u-cb458930" id="invite-btn" title="Invite someone" >+</button>
                     <button class="sidebar-close" id="sidebar-close">&times;</button>
                 </div>
             </div>
@@ -211,7 +211,7 @@
                     <div class="footer-user-name">
                         <span id="current-user"></span>
                         <span class="username-sub" id="footer-username-sub"></span>
-                        <span id="streamer-badge" class="streamer-live-badge" style="display:none"><svg class="ui-icon" width="10" height="10"><use href="#icon-live"/></svg> LIVE</span>
+                        <span id="streamer-badge" class="streamer-live-badge u-cb458930" ><svg class="ui-icon" width="10" height="10"><use href="#icon-live"/></svg> LIVE</span>
                     </div>
                 </div>
                 <div class="footer-actions">
@@ -226,18 +226,18 @@
 
         <!-- Main Chat -->
         <div class="main">
-            <div class="mention-toast" id="mention-toast" style="display:none"></div>
+            <div class="mention-toast u-cb458930" id="mention-toast" ></div>
             <div class="chat-header">
                 <button class="hamburger" id="hamburger"><svg class="ui-icon" width="16" height="16"><use href="#icon-menu"/></svg></button>
                 <h3 id="channel-name">Select a channel</h3>
-                <button class="pins-btn" id="pins-btn" style="display:none" title="Pinned messages"><svg class="ui-icon" width="16" height="16"><use href="#icon-pin"/></svg></button>
-                <button class="search-header-btn" id="search-header-btn" style="display:none" data-shortcut-title="search" data-shortcut-template="Search this conversation (%s for all)" title="Search this conversation"><svg class="ui-icon" width="16" height="16"><use href="#icon-search"/></svg></button>
+                <button class="pins-btn u-cb458930" id="pins-btn"  title="Pinned messages"><svg class="ui-icon" width="16" height="16"><use href="#icon-pin"/></svg></button>
+                <button class="search-header-btn u-cb458930" id="search-header-btn"  data-shortcut-title="search" data-shortcut-template="Search this conversation (%s for all)" title="Search this conversation"><svg class="ui-icon" width="16" height="16"><use href="#icon-search"/></svg></button>
                 <button class="members-toggle" id="members-toggle" title="Members"><svg class="ui-icon" width="16" height="16"><use href="#icon-menu"/></svg></button>
             </div>
             <!-- Persistent DM-call waiting banner: shows when someone is waiting
                  in a DM call for this chat. Survives page refreshes (the server
                  persists the waiting state and it rides along in the DM list). -->
-            <div class="dm-waiting-banner" id="dm-waiting-banner" style="display:none">
+            <div class="dm-waiting-banner u-cb458930" id="dm-waiting-banner" >
                 <span class="dm-waiting-icon"><svg class="ui-icon" width="16" height="16"><use href="#icon-phone"/></svg></span>
                 <span class="dm-waiting-text" id="dm-waiting-text">Waiting for the other person to join the call…</span>
                 <button class="dm-waiting-join" id="dm-waiting-join-btn">Join Call</button>
@@ -248,15 +248,15 @@
                 </div>
                 <div class="members-panel" id="members-panel">
                     <div class="members-header">
-                        <button class="btn-leave-server" id="leave-server-btn" style="display:none" title="Leave server">Leave</button>
+                        <button class="btn-leave-server u-cb458930" id="leave-server-btn"  title="Leave server">Leave</button>
                         <button class="members-close" id="members-close">&times;</button>
                     </div>
                     <div id="member-list" class="member-list"></div>
                 </div>
             </div>
-            <div class="typing-indicator" id="typing-indicator" style="display:none"></div>
-            <div class="reply-bar" id="reply-bar" style="display:none"></div>
-            <div class="audio-recording-bar" id="audio-recording-bar" style="display:none">
+            <div class="typing-indicator u-cb458930" id="typing-indicator" ></div>
+            <div class="reply-bar u-cb458930" id="reply-bar" ></div>
+            <div class="audio-recording-bar u-cb458930" id="audio-recording-bar" >
                 <div class="recording-bar-left">
                     <span class="recording-bar-indicator"></span>
                     <span class="recording-bar-timer" id="recording-bar-timer">0:00</span>
@@ -271,7 +271,7 @@
             <div class="chat-input">
                 <div class="attach-wrap">
                     <button class="attach-btn" id="attach-btn" title="Attach file">+</button>
-                    <div class="attach-popup" id="attach-popup" style="display:none">
+                    <div class="attach-popup u-cb458930" id="attach-popup" >
                         <button class="attach-popup-item" data-action="upload"><svg class="ui-icon" width="14" height="14"><use href="#icon-folder"/></svg> Upload Files</button>
 
                         <button class="attach-popup-item" data-action="photo"><svg class="ui-icon" width="14" height="14"><use href="#icon-camera"/></svg> Take Photo</button>
@@ -281,7 +281,7 @@
                         <button class="attach-popup-item" data-action="schedule"><svg class="ui-icon" width="14" height="14"><use href="#icon-clock"/></svg> Schedule Message</button>
                         <div class="disappear-popup-wrap">
                             <button class="attach-popup-item" id="disappear-btn" title="Disappearing messages"><svg class="ui-icon" width="14" height="14"><use href="#icon-clock"/></svg> Disappearing messages</button>
-                            <div class="disappear-menu" id="disappear-menu" style="display:none">
+                            <div class="disappear-menu u-cb458930" id="disappear-menu" >
                                 <button class="disappear-option" data-ttl="0">Off</button>
                                 <button class="disappear-option" data-ttl="5">5 seconds</button>
                                 <button class="disappear-option" data-ttl="60">1 minute</button>
@@ -292,7 +292,7 @@
                     </div>
                 </div>
                 <button class="sticker-btn" id="sticker-btn" title="Emojis, Stickers, GIFs"><svg class="ui-icon" width="16" height="16"><use href="#icon-image"/></svg></button>
-                <input type="file" id="file-input" style="display:none" multiple>
+                <input type="file" id="file-input"  multiple class="u-cb458930">
                 <textarea class="u-01b24d95" id="message-input" placeholder="Type a message..." disabled rows="1" ></textarea>
                 <button id="send-btn" disabled>Send</button>
             </div>
@@ -308,7 +308,7 @@
     </div><!-- /app -->
 
     <!-- Server Choice Modal (Create or Join) -->
-    <div class="modal" id="server-choice-modal" style="display:none">
+    <div class="modal u-cb458930" id="server-choice-modal" >
         <div class="modal-content u-91a87015" >
             <h3 class="u-ab236403" >Create or Join Server</h3>
             <p class="u-50be9154" >Choose an option to get started</p>
@@ -331,7 +331,7 @@
     </div>
 
     <!-- Create Server Modal -->
-    <div class="modal" id="create-server-modal" style="display:none">
+    <div class="modal u-cb458930" id="create-server-modal" >
         <div class="modal-content">
             <input class="u-e9d4059c" type="text" id="new-server-name" placeholder="Server name" maxlength="50" >
             <div class="modal-actions">
@@ -342,7 +342,7 @@
     </div>
 
     <!-- Join Server Modal -->
-    <div class="modal" id="join-server-modal" style="display:none">
+    <div class="modal u-cb458930" id="join-server-modal" >
         <div class="modal-content">
             <div class="code-input-row">
                 <input type="password" id="invite-code-input" placeholder="Enter invite code" maxlength="20" class="code-input">
@@ -351,7 +351,7 @@
             <div class="qr-import-section">
                         <button id="join-import-qr-btn" class="btn-import-qr"><svg class="ui-icon" width="14" height="14"><use href="#icon-upload"/></svg> Import QR Code</button>
                         <button id="join-scan-qr-btn" class="btn-import-qr"><svg class="ui-icon" width="14" height="14"><use href="#icon-search"/></svg> Scan QR Code</button>
-                <input type="file" id="join-qr-file-input" accept="image/*" style="display:none">
+                <input type="file" id="join-qr-file-input" accept="image/*"  class="u-cb458930">
             </div>
             <div class="modal-actions">
                 <button class="btn-cancel" id="cancel-join-server">Cancel</button>
@@ -361,7 +361,7 @@
     </div>
 
     <!-- Invite Modal -->
-    <div class="modal" id="invite-modal" style="display:none">
+    <div class="modal u-cb458930" id="invite-modal" >
         <div class="modal-content">
             <div class="identity-key-box">
                 <span class="key-value" id="invite-code-display">••••••••••••••••</span>
@@ -369,7 +369,7 @@
                 <button class="key-action-btn" id="copy-invite-btn" title="Copy"><svg class="ui-icon" width="14" height="14"><use href="#icon-copy"/></svg></button>
                 <button class="key-action-btn" id="invite-qr-btn" title="Show QR Code"><svg class="ui-icon" width="14" height="14"><use href="#icon-qrcode"/></svg></button>
             </div>
-            <div id="invite-qr-container" class="qr-code-container u-d2c171b1" style="display:none">
+            <div id="invite-qr-container" class="qr-code-container u-d2c171b1 u-cb458930" >
                 <div id="invite-qr-canvas" class="qr-code-canvas"></div>
                 <p class="qr-warning"><svg class="ui-icon" width="14" height="14"><use href="#icon-warning"/></svg> This shows the invite code. Only show to trusted people.</p>
                 <div class="qr-actions">
@@ -385,7 +385,7 @@
     </div>
 
     <!-- Create Channel Modal -->
-    <div class="modal" id="create-channel-modal" style="display:none">
+    <div class="modal u-cb458930" id="create-channel-modal" >
         <div class="modal-content">
             <input class="u-e9d4059c" type="text" id="new-channel-name" placeholder="Channel name" maxlength="50" >
             <div class="u-79a1c5a5" >
@@ -400,7 +400,7 @@
     </div>
 
     <!-- Rename / Create Category Modal -->
-    <div class="modal" id="category-name-modal" style="display:none">
+    <div class="modal u-cb458930" id="category-name-modal" >
         <div class="modal-content">
             <h3 id="category-name-modal-title">Category Name</h3>
             <input class="u-e9d4059c" type="text" id="category-name-input" placeholder="Category name" maxlength="50" >
@@ -412,7 +412,7 @@
     </div>
 
     <!-- Rename Channel Modal -->
-    <div class="modal" id="channel-rename-modal" style="display:none">
+    <div class="modal u-cb458930" id="channel-rename-modal" >
         <div class="modal-content">
             <h3>Rename Channel</h3>
             <input class="u-e9d4059c" type="text" id="channel-rename-input" placeholder="Channel name" maxlength="50" >
@@ -424,7 +424,7 @@
     </div>
 
     <!-- Create Poll Modal -->
-    <div class="modal" id="create-poll-modal" style="display:none">
+    <div class="modal u-cb458930" id="create-poll-modal" >
         <div class="modal-content">
             <h3 class="poll-modal-title">Create Poll</h3>
             <input type="text" id="poll-question-input" class="poll-modal-input" placeholder="Question" maxlength="300" autocomplete="off" spellcheck="false">
@@ -433,7 +433,7 @@
             <label class="poll-multiple-label">
                 <input type="checkbox" id="poll-multiple-check"> Allow multiple choices
             </label>
-            <div id="poll-create-error" class="poll-create-error" style="display:none"></div>
+            <div id="poll-create-error" class="poll-create-error u-cb458930" ></div>
             <div class="modal-actions">
                 <button class="btn-cancel" id="cancel-create-poll">Cancel</button>
                 <button class="btn-invite" id="confirm-create-poll">Create</button>
@@ -442,42 +442,42 @@
     </div>
 
     <!-- Server Settings Modal -->
-    <div class="modal" id="server-settings-modal" style="display:none">
+    <div class="modal u-cb458930" id="server-settings-modal" >
         <div class="modal-content u-ea1e2a1d" >
             <div class="settings-section">
                 <h3 class="u-7a23ddbd" >Server Settings</h3>
                 <!-- Server Picture -->
                 <div class="settings-group u-ddd36873" id="server-settings-picture-section" >
-                    <div class="u-cdad223d" style="display:flex">
-                        <div id="server-settings-picture-preview" class="server-settings-picture u-2ebdc574" style="display:flex">
+                    <div class="u-cdad223d u-f7dbba7a" >
+                        <div id="server-settings-picture-preview" class="server-settings-picture u-2ebdc574 u-f7dbba7a" >
                             <span id="server-settings-pic-fallback">#</span>
                         </div>
                         <div>
                             <button class="btn btn-sm u-5f3f7844" id="server-picture-upload-btn" ><svg class="ui-icon" width="12" height="12"><use href="#icon-image"/></svg> Upload Picture</button>
-                            <button class="btn btn-sm u-6e78c437" id="server-picture-remove-btn" style="display:none"><svg class="ui-icon" width="12" height="12"><use href="#icon-close"/></svg> Remove Picture</button>
+                            <button class="btn btn-sm u-6e78c437 u-cb458930" id="server-picture-remove-btn" ><svg class="ui-icon" width="12" height="12"><use href="#icon-close"/></svg> Remove Picture</button>
                             <p class="u-2cf3baea" >Crop a square region. Max 420×420 px.</p>
                         </div>
                     </div>
-                    <input type="file" id="server-picture-file-input" accept="image/*" style="display:none">
+                    <input type="file" id="server-picture-file-input" accept="image/*"  class="u-cb458930">
                     <!-- Server picture crop modal (inside settings) -->
-                    <div class="u-56f43562" id="server-picture-crop-container" style="display:none">
+                    <div class="u-56f43562 u-cb458930" id="server-picture-crop-container" >
                         <div class="profile-crop-frame" id="server-picture-crop-frame">
-                            <img id="server-picture-crop-image" style="display:none;" alt="Crop preview">
+                            <img id="server-picture-crop-image"  alt="Crop preview" class="u-cb458930">
                             <div id="server-picture-crop-overlay" class="profile-crop-dark-overlay u-e5280047" ></div>
                         </div>
                         <p class="u-9cd6ee18" id="server-picture-crop-info" >Drag or resize the square to select the area to keep. It will be resized to 420×420.</p>
-                        <div class="u-88d23e89" style="display:flex">
+                        <div class="u-88d23e89 u-f7dbba7a" >
                             <button class="btn-cancel u-e71ae94b" id="server-picture-crop-cancel" >Cancel</button>
                             <button class="btn-invite u-e71ae94b" id="server-picture-crop-confirm" >Crop & Save</button>
                         </div>
-                        <div class="u-8a77e5a3" id="server-picture-upload-progress" style="display:none">
+                        <div class="u-8a77e5a3 u-cb458930" id="server-picture-upload-progress" >
                             <div class="progress-bar u-da05748b" >
                                 <div id="server-picture-upload-progress-fill" class="progress-fill u-3036d02f" ></div>
                             </div>
                             <span class="u-62714d3f" id="server-picture-upload-progress-text" >Processing...</span>
                         </div>
-                        <div class="u-e7a408cb" id="server-picture-upload-error" style="display:none"></div>
-                        <div class="u-af659135" id="server-picture-upload-status" style="display:none"></div>
+                        <div class="u-e7a408cb u-cb458930" id="server-picture-upload-error" ></div>
+                        <div class="u-af659135 u-cb458930" id="server-picture-upload-status" ></div>
                     </div>
                 </div>
                 <div class="settings-group u-ddd36873" id="server-settings-joins-section" >
@@ -495,19 +495,19 @@
 
                 <!-- Roles & permissions (rendered by roles.js / ServerRoles) -->
                 <div class="settings-group u-abf06627" id="server-roles-section" >
-                    <div class="u-7357596b" style="display:flex">
+                    <div class="u-7357596b u-f7dbba7a" >
                         <h4 class="u-5bbed932" >Roles &amp; Permissions</h4>
-                        <button class="btn btn-sm u-ab5fb27a" id="create-role-btn" style="display:none">+ Create Role</button>
+                        <button class="btn btn-sm u-ab5fb27a u-cb458930" id="create-role-btn" >+ Create Role</button>
                     </div>
                     <p class="settings-hint u-8494ee64" >
                         Permissions are granted through roles (one role per member). <b>@everyone</b> applies to everyone without another role. A role can only affect roles ranked below it — the owner always keeps every permission.
                     </p>
                     <div id="roles-list" class="roles-list"></div>
-                    <div id="role-editor" class="role-editor" style="display:none">
+                    <div id="role-editor" class="role-editor u-cb458930" >
                         <div class="role-editor-actions u-fdf33f23" >
                             <button class="btn-invite" id="save-role-btn">Save role</button>
                             <button class="btn-cancel" id="cancel-role-btn">Cancel</button>
-                            <button class="btn-cancel u-497726e8" id="delete-role-btn" style="display:none">Delete role</button>
+                            <button class="btn-cancel u-497726e8 u-cb458930" id="delete-role-btn" >Delete role</button>
                         </div>
                         <div class="role-editor-head">
                             <input type="color" id="role-color-input" class="role-color-input" value="#99aab5" title="Role color (member list circle)">
@@ -522,11 +522,11 @@
                         </label>
                         <div id="role-perm-boxes" class="role-perm-boxes"></div>
                         <div class="role-overwrite">
-                            <div class="u-61c61b9a" style="display:flex">
+                            <div class="u-61c61b9a u-f7dbba7a" >
                                 <div class="u-96607bd3" >Channel / category overrides</div>
-                                <div class="u-f0abc1db" style="display:flex">
-                                    <button class="btn-cancel u-d04c880c" id="cancel-role-overwrite-btn" style="display:none">Cancel</button>
-                                    <button class="btn btn-sm btn-invite u-4319b23c" id="save-role-overwrite-btn" style="display:none">Save</button>
+                                <div class="u-f0abc1db u-f7dbba7a" >
+                                    <button class="btn-cancel u-d04c880c u-cb458930" id="cancel-role-overwrite-btn" >Cancel</button>
+                                    <button class="btn btn-sm btn-invite u-4319b23c u-cb458930" id="save-role-overwrite-btn" >Save</button>
                                 </div>
                             </div>
                             <select id="role-overwrite-target" class="role-ow-target"></select>
@@ -536,14 +536,14 @@
                     </div>
                 </div>
                 <!-- Ownership transfer (owner only) -->
-                <div class="settings-group u-abf06627" id="server-ownership-section" style="display:none">
+                <div class="settings-group u-abf06627 u-cb458930" id="server-ownership-section" >
                     <h4 class="u-5bbed932">Transfer Ownership</h4>
                     <p class="settings-hint u-8494ee64">
                         Hand this server to another member. They receive the invite code encrypted to their account and re-wrapped under their own password; you become a regular member with exactly the permissions your role grants.
                     </p>
                     <input type="text" id="ownership-search-input" class="ownership-search" placeholder="Search members" autocomplete="off">
                     <div id="ownership-member-list" class="ownership-member-list"></div>
-                    <div id="ownership-confirm-row" class="ownership-confirm-row" style="display:none">
+                    <div id="ownership-confirm-row" class="ownership-confirm-row u-cb458930" >
                         <span class="settings-hint u-8494ee64" id="ownership-target-name"></span>
                         <button class="btn-cancel" id="ownership-cancel-btn">Cancel</button>
                         <button class="btn-invite" id="ownership-confirm-btn">Transfer Ownership</button>
@@ -557,7 +557,7 @@
     </div>
 
     <!-- Add Friend Modal (friend code) -->
-    <div class="modal" id="add-friend-modal" style="display:none">
+    <div class="modal u-cb458930" id="add-friend-modal" >
         <div class="modal-content">
             <h3 class="u-4ea9d16b" >Add Friend</h3>
             <div class="code-input-row">
@@ -567,9 +567,9 @@
             <div class="qr-import-section">
                         <button id="friend-import-qr-btn" class="btn-import-qr"><svg class="ui-icon" width="14" height="14"><use href="#icon-upload"/></svg> Import QR Code</button>
                         <button id="friend-scan-qr-btn" class="btn-import-qr"><svg class="ui-icon" width="14" height="14"><use href="#icon-search"/></svg> Scan QR Code</button>
-                <input type="file" id="friend-qr-file-input" accept="image/*" style="display:none">
+                <input type="file" id="friend-qr-file-input" accept="image/*"  class="u-cb458930">
             </div>
-            <div class="u-cb63bb92" id="add-friend-error" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="add-friend-error" ></div>
             <div class="modal-actions">
                 <button class="btn-cancel" id="cancel-add-friend">Cancel</button>
                 <button class="btn-invite" id="confirm-add-friend">Send Friend Request</button>
@@ -578,7 +578,7 @@
     </div>
 
     <!-- Emoji Download Confirm (clicking an emoji no longer downloads instantly) -->
-    <div class="modal" id="emoji-download-modal" style="display:none">
+    <div class="modal u-cb458930" id="emoji-download-modal" >
         <div class="modal-content u-87ae40b4" >
             <h3 class="u-a805525b" >Download emoji?</h3>
             <div class="u-47763ac0" >
@@ -593,7 +593,7 @@
     </div>
 
     <!-- Friend Requests Modal -->
-    <div class="modal" id="friend-requests-modal" style="display:none">
+    <div class="modal u-cb458930" id="friend-requests-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-4ea9d16b" >Incoming Friend Requests</h3>
             <div class="u-30baa243" id="friend-requests-list" ></div>
@@ -604,7 +604,7 @@
     </div>
 
     <!-- QR Scanner Modal -->
-    <div class="modal u-6980be83" id="qr-scanner-modal" style="display:none">
+    <div class="modal u-6980be83 u-cb458930" id="qr-scanner-modal" >
         <div class="qr-scanner-content">
             <button id="qr-scanner-close" class="qr-scanner-close">&times;</button>
             <div class="qr-scanner-viewport">
@@ -619,7 +619,7 @@
     </div>
 
     <!-- Settings Modal -->
-    <div class="modal" id="settings-modal" style="display:none">
+    <div class="modal u-cb458930" id="settings-modal" >
         <div class="modal-content settings-modal-content">
             <div class="settings-tabs">
                 <button class="settings-tab active" data-tab="user-settings">User</button>
@@ -630,14 +630,14 @@
                 <button class="settings-tab" data-tab="shortcut-settings">Shortcuts</button>
                 <button class="settings-tab" data-tab="custom-css-settings">CSS</button>
                 <!-- Box app only; shown by chat.js when running in the native shell. -->
-                <button class="settings-tab" data-tab="icon-packs-settings" id="icon-settings-tab" style="display:none">Icons</button>
-                <button class="settings-tab" data-tab="connection-settings" id="connection-settings-tab" style="display:none">Connection</button>
+                <button class="settings-tab u-cb458930" data-tab="icon-packs-settings" id="icon-settings-tab" >Icons</button>
+                <button class="settings-tab u-cb458930" data-tab="connection-settings" id="connection-settings-tab" >Connection</button>
             </div>
 
             <!-- Connection: shown in the box AND in a plain browser. Without it
                  a cached web app whose server is gone has no way to point at a
                  new one. -->
-            <div class="settings-panel" id="connection-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="connection-settings" >
                 <div class="settings-group">
                     <h4>Server</h4>
                     <p class="settings-hint">This app talks to your own E2E Chat server. Any host and port work — <code>3443</code> is only the default.</p>
@@ -674,7 +674,7 @@
                         <span class="toggle-label u-9d3f8575" >Block incoming friend requests</span>
                     </label>
                     <p class="settings-hint">When enabled, other users cannot send you friend requests.</p>
-                    <div class="u-4196f9d7" style="display:flex">
+                    <div class="u-4196f9d7 u-f7dbba7a" >
                         <label class="settings-row-label" for="auto-lock-minutes">Auto-lock after (idle minutes, 0 = off):</label>
                         <input type="number" id="auto-lock-minutes" min="0" max="1440" step="1" class="settings-field settings-field-narrow" />
                     </div>
@@ -707,7 +707,7 @@
             </div>
 
             <!-- Display Settings -->
-            <div class="settings-panel" id="display-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="display-settings" >
                 <div class="settings-group">
                     <h4>Display Settings</h4>
                     <p class="settings-hint">Customize how messages and media appear in the chat.</p>
@@ -754,16 +754,16 @@
                     <h4>App Background</h4>
                     <p class="settings-hint">Put a photo, a GIF or a video behind the whole app. It is stored only on this device, so each device can have its own. Use the sliders to tune how the picture looks behind each section — they apply to an animation the same way.</p>
                     <div class="app-bg-row">
-                        <input type="file" id="app-bg-file" accept="image/*" style="display:none">
-                        <input type="file" id="app-bg-anim-file" accept="image/gif,image/webp,image/apng,video/mp4,video/webm,video/*" style="display:none">
+                        <input type="file" id="app-bg-file" accept="image/*"  class="u-cb458930">
+                        <input type="file" id="app-bg-anim-file" accept="image/gif,image/webp,image/apng,video/mp4,video/webm,video/*"  class="u-cb458930">
                         <button class="btn btn-primary" id="app-bg-upload-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-image"/></svg> Choose Image</button>
                         <button class="btn btn-primary" id="app-bg-anim-upload-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-image"/></svg> Choose Animation</button>
-                        <button class="btn btn-secondary" id="app-bg-edit-btn" style="display:none"><svg class="ui-icon" width="14" height="14"><use href="#icon-edit"/></svg> Edit</button>
-                        <button class="btn btn-danger" id="app-bg-remove-btn" style="display:none">Remove</button>
-                        <div class="app-bg-thumb" id="app-bg-thumb" style="display:none"></div>
+                        <button class="btn btn-secondary u-cb458930" id="app-bg-edit-btn" ><svg class="ui-icon" width="14" height="14"><use href="#icon-edit"/></svg> Edit</button>
+                        <button class="btn btn-danger u-cb458930" id="app-bg-remove-btn" >Remove</button>
+                        <div class="app-bg-thumb u-cb458930" id="app-bg-thumb" ></div>
                     </div>
                     <p class="settings-hint u-834911af" id="app-bg-anim-status" ></p>
-                    <div id="app-bg-controls" style="display:none">
+                    <div id="app-bg-controls"  class="u-cb458930">
                         <div class="app-bg-ctrl-row">
                             <label class="app-bg-ctrl-label" for="app-bg-pos">Position</label>
                             <select id="app-bg-pos" class="settings-select u-132d318f" >
@@ -780,7 +780,7 @@
                             <label class="app-bg-ctrl-label" for="app-bg-zoom">Zoom <span id="app-bg-zoom-val">100%</span></label>
                             <input type="range" id="app-bg-zoom" min="100" max="300" step="10" value="100" class="app-bg-zoom">
                         </div>
-                        <div class="app-bg-ctrl-row" id="app-bg-anim-speed-row" style="display:none">
+                        <div class="app-bg-ctrl-row u-cb458930" id="app-bg-anim-speed-row" >
                             <label class="app-bg-ctrl-label" for="app-bg-speed">Animation speed <span id="app-bg-speed-val">1×</span></label>
                             <input type="range" id="app-bg-speed" min="0.25" max="3" step="0.05" value="1" class="app-bg-zoom">
                             <span class="settings-hint u-9e04028d" id="app-bg-speed-hint" ></span>
@@ -889,7 +889,7 @@
             </div>
 
             <!-- Notification Settings -->
-            <div class="settings-panel" id="notification-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="notification-settings" >
                 <div class="settings-group">
                     <h4>Notification Privacy</h4>
                     <p class="settings-hint u-eed0f8fb" id="notif-privacy-line" >Always on for every notification, on every device.</p>
@@ -902,24 +902,24 @@
                 </div>
                 <div class="settings-group">
                     <div class="notif-sound-controls">
-                        <input type="file" id="notif-sound-input" accept="audio/*" style="display:none">
+                        <input type="file" id="notif-sound-input" accept="audio/*"  class="u-cb458930">
                         <button class="btn btn-primary" id="notif-sound-upload-btn">Choose Audio File</button>
                         <button class="btn btn-secondary" id="notif-sound-test-btn">Test Sound</button>
-                        <button class="btn btn-danger" id="notif-sound-stop-btn" style="display:none">Stop</button>
+                        <button class="btn btn-danger u-cb458930" id="notif-sound-stop-btn" >Stop</button>
                         <button class="btn btn-secondary" id="notif-sound-record-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-mic"/></svg> Record</button>
                         <button class="btn btn-danger" id="notif-sound-reset-btn">Reset to Default</button>
                     </div>
-                    <div class="u-10c34ff3" id="notif-sound-recording" style="display:none">
-                        <span class="u-a60f809e" id="notif-record-indicator" style="display:inline-block"></span>
+                    <div class="u-10c34ff3 u-cb458930" id="notif-sound-recording" >
+                        <span class="u-a60f809e u-6a19fc17" id="notif-record-indicator" ></span>
                         Recording... <span id="notif-record-timer">0:00</span>
                         <button class="btn btn-secondary u-4ba40a15" id="notif-record-stop-btn" >Stop</button>
                         <button class="btn-cancel u-dd2196f8" id="notif-record-cancel-btn" >Cancel</button>
                     </div>
-                    <p class="notif-sound-file-name u-8a77e5a3" id="notif-sound-file-name" style="display:none"></p>
+                    <p class="notif-sound-file-name u-8a77e5a3 u-cb458930" id="notif-sound-file-name" ></p>
                     <p class="notif-sound-status u-cb5a88fc" id="notif-sound-status" ></p>
-                    <div class="u-c275bbe4" id="notif-trim" style="display:none">
+                    <div class="u-c275bbe4 u-cb458930" id="notif-trim" >
                         <div class="u-63312162" >This audio is <span id="notif-trim-total">0:00</span> — pick the part to keep (1s–30s):</div>
-                        <canvas class="u-451a797a" id="notif-trim-waveform" width="560" height="80" style="display:block" title="Click to jump the start time there"></canvas>
+                        <canvas class="u-451a797a u-fa9aeccc" id="notif-trim-waveform" width="560" height="80"  title="Click to jump the start time there"></canvas>
                         <div class="u-b17b0beb" >Click the waveform to set the start time.</div>
                         <div class="u-b1ecc496" >
                             <label class="u-d59a4f23" for="notif-trim-start" >Start</label>
@@ -931,18 +931,18 @@
                             <input class="u-cad980f4" type="range" id="notif-trim-len" min="1" max="30" step="1" value="10" >
                             <div class="u-9b4e79d3"  id="notif-trim-len-label">10s</div>
                         </div>
-                        <div class="u-6ea24883" style="display:flex">
+                        <div class="u-6ea24883 u-f7dbba7a" >
                             <button class="btn btn-secondary" id="notif-trim-preview-btn"><svg class="ui-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg> Preview</button>
                             <button class="btn btn-primary" id="notif-trim-save-btn">Save This Part</button>
                             <button class="btn btn-secondary" id="notif-trim-cancel-btn">Cancel</button>
                         </div>
                     </div>
-                    <div class="notif-volume-row u-07b0440b" style="display:flex">
+                    <div class="notif-volume-row u-07b0440b u-f7dbba7a" >
                         <label for="notif-volume-slider">Volume:</label>
                         <input type="range" id="notif-volume-slider" min="0" max="100" value="50" class="notif-volume-slider">
                         <span id="notif-volume-label">50%</span>
                     </div>
-                    <canvas class="notif-visualizer u-1ae38463" id="notif-visualizer" width="280" height="50" style="display:none"></canvas>
+                    <canvas class="notif-visualizer u-1ae38463 u-cb458930" id="notif-visualizer" width="280" height="50" ></canvas>
                     <label class="settings-toggle u-d2c171b1" >
                         <input type="checkbox" id="notif-background-only">
                         <span class="toggle-slider"></span>
@@ -1004,7 +1004,7 @@
             </div>
 
             <!-- Security Settings -->
-            <div class="settings-panel" id="security-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="security-settings" >
                 <div class="settings-group">
                     <h4>Session</h4>
                     <p class="settings-hint">Your session expires in: <strong id="session-countdown">...</strong></p>
@@ -1046,22 +1046,22 @@
                         <label class="settings-checkbox-label"><input type="checkbox" id="hb_refresh_stickers"> <span>Refresh custom stickers</span></label>
                         <label class="settings-checkbox-label"><input type="checkbox" id="hb_refresh_messages"> <span>Update message display styles</span></label>
                     </div>
-                    <div class="u-56f43562" id="reauth-section" style="display:none">
-                        <div class="u-250fc4eb" style="display:flex">
+                    <div class="u-56f43562 u-cb458930" id="reauth-section" >
+                        <div class="u-250fc4eb u-f7dbba7a" >
                             <div class="auth-input-row u-301af42c" >
                                 <input type="password" id="reauth-password" placeholder="Enter your password" class="modal-input auth-code-input" />
                                 <button type="button" class="toggle-visibility-btn" id="toggle-reauth-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
                             </div>
                             <button class="btn-reauth-confirm u-810fdb7a" id="reauth-confirm-btn" >Confirm</button>
                         </div>
-                        <p id="reauth-error" class="error-text u-8a77e5a3" style="display:none"></p>
+                        <p id="reauth-error" class="error-text u-8a77e5a3 u-cb458930" ></p>
                     </div>
                 </div>
                 <div class="settings-group">
                     <h4>Change Password</h4>
                     <p class="settings-hint">Change the password you use to sign in. Your identity, messages, and data are unaffected — the password just unlocks the same keys. All other devices are signed out immediately and will need the new password to sign in again; this device stays signed in.</p>
                     <button class="btn-reauth u-b1ecc496" id="change-pw-btn" >Change Password</button>
-                    <div class="u-d2c171b1" id="password-change-section" style="display:none">
+                    <div class="u-d2c171b1 u-cb458930" id="password-change-section" >
                         <div class="auth-input-row u-e4ad4a16" >
                             <input type="password" id="change-pw-current" placeholder="Current password" class="modal-input auth-code-input u-7623f055" autocomplete="current-password"  />
                             <button type="button" class="toggle-visibility-btn" id="toggle-change-pw-current" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
@@ -1082,20 +1082,20 @@
                     <h4>Two-Factor Authentication (2FA)</h4>
                     <p class="settings-hint">Protect your account with a one-time code from an authenticator app (Google Authenticator, Authy, 1Password, &hellip;). You&rsquo;ll need it at every login, or one of your 8 one-time recovery codes.</p>
                     <p class="settings-hint u-0b87e9e0" id="twofa-status-line" >Checking&hellip;</p>
-                    <div class="u-fe4c02ee" style="display:flex">
+                    <div class="u-fe4c02ee u-f7dbba7a" >
                         <button class="btn-reauth" id="enable-2fa-btn">Enable 2FA</button>
-                        <button class="btn-delete-account u-616d1209" id="disable-2fa-btn" style="display:none">Disable 2FA</button>
+                        <button class="btn-delete-account u-616d1209 u-cb458930" id="disable-2fa-btn" >Disable 2FA</button>
                     </div>
                 </div>
                 <div class="settings-group">
                     <h4>Kill Switch</h4>
                     <p class="settings-hint">Set a second password. If anyone enters it instead of your real password at the login page, your account is deleted on the spot — with all its data. If you have 2FA enabled, the 2FA code is required too, and the login just looks like a failed attempt. Off by default.</p>
                     <p class="settings-hint u-0b87e9e0" id="kill-switch-status-line" >Checking&hellip;</p>
-                    <div class="u-fe4c02ee" style="display:flex">
+                    <div class="u-fe4c02ee u-f7dbba7a" >
                         <button class="btn-reauth" id="kill-switch-set-btn">Set Kill Switch</button>
-                        <button class="btn-delete-account u-616d1209" id="kill-switch-remove-btn" style="display:none">Remove Kill Switch</button>
+                        <button class="btn-delete-account u-616d1209 u-cb458930" id="kill-switch-remove-btn" >Remove Kill Switch</button>
                     </div>
-                    <div class="u-d2c171b1" id="kill-switch-set-section" style="display:none">
+                    <div class="u-d2c171b1 u-cb458930" id="kill-switch-set-section" >
                         <div class="auth-input-row u-e4ad4a16" >
                             <input type="password" id="kill-switch-pw" placeholder="Kill switch password (min 8 characters)" class="modal-input auth-code-input u-7623f055"  autocomplete="new-password" />
                             <button type="button" class="toggle-visibility-btn" id="toggle-kill-switch-pw" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
@@ -1115,7 +1115,7 @@
                 <div class="settings-group">
                     <h4>Self-Destruct</h4>
                     <p class="settings-hint">Auto-delete your account after a period of inactivity. Off by default. If enabled and you don't sign in within the chosen period, your account and all data will be permanently deleted.</p>
-                    <div class="u-378b0e45" style="display:flex">
+                    <div class="u-378b0e45 u-f7dbba7a" >
                         <label class="u-b129f2fc" >Auto-delete after:</label>
                         <select id="self-destruct-days" class="settings-select u-f836a58a" >
                             <option value="0">Off</option>
@@ -1127,12 +1127,12 @@
                         </select>
                         <button class="btn-reauth-confirm u-ef407bde" id="self-destruct-save-btn" >Save</button>
                     </div>
-                    <div class="u-d2c171b1" id="self-destruct-password-section" style="display:none">
+                    <div class="u-d2c171b1 u-cb458930" id="self-destruct-password-section" >
                         <div class="auth-input-row u-e4ad4a16" >
                             <input type="password" id="self-destruct-password" placeholder="Enter your password to confirm" class="modal-input auth-code-input u-7623f055"  autocomplete="current-password" />
                             <button type="button" class="toggle-visibility-btn" id="toggle-self-destruct-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
                         </div>
-                        <div class="u-23e32a93" style="display:flex">
+                        <div class="u-23e32a93 u-f7dbba7a" >
                             <button class="btn-reauth-confirm u-ef407bde" id="self-destruct-confirm-btn" >Confirm</button>
                             <button class="btn-delete-account u-a7affba7" id="self-destruct-cancel-btn" >Cancel</button>
                         </div>
@@ -1159,18 +1159,18 @@
                     <h4><svg class="ui-icon" width="16" height="16"><use href="#icon-shield"/></svg> Restore from Server Backup</h4>
                     <p class="settings-hint">Lost your device or cleared browser data? Enter your account password to restore all encryption keys (identity, server keys, media caches, friend code) from the server backup. This only works if you have a key backup saved (created automatically at login/registration).</p>
                     <p class="settings-hint u-83f4c875" id="backup-status-line" >Checking backup status…</p>
-                    <div class="u-bb2cfc09" id="backup-age-warning" style="display:none"></div>
-                    <div class="u-2b7515d8" style="display:flex">
+                    <div class="u-bb2cfc09 u-cb458930" id="backup-age-warning" ></div>
+                    <div class="u-2b7515d8 u-f7dbba7a" >
                         <button class="btn-reauth" id="save-backup-now-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-download"/></svg> Save Backup Now</button>
                         <button class="btn-reauth" id="restore-backup-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-refresh"/></svg> Restore Keys from Backup</button>
                     </div>
                     <p class="u-e6558dda" id="save-backup-status" ></p>
-                    <div class="u-d2c171b1" id="restore-backup-section" style="display:none">
+                    <div class="u-d2c171b1 u-cb458930" id="restore-backup-section" >
                         <div class="auth-input-row u-e4ad4a16" >
                             <input type="password" id="restore-backup-password" placeholder="Enter your password" class="modal-input auth-code-input u-7623f055"  autocomplete="current-password" />
                             <button type="button" class="toggle-visibility-btn" id="toggle-restore-backup-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
                         </div>
-                        <div class="u-33fcd4c3" style="display:flex">
+                        <div class="u-33fcd4c3 u-f7dbba7a" >
                             <button class="btn-reauth-confirm u-e78c7fe9" id="restore-backup-confirm-btn" ><svg class="ui-icon" width="14" height="14"><use href="#icon-refresh"/></svg> Restore</button>
                             <button class="btn-reauth u-e78c7fe9" id="restore-backup-cancel-btn" >Cancel</button>
                         </div>
@@ -1181,7 +1181,7 @@
                     <h4>Danger Zone</h4>
                     <p class="settings-hint">Permanently delete your account and all associated data. This cannot be undone.</p>
                     <button class="btn-delete-account" id="delete-account-btn">Delete Account</button>
-                    <div class="u-d2c171b1" id="delete-account-section" style="display:none">
+                    <div class="u-d2c171b1 u-cb458930" id="delete-account-section" >
                         <div class="auth-input-row u-e4ad4a16" >
                             <input type="password" id="delete-account-password" placeholder="Enter your password to confirm deletion" class="modal-input auth-code-input u-7623f055"  autocomplete="current-password" />
                             <button type="button" class="toggle-visibility-btn" id="toggle-delete-account-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
@@ -1197,26 +1197,26 @@
             <!-- Voice Settings -->
 
             <!-- Custom icons (box app only; chat.js reveals the tab in the native shell) -->
-            <div class="settings-panel" id="icon-packs-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="icon-packs-settings" >
                 <div class="settings-group">
                     <h3 class="u-90a6f8ec" >Custom icons</h3>
                     <div id="icon-settings-container"></div>
                 </div>
             </div>
 
-            <div class="settings-panel" id="custom-css-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="custom-css-settings" >
                 <div class="settings-group">
                     <h3 class="u-90a6f8ec" >Custom CSS</h3>
                     <p class="u-a3ede179" >Choose from the app default or 2 encrypted custom CSS slots. Custom CSS is stored encrypted on the server.</p>
                     <div id="custom-css-editor-container"></div>
                 </div>
             </div>
-            <div class="settings-panel" id="shortcut-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="shortcut-settings" >
                 <div class="settings-group">
                     <div id="shortcut-settings-container"></div>
                 </div>
             </div>
-            <div class="settings-panel" id="voice-settings" style="display:none">
+            <div class="settings-panel u-cb458930" id="voice-settings" >
                 <div class="settings-group">
                     <h4>Voice &amp; Video</h4>
                     <p class="settings-hint">These apply to voice channels and DM calls.</p>
@@ -1277,11 +1277,11 @@
                         <span class="toggle-slider"></span>
                         <span class="toggle-label u-9d3f8575" >Local captions of everyone in the call</span>
                     </label>
-                    <div class="u-a7584b80" style="display:flex">
+                    <div class="u-a7584b80 u-f7dbba7a" >
                         <span class="u-9d3f8575" >Spoken language</span>
                         <select id="captions-language" class="settings-field u-a828909e" ></select>
                     </div>
-                    <div class="u-a7584b80" style="display:flex">
+                    <div class="u-a7584b80 u-f7dbba7a" >
                         <span class="u-9d3f8575" >Speech model</span>
                         <select id="captions-model" class="settings-field u-55585d51" >
                             <option value="tiny">whisper-tiny — fastest (~44 MB)</option>
@@ -1301,11 +1301,11 @@
                     </label>
                     <p class="settings-hint">Off by default (CPU). On, the speech model runs on the graphics card, which decodes a window several times faster on a machine that has one — turn it on if captions lag behind the call — and measure it instead of assuming, with the benchmark below. It changes speed, not accuracy: a wrong word came from the model itself. If the GPU cannot take it (no WebGPU in this webview, no driver, an out-of-memory card) the page falls back to the CPU and the status line says which engine is actually running. Captions carry no new exposure either way — the model is still the one bundled in the app, run on this device.</p>
                     <p class="settings-hint" id="captions-gpu-hint"></p>
-                    <div class="u-e7a5c1dd" style="display:flex">
+                    <div class="u-e7a5c1dd u-f7dbba7a" >
                         <button class="btn btn-secondary" id="captions-bench-btn">Benchmark this machine</button>
                         <span class="u-2d30a691" id="captions-bench-status" ></span>
                     </div>
-                    <pre class="settings-hint u-387138cf" id="captions-bench-result" style="display:none"></pre>
+                    <pre class="settings-hint u-387138cf u-cb458930" id="captions-bench-result" ></pre>
                     <p class="settings-hint" id="captions-status"></p>
                     <p class="settings-hint">Captions are transcribed <b>on this device</b> by a speech model bundled in the app — no speech service, no network, nothing decrypted ever leaves the machine. Each participant is transcribed from the audio this device already decrypts to play it, so every line says who said it; captions are never sent to the other people in the call, never written to disk, and never put in notifications or logs.</p>
                 </div>
@@ -1320,16 +1320,16 @@
                 </div>
                 <div class="settings-group">
                     <h4>Hear Yourself (Test Mic)</h4>
-                    <div class="u-fcdb2ff4" style="display:flex">
+                    <div class="u-fcdb2ff4 u-f7dbba7a" >
                         <button type="button" id="voice-hear-self-btn" class="btn btn-primary u-651945a0" ><svg class="ui-icon" width="14" height="14"><use href="#icon-mic"/></svg> Start Test</button>
                         <span class="u-ead6fb9c" id="voice-hear-self-status" ></span>
                     </div>
-                    <div class="u-af28797f" id="voice-hear-self-meter-wrap" style="display:none">
-                        <div class="u-d37408dd" style="display:flex">
+                    <div class="u-af28797f u-cb458930" id="voice-hear-self-meter-wrap" >
+                        <div class="u-d37408dd u-f7dbba7a" >
                             <span class="u-1c6bb4b3" >Volume</span>
                             <div class="u-1c671c8f" >
                                 <div class="u-f8749616" id="voice-hear-self-meter" ></div>
-                                <div class="u-8aba21a3" style="display:flex" id="voice-hear-self-db"></div>
+                                <div class="u-8aba21a3 u-f7dbba7a"  id="voice-hear-self-db"></div>
                             </div>
                         </div>
                         <div class="u-7491483f" >Noise suppression: <strong id="voice-hear-self-ns-mode"></strong> &middot; Mic gain: <strong id="voice-hear-self-gain"></strong></div>
@@ -1369,7 +1369,7 @@
                         <option value="high">High (24 kHz)</option>
                         <option value="ultra">Ultra (48 kHz)</option>
                     </select>
-                    <p class="settings-hint u-1612a38c" >⚠ Receive quality only affects mesh P2P calls (the default). If you switch audio to server relay, you get whatever the sender sends.</p>
+                    <p class="settings-hint u-1612a38c" ><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-warning"/></svg> Receive quality only affects mesh P2P calls (the default). If you switch audio to server relay, you get whatever the sender sends.</p>
                     <label class="settings-field-label">Screen share audio quality (relay):</label>
                     <select id="voice-send-screen-audio-quality" class="settings-field">
                         <option value="low">Low (8 kHz, ~16 kbps)</option>
@@ -1385,7 +1385,7 @@
                         <option value="high">High (24 kHz)</option>
                         <option value="ultra">Ultra (48 kHz)</option>
                     </select>
-                    <p class="settings-hint u-1612a38c" >⚠ Receive screen audio quality only affects mesh P2P calls (the default). If you switch screen audio to server relay, you get whatever the sender sends.</p>
+                    <p class="settings-hint u-1612a38c" ><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-warning"/></svg> Receive screen audio quality only affects mesh P2P calls (the default). If you switch screen audio to server relay, you get whatever the sender sends.</p>
                 </div>
 <div class="settings-group">
                     <h4>Haptics</h4>
@@ -1499,7 +1499,7 @@
                         <option value="1440">1440p</option>
                         <option value="2160">2160p (4K)</option>
                     </select>
-                    <p class="settings-hint u-1612a38c" >⚠ Receive resolutions only affect mesh P2P mode (the default). If you switch a feed to server relay, you receive at whatever the sender sends.</p>
+                    <p class="settings-hint u-1612a38c" ><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-warning"/></svg> Receive resolutions only affect mesh P2P mode (the default). If you switch a feed to server relay, you receive at whatever the sender sends.</p>
                     <label class="settings-field-label">Send — frame rate (camera, screen share &amp; relay):</label>
                     <select id="voice-relay-video-fps" class="settings-field">
                         <option value="5">5 FPS</option>
@@ -1541,10 +1541,10 @@
                 <div class="settings-group">
                     <h4>Advanced — Call Diagnostics</h4>
                     <p class="settings-hint">Live <code>getStats</code> for every peer in the current call/voice channel: frames encoded/decoded, packet loss, and whether the E2EE media transform is attached to each sender/receiver. A black feed usually shows <strong>0 frames decoded</strong> on the receiving side or a missing <strong>E2EE</strong> badge.</p>
-                    <div class="u-191132de" style="display:flex">
+                    <div class="u-191132de u-f7dbba7a" >
                         <button type="button" id="voice-diag-refresh" class="btn btn-secondary">Refresh now</button>
                         <button type="button" id="voice-diag-heal" class="btn btn-secondary u-566ccd38" >Rejoin &amp; heal</button>
-                        <label class="u-6af5509a" style="display:flex">
+                        <label class="u-6af5509a u-f7dbba7a" >
                             <input type="checkbox" id="voice-diag-auto" checked>
                             Auto-refresh (every 2.5s)
                         </label>
@@ -1558,24 +1558,24 @@
                     <h4>Ringtone</h4>
                     <p class="settings-hint">Choose the sound played when someone calls you. It loops until you answer. Ringtones are capped at 30 seconds — longer files let you pick the 1–30s part to keep. Encrypted end-to-end like your notification sound, so it syncs across your devices.</p>
                     <div class="notif-sound-controls">
-                        <input type="file" id="ringtone-input" accept="audio/*" style="display:none">
+                        <input type="file" id="ringtone-input" accept="audio/*"  class="u-cb458930">
                         <button class="btn btn-primary" id="ringtone-upload-btn">Choose Audio File</button>
                         <button class="btn btn-secondary" id="ringtone-test-btn">Test Ringtone</button>
-                        <button class="btn btn-danger" id="ringtone-stop-btn" style="display:none">Stop</button>
+                        <button class="btn btn-danger u-cb458930" id="ringtone-stop-btn" >Stop</button>
                         <button class="btn btn-secondary" id="ringtone-record-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-mic"/></svg> Record</button>
                         <button class="btn btn-danger" id="ringtone-reset-btn">Reset to Default</button>
                     </div>
-                    <div class="u-10c34ff3" id="ringtone-recording" style="display:none">
-                        <span class="u-a60f809e" id="ringtone-record-indicator" style="display:inline-block"></span>
+                    <div class="u-10c34ff3 u-cb458930" id="ringtone-recording" >
+                        <span class="u-a60f809e u-6a19fc17" id="ringtone-record-indicator" ></span>
                         Recording... <span id="ringtone-record-timer">0:00</span>
                         <button class="btn btn-secondary u-4ba40a15" id="ringtone-record-stop-btn" >Stop</button>
                         <button class="btn-cancel u-dd2196f8" id="ringtone-record-cancel-btn" >Cancel</button>
                     </div>
-                    <p class="notif-sound-file-name u-8a77e5a3" id="ringtone-file-name" style="display:none"></p>
+                    <p class="notif-sound-file-name u-8a77e5a3 u-cb458930" id="ringtone-file-name" ></p>
                     <p class="notif-sound-status u-cb5a88fc" id="ringtone-status" ></p>
-                    <div class="u-c275bbe4" id="ringtone-trim" style="display:none">
+                    <div class="u-c275bbe4 u-cb458930" id="ringtone-trim" >
                         <div class="u-63312162" >This audio is <span id="ringtone-trim-total">0:00</span> — pick the part to keep (1s–30s):</div>
-                        <canvas class="u-451a797a" id="ringtone-trim-waveform" width="560" height="80" style="display:block" title="Click to jump the start time there"></canvas>
+                        <canvas class="u-451a797a u-fa9aeccc" id="ringtone-trim-waveform" width="560" height="80"  title="Click to jump the start time there"></canvas>
                         <div class="u-b17b0beb" >Click the waveform to set the start time.</div>
                         <div class="u-b1ecc496" >
                             <label class="u-d59a4f23" for="ringtone-trim-start" >Start</label>
@@ -1587,18 +1587,18 @@
                             <input class="u-cad980f4" type="range" id="ringtone-trim-len" min="1" max="30" step="1" value="10" >
                             <div class="u-9b4e79d3"  id="ringtone-trim-len-label">10s</div>
                         </div>
-                        <div class="u-6ea24883" style="display:flex">
+                        <div class="u-6ea24883 u-f7dbba7a" >
                             <button class="btn btn-secondary" id="ringtone-trim-preview-btn"><svg class="ui-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg> Preview</button>
                             <button class="btn btn-primary" id="ringtone-trim-save-btn">Save This Part</button>
                             <button class="btn btn-secondary" id="ringtone-trim-cancel-btn">Cancel</button>
                         </div>
                     </div>
-                    <div class="notif-volume-row u-07b0440b" style="display:flex">
+                    <div class="notif-volume-row u-07b0440b u-f7dbba7a" >
                         <label for="ringtone-volume-slider">Volume:</label>
                         <input type="range" id="ringtone-volume-slider" min="0" max="100" value="60" class="notif-volume-slider">
                         <span id="ringtone-volume-label">60%</span>
                     </div>
-                    <canvas class="notif-visualizer u-1ae38463" id="ringtone-visualizer" width="280" height="50" style="display:none"></canvas>
+                    <canvas class="notif-visualizer u-1ae38463 u-cb458930" id="ringtone-visualizer" width="280" height="50" ></canvas>
                 </div>
             </div>
 
@@ -1609,7 +1609,7 @@
     </div>
 
     <!-- File Vault Modal -->
-    <div class="modal" id="vault-modal" style="display:none">
+    <div class="modal u-cb458930" id="vault-modal" >
         <div class="modal-content u-765d57b5" >
             <h3><svg class="ui-icon" width="16" height="16"><use href="#icon-lock"/></svg> File Vault</h3>
             <p class="settings-hint u-da12f285" >Your personal encrypted file vault. Files are encrypted client-side and stored on the server.</p>
@@ -1617,11 +1617,11 @@
                 <div class="vault-quota-bar"><div class="vault-quota-fill" id="vault-quota-fill"></div></div>
                 <span class="vault-quota-text" id="vault-quota-text"></span>
             </div>
-            <div class="u-0f88b512" style="display:flex">
+            <div class="u-0f88b512 u-f7dbba7a" >
                 <button class="btn btn-primary" id="vault-upload-btn"><svg class="ui-icon" width="16" height="16"><use href="#icon-upload"/></svg> Upload File</button>
-                <input type="file" id="vault-file-input" style="display:none" multiple>
+                <input type="file" id="vault-file-input"  multiple class="u-cb458930">
             </div>
-            <div class="u-fdf33f23" id="vault-upload-progress" style="display:none">
+            <div class="u-fdf33f23 u-cb458930" id="vault-upload-progress" >
                 <div class="u-bf992ad0"  id="vault-upload-status">Encrypting...</div>
                 <div class="u-40acbb68" >
                     <div class="u-7fbcae15" id="vault-upload-bar" ></div>
@@ -1636,7 +1636,7 @@
     </div>
 
     <!-- Vault Send Picker Modal -->
-    <div class="modal" id="vault-send-modal" style="display:none">
+    <div class="modal u-cb458930" id="vault-send-modal" >
         <div class="modal-content u-4294bfa9" >
             <h3><svg class="ui-icon" width="16" height="16"><use href="#icon-lock"/></svg> Send from Vault</h3>
             <p class="settings-hint u-da12f285" >Select a file from your encrypted vault to send in this conversation.</p>
@@ -1649,7 +1649,7 @@
     </div>
 
     <!-- File Upload Modal -->
-    <div class="modal" id="upload-modal" style="display:none">
+    <div class="modal u-cb458930" id="upload-modal" >
         <div class="modal-content u-620baece" >
             <div class="modal-drop-overlay" id="modal-drop-overlay">
                 <div class="modal-drop-icon"><svg class="ui-icon" width="48" height="48"><use href="#icon-folder"/></svg></div>
@@ -1658,14 +1658,14 @@
             <h3 class="u-4ea9d16b" >Upload File</h3>
             <div id="upload-file-info" class="upload-file-info"></div>
             <div id="upload-preview" class="upload-preview"></div>
-            <div class="u-d60550f6" id="upload-progress-container" style="display:none">
+            <div class="u-d60550f6 u-cb458930" id="upload-progress-container" >
                 <div class="progress-bar-container">
                     <div class="progress-bar-fill" id="upload-progress-fill"></div>
                 </div>
                 <div id="upload-progress-text" class="progress-text">0%</div>
             </div>
-            <div class="u-cb63bb92" id="upload-error" style="display:none"></div>
-            <div id="upload-quick-actions" class="upload-quick-actions" style="display:none">
+            <div class="u-cb63bb92 u-cb458930" id="upload-error" ></div>
+            <div id="upload-quick-actions" class="upload-quick-actions u-cb458930" >
                 <button class="upload-action-btn" id="upload-btn-edit" title="Edit"><svg class="ui-icon" width="14" height="14"><use href="#icon-edit"/></svg></button>
                 <button class="upload-action-btn" id="upload-btn-mirror" title="Mirror"><svg class="ui-icon" width="14" height="14"><use href="#icon-mirror"/></svg></button>
                 <button class="upload-action-btn" id="upload-btn-rotate-left" title="Rotate Left"><svg class="ui-icon" width="14" height="14"><use href="#icon-flip"/></svg></button>
@@ -1673,17 +1673,17 @@
             </div>
             <div class="modal-actions u-aed3b51d" >
                 <button class="btn-cancel u-6c4e7058" id="add-more-files" >+ Add Files</button>
-                <div class="u-33fcd4c3" style="display:flex">
+                <div class="u-33fcd4c3 u-f7dbba7a" >
                     <button class="btn-cancel" id="cancel-upload">Cancel</button>
                     <button class="btn-invite" id="confirm-upload">Upload</button>
                 </div>
             </div>
-            <input type="file" id="add-more-file-input" style="display:none" multiple>
+            <input type="file" id="add-more-file-input"  multiple class="u-cb458930">
         </div>
     </div>
 
     <!-- Photo Edit Modal -->
-    <div class="modal u-a93646fb" id="photo-edit-modal" style="display:none">
+    <div class="modal u-a93646fb u-cb458930" id="photo-edit-modal" >
         <div class="photo-edit-container">
             <div class="photo-edit-header">
                 <span class="photo-edit-title">Edit Photo</span>
@@ -1706,7 +1706,7 @@
             </div>
             <div class="photo-edit-canvas-wrap" id="photo-edit-wrap">
                 <canvas id="photo-edit-canvas"></canvas>
-                <div id="photo-crop-overlay" class="photo-crop-overlay" style="display:none">
+                <div id="photo-crop-overlay" class="photo-crop-overlay u-cb458930" >
                     <div id="photo-crop-box" class="photo-crop-box">
                         <div id="photo-crop-handle-tl" class="photo-crop-handle photo-crop-handle-tl"></div>
                         <div id="photo-crop-handle-tr" class="photo-crop-handle photo-crop-handle-tr"></div>
@@ -1719,15 +1719,15 @@
                 <label class="photo-bs-label">Size: <input type="range" id="photo-brush-size" min="2" max="80" value="8"> <span id="photo-brush-size-val">8</span></label>
                 <label class="photo-bs-label">Color: <input type="color" id="photo-brush-color" value="#ff0000"></label>
             </div>
-            <div id="photo-crop-settings" class="photo-brush-settings" style="display:none">
+            <div id="photo-crop-settings" class="photo-brush-settings u-cb458930" >
                 <label class="photo-bs-label">Width: <input type="number" id="photo-crop-w" min="10" value="100"> px</label>
                 <label class="photo-bs-label">Height: <input type="number" id="photo-crop-h" min="10" value="100"> px</label>
-                <div class="u-c71ea9d0" style="display:flex">
+                <div class="u-c71ea9d0 u-f7dbba7a" >
                     <button class="btn-cancel u-6cb285c6" id="photo-crop-cancel" >Cancel Crop</button>
                     <button class="btn-invite u-6cb285c6" id="photo-crop-confirm" >Apply Crop</button>
                 </div>
             </div>
-            <div class="photo-edit-draw-actions" id="photo-draw-actions" style="display:none">
+            <div class="photo-edit-draw-actions u-cb458930" id="photo-draw-actions" >
                 <button class="btn-cancel" id="photo-draw-cancel">Discard Drawing</button>
                 <button class="btn-invite" id="photo-draw-confirm">Confirm Drawing</button>
             </div>
@@ -1735,7 +1735,7 @@
     </div>
 
     <!-- Video Edit Modal -->
-    <div class="modal u-a93646fb" id="video-edit-modal" style="display:none">
+    <div class="modal u-a93646fb u-cb458930" id="video-edit-modal" >
         <div class="video-edit-container">
             <div class="video-edit-header">
                 <span class="video-edit-title">Edit Video</span>
@@ -1755,11 +1755,11 @@
                     <button class="btn-invite" id="video-edit-confirm">Confirm</button>
                 </div>
             </div>
-            <div class="u-e091bef1" id="video-edit-error" style="display:none"></div>
+            <div class="u-e091bef1 u-cb458930" id="video-edit-error" ></div>
             <div class="video-edit-canvas-wrap" id="video-edit-wrap">
                 <canvas id="video-edit-canvas"></canvas>
-                <video id="video-edit-source" style="display:none"></video>
-                <div id="video-crop-overlay" class="photo-crop-overlay" style="display:none">
+                <video id="video-edit-source"  class="u-cb458930"></video>
+                <div id="video-crop-overlay" class="photo-crop-overlay u-cb458930" >
                     <div id="video-crop-box" class="photo-crop-box">
                         <div class="photo-crop-handle photo-crop-handle-tl"></div>
                         <div class="photo-crop-handle photo-crop-handle-tr"></div>
@@ -1767,14 +1767,14 @@
                         <div class="photo-crop-handle photo-crop-handle-br"></div>
                     </div>
                 </div>
-                <div id="video-crop-preview" class="video-crop-preview" style="display:none">
+                <div id="video-crop-preview" class="video-crop-preview u-cb458930" >
                     <div class="video-crop-preview-label">Crop preview</div>
                     <canvas id="video-crop-preview-canvas" width="160" height="120"></canvas>
                 </div>
             </div>
-            <div id="video-cut-timeline" class="video-cut-timeline" style="display:none">
+            <div id="video-cut-timeline" class="video-cut-timeline u-cb458930" >
                 <div class="video-cut-toolbar">
-                    <button class="video-cut-play-btn" id="video-cut-play" title="Preview the selected cut">▶ Preview</button>
+                    <button class="video-cut-play-btn" id="video-cut-play" title="Preview the selected cut"><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-play"/></svg> Preview</button>
                     <span class="video-cut-pos" id="video-cut-pos">0:00</span>
                     <span class="video-cut-hint">Drag the handles to choose which part to keep</span>
                 </div>
@@ -1793,10 +1793,10 @@
                     <span id="video-cut-end-time">0:00</span>
                 </div>
             </div>
-            <div id="video-crop-settings" class="photo-brush-settings" style="display:none">
+            <div id="video-crop-settings" class="photo-brush-settings u-cb458930" >
                 <label class="photo-bs-label">Width: <input type="number" id="video-crop-w" min="10" value="100"> px</label>
                 <label class="photo-bs-label">Height: <input type="number" id="video-crop-h" min="10" value="100"> px</label>
-                <div class="u-c71ea9d0" style="display:flex">
+                <div class="u-c71ea9d0 u-f7dbba7a" >
                     <button class="btn-cancel u-6cb285c6" id="video-crop-cancel" >Cancel Crop</button>
                     <button class="btn-invite u-6cb285c6" id="video-crop-confirm" >Apply Crop</button>
                 </div>
@@ -1805,7 +1805,7 @@
     </div>
 
     <!-- Audio Edit Modal -->
-    <div class="modal u-a93646fb" id="audio-edit-modal" style="display:none">
+    <div class="modal u-a93646fb u-cb458930" id="audio-edit-modal" >
         <div class="audio-edit-container">
             <div class="audio-edit-header">
                 <span class="audio-edit-title">Edit Audio</span>
@@ -1819,14 +1819,14 @@
                     <button class="btn-invite" id="audio-edit-confirm">Confirm</button>
                 </div>
             </div>
-            <div id="audio-edit-error" class="audio-edit-error" style="display:none"></div>
+            <div id="audio-edit-error" class="audio-edit-error u-cb458930" ></div>
             <div class="audio-edit-body">
                 <div class="audio-edit-waveform-wrap">
                     <canvas id="audio-edit-waveform" class="audio-edit-waveform"></canvas>
                 </div>
                 <div class="audio-cut-timeline">
                     <div class="video-cut-toolbar">
-                        <button class="video-cut-play-btn" id="audio-cut-play" title="Preview the edited audio">▶ Preview</button>
+                        <button class="video-cut-play-btn" id="audio-cut-play" title="Preview the edited audio"><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-play"/></svg> Preview</button>
                         <span class="video-cut-pos" id="audio-cut-pos">0:00</span>
                         <span class="video-cut-hint">Drag the handles to choose which part to keep</span>
                     </div>
@@ -1853,11 +1853,11 @@
     </div>
 
     <!-- Fullscreen Media Viewer -->
-    <div class="media-viewer" id="media-viewer" style="display:none">
+    <div class="media-viewer u-cb458930" id="media-viewer" >
         <div class="media-viewer-backdrop" id="media-viewer-backdrop"></div>
         <button class="media-viewer-close" id="media-viewer-close">&times;</button>
         <div class="media-viewer-content" id="media-viewer-content"></div>
-        <div class="video-controls" id="video-controls" style="display:none">
+        <div class="video-controls u-cb458930" id="video-controls" >
                 <button class="video-ctrl-btn" id="vc-play-pause" title="Play/Pause"><svg class="ui-icon" width="16" height="16"><use href="#icon-play"/></svg></button>
             <div class="video-progress-wrap" id="video-progress-wrap">
                 <div class="video-progress-bg">
@@ -1875,7 +1875,7 @@
             <button class="video-ctrl-btn" id="vc-fullscreen" title="Fullscreen">&#x26F6;</button>
         </div>
         <!-- Audio Controls (for inline audio playback) -->
-        <div class="audio-controls" id="audio-controls" style="display:none">
+        <div class="audio-controls u-cb458930" id="audio-controls" >
                 <button class="video-ctrl-btn" id="ac-play-pause" title="Play/Pause"><svg class="ui-icon" width="16" height="16"><use href="#icon-play"/></svg></button>
             <div class="video-progress-wrap" id="audio-progress-wrap">
                 <div class="video-progress-bg">
@@ -1894,7 +1894,7 @@
     </div>
 
     <!-- Notification Inbox Panel -->
-    <div class="modal-overlay" id="mentions-panel" style="display:none">
+    <div class="modal-overlay u-cb458930" id="mentions-panel" >
         <div class="modal-content mentions-inbox-content">
             <div class="mentions-inbox-header">
                 <h3 class="u-9897f0f0" >Notifications</h3>
@@ -1910,9 +1910,9 @@
     </div>
 
     <!-- Forward Modal -->
-    <div class="modal-overlay" id="forward-modal" style="display:none">
+    <div class="modal-overlay u-cb458930" id="forward-modal" >
         <div class="modal-content u-46842656" >
-            <div class="u-ce63d6d8" style="display:flex">
+            <div class="u-ce63d6d8 u-f7dbba7a" >
                 <h3 class="u-9897f0f0" >Forward message to...</h3>
                 <button class="u-924b313a" id="cancel-forward" >&times;</button>
             </div>
@@ -1922,7 +1922,7 @@
     </div>
 
     <!-- Sticker/Emoji/GIF/Upload Panel -->
-    <div class="sticker-panel" id="sticker-panel" style="display:none">
+    <div class="sticker-panel u-cb458930" id="sticker-panel" >
         <div class="sticker-panel-tabs">
             <button class="sticker-tab active" data-tab="emojis">&#x1F600;</button>
             <button class="sticker-tab" data-tab="stickers"><svg class="ui-icon" width="16" height="16"><use href="#icon-image"/></svg></button>
@@ -1930,7 +1930,7 @@
             <button class="sticker-tab" data-tab="upload">+</button>
         </div>
         <div class="sticker-panel-content" id="sticker-panel-content"></div>
-        <div id="sticker-send-progress" class="sticker-send-progress" style="display:none">
+        <div id="sticker-send-progress" class="sticker-send-progress u-cb458930" >
             <div class="sticker-send-label">Sending sticker...</div>
             <div class="progress-bar-container u-408f3cb6" >
                 <div class="progress-bar-fill" id="sticker-send-fill"></div>
@@ -1939,7 +1939,7 @@
     </div>
 
     <!-- Pinned Messages Modal -->
-    <div class="modal" id="pins-modal" style="display:none">
+    <div class="modal u-cb458930" id="pins-modal" >
         <div class="modal-content">
             <div class="pins-modal-header">
                 <h3><svg class="ui-icon" width="16" height="16"><use href="#icon-pin"/></svg> Pinned Messages</h3>
@@ -1950,7 +1950,7 @@
     </div>
 
     <!-- DM Forward Modal -->
-    <div class="modal" id="dm-forward-modal" style="display:none">
+    <div class="modal u-cb458930" id="dm-forward-modal" >
         <div class="modal-content u-46842656" >
             <h3 class="u-4ea9d16b" >Forward to DM</h3>
             <input class="u-470791b6" type="text" id="dm-forward-search" placeholder="Search users..." >
@@ -1962,10 +1962,10 @@
     </div>
 
     <!-- Sticker/GIF Upload Modal with Crop -->
-    <div class="modal" id="sticker-upload-modal" style="display:none">
+    <div class="modal u-cb458930" id="sticker-upload-modal" >
         <div class="modal-content sticker-upload-content">
             <h3 class="u-4ea9d16b" >Upload Sticker/GIF</h3>
-            <input type="file" id="sticker-upload-input" accept="image/*,video/gif" style="display:none">
+            <input type="file" id="sticker-upload-input" accept="image/*,video/gif"  class="u-cb458930">
             
             <!-- Step 1: Choose file prompt -->
             <div class="u-74ba5df8" id="sticker-upload-step-choose" >
@@ -1977,7 +1977,7 @@
             </div>
 
             <!-- Step 2: Crop preview -->
-            <div class="u-91a87015" id="sticker-upload-step-crop" style="display:none">
+            <div class="u-91a87015 u-cb458930" id="sticker-upload-step-crop" >
                 <div id="sticker-crop-container" class="sticker-crop-container">
                     <div class="sticker-crop-frame" id="sticker-crop-frame">
                         <img class="u-3f01e7c1" id="sticker-crop-image" >
@@ -1992,11 +1992,11 @@
                     </div>
                 </div>
                 <input class="u-92a5c6f2" type="text" id="sticker-upload-name" placeholder="Sticker name" maxlength="50" >
-                <div class="u-da12f285" id="sticker-upload-progress" style="display:none">
+                <div class="u-da12f285 u-cb458930" id="sticker-upload-progress" >
                     <div class="progress-bar-container"><div class="progress-bar-fill" id="sticker-progress-fill"></div></div>
                     <div class="progress-text" id="sticker-progress-text">0%</div>
                 </div>
-                <div class="u-cb63bb92" id="sticker-upload-error" style="display:none"></div>
+                <div class="u-cb63bb92 u-cb458930" id="sticker-upload-error" ></div>
                 <div class="modal-actions">
                     <button class="btn-cancel" id="cancel-sticker-upload">Cancel</button>
                     <button class="btn-invite" id="confirm-sticker-upload">Crop & Upload</button>
@@ -2009,20 +2009,20 @@
     <!-- Appearance backup password modal (export needs set+confirm, import one field) -->
     <!-- Key vault: the password is checked before the device's storage is
          re-settled onto the key it releases (both directions). -->
-    <div class="modal" id="vault-pw-modal" style="display:none">
+    <div class="modal u-cb458930" id="vault-pw-modal" >
         <div class="modal-content u-eb6d4d55" >
             <h3 class="u-4ea9d16b"  id="vault-pw-title">Confirm your password</h3>
             <p class="u-211cf5b2"  id="vault-pw-hint">
                 Your password is checked against this device's key vault, and everything stored here is then encrypted with the key it releases.
             </p>
             <div class="u-87c136df" >
-                <label class="u-746612da" style="display:block">Your password</label>
+                <label class="u-746612da u-fa9aeccc" >Your password</label>
                 <div class="auth-input-row u-ef0b7a11" >
                     <input type="password" id="vault-pw-input" placeholder="Password" autocomplete="current-password" class="modal-input auth-code-input" />
                     <button type="button" class="toggle-visibility-btn" id="toggle-vault-pw" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
                 </div>
             </div>
-            <div class="u-cb63bb92" id="vault-pw-error" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="vault-pw-error" ></div>
             <div class="modal-actions u-4725bb71" >
                 <button class="btn-cancel" id="vault-pw-cancel-btn">Cancel</button>
                 <button class="btn-invite" id="vault-pw-confirm-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-lock"/></svg> Confirm</button>
@@ -2031,7 +2031,7 @@
     </div>
 
     <!-- Export my data: encrypted with a passphrase, or deliberately plain. -->
-    <div class="modal" id="export-pw-modal" style="display:none">
+    <div class="modal u-cb458930" id="export-pw-modal" >
         <div class="modal-content u-55210628" >
             <h3 class="u-4ea9d16b"  id="export-pw-title">Export my data</h3>
             <p class="u-211cf5b2"  id="export-pw-hint">
@@ -2039,24 +2039,24 @@
             </p>
             <div id="export-pw-fields">
                 <div class="u-87c136df" >
-                    <label class="u-746612da" style="display:block">Passphrase (min 8 characters)</label>
+                    <label class="u-746612da u-fa9aeccc" >Passphrase (min 8 characters)</label>
                     <input type="password" id="export-pw-input" placeholder="Enter a passphrase" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
                 <div class="u-87c136df" id="export-pw-confirm-wrap" >
-                    <label class="u-746612da" style="display:block">Confirm passphrase</label>
+                    <label class="u-746612da u-fa9aeccc" >Confirm passphrase</label>
                     <input type="password" id="export-pw-confirm-input" placeholder="Repeat the passphrase" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
             </div>
-            <div class="u-87c136df" id="export-pw-nopw-wrap" style="display:none">
-                <label class="settings-checkbox-label u-f3829e5e" style="display:flex">
+            <div class="u-87c136df u-cb458930" id="export-pw-nopw-wrap" >
+                <label class="settings-checkbox-label u-f3829e5e u-f7dbba7a" >
                     <input class="u-ebb3297b" type="checkbox" id="export-pw-nopw" >
                     Export without a passphrase (not encrypted)
                 </label>
             </div>
-            <div class="u-4ff23f84" id="export-pw-nopw-note" style="display:none">
+            <div class="u-4ff23f84 u-cb458930" id="export-pw-nopw-note" >
                 This export has no passphrase — it is <b>not encrypted</b>. It contains your identity keys and recent message text in the clear (plain JSON, <b>e2e-chat-export.json</b>), so anyone who gets the file can read all of it and can impersonate you with the keys inside. Store it somewhere safe.
             </div>
-            <div class="u-cb63bb92" id="export-pw-error" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="export-pw-error" ></div>
             <div class="modal-actions u-4725bb71" >
                 <button class="btn-cancel" id="export-pw-cancel-btn">Cancel</button>
                 <button class="btn-invite" id="export-pw-confirm-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-lock"/></svg> Export</button>
@@ -2064,7 +2064,7 @@
         </div>
     </div>
 
-    <div class="modal" id="appearance-pw-modal" style="display:none">
+    <div class="modal u-cb458930" id="appearance-pw-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-4ea9d16b"  id="appearance-pw-title">Export appearance</h3>
             <p class="u-211cf5b2"  id="appearance-pw-hint">
@@ -2072,24 +2072,24 @@
             </p>
             <div id="appearance-pw-fields">
                 <div class="u-87c136df" >
-                    <label class="u-746612da" style="display:block">Password</label>
+                    <label class="u-746612da u-fa9aeccc" >Password</label>
                     <input type="password" id="appearance-pw-input" placeholder="Enter a password" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
                 <div class="u-87c136df" id="appearance-pw-confirm-wrap" >
-                    <label class="u-746612da" style="display:block">Confirm password</label>
+                    <label class="u-746612da u-fa9aeccc" >Confirm password</label>
                     <input type="password" id="appearance-pw-confirm-input" placeholder="Repeat the password" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
             </div>
-            <div class="u-87c136df" id="appearance-pw-nopw-wrap" style="display:none">
-                <label class="settings-checkbox-label u-f3829e5e" style="display:flex">
+            <div class="u-87c136df u-cb458930" id="appearance-pw-nopw-wrap" >
+                <label class="settings-checkbox-label u-f3829e5e u-f7dbba7a" >
                     <input class="u-ebb3297b" type="checkbox" id="appearance-pw-nopw" >
                     Export without a password (not encrypted)
                 </label>
             </div>
-            <div class="u-4ff23f84" id="appearance-pw-nopw-note" style="display:none">
+            <div class="u-4ff23f84 u-cb458930" id="appearance-pw-nopw-note" >
                 This backup has no password — it is not encrypted. Anyone with the file can read your appearance settings.
             </div>
-            <div class="u-cb63bb92" id="appearance-pw-error" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="appearance-pw-error" ></div>
             <div class="modal-actions u-4725bb71" >
                 <button class="btn-cancel" id="appearance-pw-cancel-btn">Cancel</button>
                 <button class="btn-invite" id="appearance-pw-confirm-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-lock"/></svg> Confirm</button>
@@ -2098,7 +2098,7 @@
     </div>
 
     <!-- Custom CSS export/import password modal -->
-    <div class="modal" id="css-pw-modal" style="display:none">
+    <div class="modal u-cb458930" id="css-pw-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-4ea9d16b"  id="css-pw-title">Export CSS</h3>
             <p class="u-211cf5b2"  id="css-pw-hint">
@@ -2106,24 +2106,24 @@
             </p>
             <div id="css-pw-fields">
                 <div class="u-87c136df" >
-                    <label class="u-746612da" style="display:block">Password</label>
+                    <label class="u-746612da u-fa9aeccc" >Password</label>
                     <input type="password" id="css-pw-input" placeholder="Enter a password" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
                 <div class="u-87c136df" id="css-pw-confirm-wrap" >
-                    <label class="u-746612da" style="display:block">Confirm password</label>
+                    <label class="u-746612da u-fa9aeccc" >Confirm password</label>
                     <input type="password" id="css-pw-confirm-input" placeholder="Repeat the password" autocomplete="new-password" class="modal-input u-4d62056b" >
                 </div>
             </div>
-            <div class="u-87c136df" id="css-pw-nopw-wrap" style="display:none">
-                <label class="settings-checkbox-label u-f3829e5e" style="display:flex">
+            <div class="u-87c136df u-cb458930" id="css-pw-nopw-wrap" >
+                <label class="settings-checkbox-label u-f3829e5e u-f7dbba7a" >
                     <input class="u-ebb3297b" type="checkbox" id="css-pw-nopw" >
                     Export without a password (not encrypted)
                 </label>
             </div>
-            <div class="u-4ff23f84" id="css-pw-nopw-note" style="display:none">
+            <div class="u-4ff23f84 u-cb458930" id="css-pw-nopw-note" >
                 This backup has no password — it is not encrypted. Anyone with the file can read your CSS.
             </div>
-            <div class="u-cb63bb92" id="css-pw-error" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="css-pw-error" ></div>
             <div class="modal-actions u-4725bb71" >
                 <button class="btn-cancel" id="css-pw-cancel-btn">Cancel</button>
                 <button class="btn-invite" id="css-pw-confirm-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-lock"/></svg> Confirm</button>
@@ -2131,18 +2131,18 @@
         </div>
     </div>
 
-    <div class="modal" id="friend-code-password-modal" style="display:none">
+    <div class="modal u-cb458930" id="friend-code-password-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-4ea9d16b" >Account Verification</h3>
             <p class="u-211cf5b2" >
                 Enter your <strong>account password</strong> to continue.
             </p>
             <div class="u-87c136df" >
-                <label class="u-746612da" style="display:block">Account Password</label>
+                <label class="u-746612da u-fa9aeccc" >Account Password</label>
                 <input type="password" id="fc-password-input" placeholder="Enter your password" autocomplete="off" class="modal-input u-4d62056b" >
             </div>
-            <div class="u-cb63bb92" id="fc-password-error" style="display:none"></div>
-            <div class="u-b83b4013" id="fc-password-success" style="display:none"></div>
+            <div class="u-cb63bb92 u-cb458930" id="fc-password-error" ></div>
+            <div class="u-b83b4013 u-cb458930" id="fc-password-success" ></div>
             <div class="modal-actions u-4725bb71" >
                 <button class="btn-cancel" id="fc-cancel-btn">Cancel</button>
                 <button class="btn-invite u-fed4b277" id="fc-recover-btn" ><svg class="ui-icon" width="14" height="14"><use href="#icon-lock"/></svg> Recover Code</button>
@@ -2154,7 +2154,7 @@
 
 
     <!-- Profile View Modal (shows the profile card) -->
-    <div class="modal" id="profile-modal" style="display:none">
+    <div class="modal u-cb458930" id="profile-modal" >
         <div class="modal-content profile-modal-content">
             <div id="profile-view">
                 <div class="profile-view-card">
@@ -2175,9 +2175,9 @@
                             <span class="profile-username-tag" id="profile-modal-username-tag"></span>
                         </div>
                         <!-- Edit button (own profile only) — bottom-right, small pencil icon -->
-                        <button class="profile-edit-btn" id="profile-edit-btn" style="display:none" title="Edit Profile" aria-label="Edit profile"><svg class="ui-icon" width="16" height="16" aria-hidden="true"><use href="#icon-edit"/></svg></button>
+                        <button class="profile-edit-btn u-cb458930" id="profile-edit-btn"  title="Edit Profile" aria-label="Edit profile"><svg class="ui-icon" width="16" height="16" aria-hidden="true"><use href="#icon-edit"/></svg></button>
                         <!-- 5.4: device verification (SAS) — for other people only -->
-                        <div class="u-3375afb4" id="profile-verify-row" style="display:none">
+                        <div class="u-3375afb4 u-cb458930" id="profile-verify-row" >
                             <button class="btn-reauth u-4ad99861" id="profile-verify-btn" >Verify device</button>
                             <span class="u-4c462afd" id="profile-verify-status" ></span>
                         </div>
@@ -2196,14 +2196,14 @@
       widget or a log, because a verification code on a lock screen is readable
       by exactly the shoulder-surfer it exists to defeat.
     -->
-    <div class="modal" id="device-verify-modal" style="display:none">
+    <div class="modal u-cb458930" id="device-verify-modal" >
         <div class="modal-content u-ba300451" >
             <h3 class="u-291b7bbb" >Verify <span id="device-verify-name">…</span></h3>
             <p class="settings-hint u-d982937d" >Compare these with them out loud on a call, or side by side in person. If both devices show the same thing, nobody is sitting in the middle.</p>
             <div class="u-9ae3da0d" id="device-verify-emoji" ></div>
             <div class="u-d396ce21" id="device-verify-digits" ></div>
             <div class="settings-hint u-45e779d5" >Yours: <span id="device-verify-mine"></span><br>Theirs: <span id="device-verify-theirs"></span></div>
-            <div class="u-92558f7c" style="display:flex">
+            <div class="u-92558f7c u-f7dbba7a" >
                 <button class="btn-reauth" id="device-verify-confirm">They match — mark verified</button>
                 <button class="btn-reauth u-b65222cf" id="device-verify-cancel" >Close</button>
             </div>
@@ -2211,7 +2211,7 @@
     </div>
 
     <!-- Profile Edit Modal (separate window for editing) -->
-    <div class="modal" id="profile-edit-modal" style="display:none">
+    <div class="modal u-cb458930" id="profile-edit-modal" >
         <div class="modal-content profile-edit-modal-content">
             <div class="profile-edit-layout">
                 <!-- Left: Live preview -->
@@ -2243,24 +2243,24 @@
                             <label>Profile Picture</label>
                             <div class="profile-upload-actions">
                                 <button class="btn btn-primary" id="profile-avatar-upload-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-user"/></svg> Choose</button>
-                                <button class="btn btn-danger" id="profile-avatar-remove-btn" style="display:none"><svg class="ui-icon" width="14" height="14"><use href="#icon-close"/></svg></button>
+                                <button class="btn btn-danger u-cb458930" id="profile-avatar-remove-btn" ><svg class="ui-icon" width="14" height="14"><use href="#icon-close"/></svg></button>
                             </div>
-                            <input type="file" id="profile-avatar-file-input" accept="image/*" style="display:none">
+                            <input type="file" id="profile-avatar-file-input" accept="image/*"  class="u-cb458930">
                         </div>
                         <div class="profile-edit-upload-row">
                             <label>Banner</label>
                             <div class="profile-upload-actions">
                                 <button class="btn btn-primary" id="profile-banner-upload-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-image"/></svg> Choose</button>
-                                <button class="btn btn-danger" id="profile-banner-remove-btn" style="display:none"><svg class="ui-icon" width="14" height="14"><use href="#icon-close"/></svg></button>
+                                <button class="btn btn-danger u-cb458930" id="profile-banner-remove-btn" ><svg class="ui-icon" width="14" height="14"><use href="#icon-close"/></svg></button>
                             </div>
-                            <input type="file" id="profile-banner-file-input" accept="image/*" style="display:none">
+                            <input type="file" id="profile-banner-file-input" accept="image/*"  class="u-cb458930">
                         </div>
                     </div>
 
                     <!-- Crop container for banner -->
-                    <div class="profile-crop-container" id="profile-banner-crop-container" style="display:none">
+                    <div class="profile-crop-container u-cb458930" id="profile-banner-crop-container" >
                         <div class="profile-crop-frame" id="profile-banner-crop-frame">
-                            <img id="profile-banner-crop-img" style="display:none">
+                            <img id="profile-banner-crop-img"  class="u-cb458930">
                             <div class="profile-crop-dark-overlay" id="profile-banner-dark-overlay">
                                 <div class="profile-crop-box" id="profile-banner-crop-box">
                                     <div class="profile-crop-handle" id="profile-banner-crop-handle"></div>
@@ -2273,9 +2273,9 @@
                         </div>
                     </div>
                     <!-- Crop container for PFP -->
-                    <div class="profile-crop-container" id="profile-pfp-crop-container" style="display:none">
+                    <div class="profile-crop-container u-cb458930" id="profile-pfp-crop-container" >
                         <div class="profile-crop-frame" id="profile-pfp-crop-frame">
-                            <img id="profile-pfp-crop-img" style="display:none">
+                            <img id="profile-pfp-crop-img"  class="u-cb458930">
                             <div class="profile-crop-dark-overlay" id="profile-pfp-dark-overlay">
                                 <div class="profile-crop-box" id="profile-pfp-crop-box">
                                     <div class="profile-crop-handle" id="profile-pfp-crop-handle"></div>
@@ -2330,7 +2330,7 @@
                         <button class="btn-cancel" id="profile-edit-cancel-btn">Cancel</button>
                         <button class="btn-invite" id="profile-edit-save-btn"><svg class="ui-icon" width="14" height="14"><use href="#icon-save"/></svg> Save Profile</button>
                     </div>
-                    <div id="profile-edit-status" class="profile-save-status" style="display:none"></div>
+                    <div id="profile-edit-status" class="profile-save-status u-cb458930" ></div>
                 </div>
             </div>
             <button class="profile-modal-close" id="profile-edit-modal-close">&times;</button>
@@ -2355,7 +2355,7 @@
     <!-- ===== Voice UI containers (managed by voice.js) ===== -->
 
     <!-- Voice bar (bottom-left; hidden while viewing the voice channel itself) -->
-    <div class="voice-bar" id="voice-bar" style="display:none">
+    <div class="voice-bar u-cb458930" id="voice-bar" >
         <div class="voice-bar-top">
             <span class="voice-bar-name" id="voice-bar-name">Voice Connected</span>
             <button class="voice-bar-btn" id="voice-bar-popup" title="Show members"><svg class="ui-icon" width="16" height="16"><use href="#icon-menu"/></svg></button>
@@ -2373,7 +2373,7 @@
     </div>
 
     <!-- Server voice channel view (top panel in the text area; member list + controls) -->
-    <div class="voice-popup" id="voice-popup" style="display:none">
+    <div class="voice-popup u-cb458930" id="voice-popup" >
         <div class="voice-popup-header">
             <span class="voice-popup-title"><svg class="ui-icon" width="16" height="16"><use href="#icon-volume-on"/></svg> <span id="voice-popup-name">Voice Channel</span></span>
             <div class="voice-popup-actions">
@@ -2405,7 +2405,7 @@
                 <span class="u-5a5bc850" id="voice-popup-speaker-volume-val" >100%</span>
                 <button type="button" id="voice-popup-speaker-reset" class="voice-popup-reset-btn" title="Reset speaker volume to 100%">↺</button>
             </div>
-            <label class="voice-popup-check u-250fc4eb" style="display:flex">
+            <label class="voice-popup-check u-250fc4eb u-f7dbba7a" >
                 <select class="u-9c8f05b6" id="voice-popup-noise-suppression" >
                     <option value="rnnoise">NS: RNNoise</option>
                     <option value="rnnoise-gate">NS: Krisp-like</option>
@@ -2413,7 +2413,7 @@
                     <option value="off">NS: Off</option>
                 </select>
             </label>
-            <label class="voice-popup-check u-fc00ece1" style="display:flex">
+            <label class="voice-popup-check u-fc00ece1 u-f7dbba7a" >
                 <input class="u-6a3a862a" type="checkbox" id="voice-popup-disable-sb" >
                 Disable soundboard sounds
             </label>
@@ -2421,16 +2421,16 @@
     </div>
 
     <!-- Soundboard overlay -->
-    <div class="soundboard-overlay" id="soundboard-overlay" style="display:none">
+    <div class="soundboard-overlay u-cb458930" id="soundboard-overlay" >
         <div class="soundboard-panel">
             <div class="soundboard-header">
                 <h3>Soundboard</h3>
-                <div class="u-de466684" style="display:flex">
-                    <label class="u-36b927f4" style="display:flex">
+                <div class="u-de466684 u-f7dbba7a" >
+                    <label class="u-36b927f4 u-f7dbba7a" >
                         <input class="u-0c1aea14" type="checkbox" id="soundboard-self-hear" >
                         Hear myself
                     </label>
-                    <label class="u-36b927f4" style="display:flex">
+                    <label class="u-36b927f4 u-f7dbba7a" >
                         <input class="u-0c1aea14" type="checkbox" id="soundboard-loop" >
                         Loop
                     </label>
@@ -2439,8 +2439,8 @@
                 <button class="soundboard-close" id="soundboard-close">&times;</button>
             </div>
             <div class="soundboard-upload">
-                <input type="file" id="soundboard-file" accept="audio/*" style="display:none">
-                <button class="btn-accent soundboard-upload-btn" id="soundboard-upload-btn">⬆ Upload Sound</button>
+                <input type="file" id="soundboard-file" accept="audio/*"  class="u-cb458930">
+                <button class="btn-accent soundboard-upload-btn" id="soundboard-upload-btn"><svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#icon-upload"/></svg> Upload Sound</button>
             </div>
             <div class="soundboard-clips" id="soundboard-clips"><div class="soundboard-empty">No sounds yet</div></div>
         </div>
@@ -2448,7 +2448,7 @@
 
     <!-- DM call panel (top panel of the text area while in that DM; the
          expand button expands it to cover the WHOLE screen) -->
-    <div class="dm-call-panel" id="dm-call-panel" style="display:none">
+    <div class="dm-call-panel u-cb458930" id="dm-call-panel" >
         <div class="dm-call-header">
             <span class="dm-call-header-title"><svg class="ui-icon" width="14" height="14"><use href="#icon-phone"/></svg> In call with <b id="dm-call-name">…</b></span>
             <div class="dm-call-header-right">
@@ -2475,7 +2475,7 @@
          more button in any call's control row; closes on outside click.
          Mirror moved to the right-click menu on any camera/screen tile
          (including your own). -->
-    <div class="voice-cam-opt-menu" id="voice-cam-opt-menu" style="display:none">
+    <div class="voice-cam-opt-menu u-cb458930" id="voice-cam-opt-menu" >
         <button type="button" id="cam-opt-flip" title="Flip camera"><svg class="ui-icon" width="14" height="14"><use href="#icon-flip"/></svg> Flip camera</button>
         <button type="button" id="cam-opt-flash" title="Flash"><svg class="ui-icon" width="14" height="14"><use href="#icon-flash"/></svg> Flash</button>
         <div class="voice-cam-opt-divider"></div>
@@ -2487,17 +2487,17 @@
     <!-- Picture-in-Picture picker — the PiP button opens this list of every
          active camera/screen feed so you can choose (or switch) which member
          is popped out. Closed on outside click. -->
-    <div class="voice-pip-menu" id="voice-pip-menu" style="display:none"></div>
+    <div class="voice-pip-menu u-cb458930" id="voice-pip-menu" ></div>
 
     <!-- White-screen flash (for cameras without torch, e.g. the selfie
          camera): covers the whole app with a white layer + a button to turn
          it off. Works in voice channels and DM calls alike. -->
-    <div class="camera-flash-overlay" id="camera-flash-overlay" style="display:none">
+    <div class="camera-flash-overlay u-cb458930" id="camera-flash-overlay" >
         <button type="button" id="camera-flash-off" title="Turn off flash"><svg class="ui-icon" width="14" height="14"><use href="#icon-flash"/></svg> Turn off flash</button>
     </div>
 
     <!-- DM mini bar (persists when you switch to another chat) -->
-    <div class="dm-mini-bar" id="dm-mini-bar" style="display:none">
+    <div class="dm-mini-bar u-cb458930" id="dm-mini-bar" >
         <div class="dm-mini-bar-top">
             <button class="dm-mini-bar-body" id="dm-mini-bar-body">
                 <span class="dm-mini-bar-name" id="dm-mini-bar-name">In call</span>
@@ -2516,17 +2516,17 @@
     </div>
 
     <!-- Incoming DM call bar -->
-    <div class="incoming-call-bar" id="incoming-call-bar" style="display:none">
+    <div class="incoming-call-bar u-cb458930" id="incoming-call-bar" >
         <span class="incoming-call-name" id="incoming-call-name">Incoming call…</span>
         <button class="incoming-call-btn accept" id="incoming-call-accept">Accept</button>
         <button class="incoming-call-btn decline" id="incoming-call-decline">Decline</button>
     </div>
 
     <!-- Per-member volume menu (right-click) -->
-    <div class="volume-menu" id="volume-menu" style="display:none"></div>
+    <div class="volume-menu u-cb458930" id="volume-menu" ></div>
 
     <!-- 2FA enrollment modals -->
-    <div class="modal" id="twofa-enroll-modal" style="display:none">
+    <div class="modal u-cb458930" id="twofa-enroll-modal" >
         <div class="modal-content u-04391f08" >
             <h3 class="u-ab236403" >Enable Two-Factor Authentication</h3>
             <div id="twofa-step-password">
@@ -2536,17 +2536,17 @@
                     <button type="button" class="toggle-visibility-btn" id="toggle-twofa-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
                 </div>
                 <button class="btn-invite" id="twofa-start-btn">Begin enrollment</button>
-                <p class="u-406b1209" id="twofa-password-error" style="display:none"></p>
+                <p class="u-406b1209 u-cb458930" id="twofa-password-error" ></p>
             </div>
-            <div id="twofa-step-qr" style="display:none;">
+            <div id="twofa-step-qr"  class="u-cb458930">
                 <p class="u-35cc8073" >Scan the QR with your authenticator app, or enter the secret manually:</p>
                 <div class="u-e8dec544" >
-                    <div class="u-ac71cadb" id="twofa-qr" style="display:inline-block"></div>
+                    <div class="u-ac71cadb u-6a19fc17" id="twofa-qr" ></div>
                 </div>
                 <p class="u-3dd41e45" id="twofa-secret-text" ></p>
                 <p class="u-613a61a1" ><strong>Recovery codes</strong> — save these now, they&rsquo;re shown only once:</p>
                 <div id="twofa-recovery-codes"></div>
-                <div class="u-9142b70b" style="display:flex">
+                <div class="u-9142b70b u-f7dbba7a" >
                     <button class="btn-invite u-4ad99861" id="twofa-copy-codes" >Copy codes</button>
                     <button class="btn-invite u-4ad99861" id="twofa-save-codes" ><svg class="ui-icon" width="12" height="12"><use href="#icon-download"/></svg> Save codes</button>
                     <span class="u-4c462afd" id="twofa-copy-status" ></span>
@@ -2554,7 +2554,7 @@
                 <p class="u-dd782726" >Enter the 6-digit code from your app to confirm:</p>
                 <input type="text" id="twofa-verify-code" placeholder="6-digit code" maxlength="12" class="modal-input u-5b173057"  />
                 <button class="btn-invite" id="twofa-verify-btn">Verify &amp; Enable</button>
-                <p class="u-406b1209" id="twofa-verify-error" style="display:none"></p>
+                <p class="u-406b1209 u-cb458930" id="twofa-verify-error" ></p>
             </div>
             <div class="modal-actions u-88b9d5c6" >
                 <button class="btn-cancel" id="twofa-enroll-cancel">Cancel</button>
@@ -2562,12 +2562,12 @@
         </div>
     </div>
 
-    <div class="modal" id="twofa-disable-modal" style="display:none">
+    <div class="modal u-cb458930" id="twofa-disable-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-bff1e648" >Disable Two-Factor Authentication</h3>
             <p class="u-35cc8073" >Enter your current code or a recovery code to disable 2FA.</p>
             <input type="text" id="twofa-disable-code" placeholder="Code" maxlength="12" class="modal-input u-5b173057"  />
-            <p class="u-c05aca17" id="twofa-disable-error" style="display:none"></p>
+            <p class="u-c05aca17 u-cb458930" id="twofa-disable-error" ></p>
             <div class="modal-actions">
                 <button class="btn-cancel" id="twofa-disable-cancel">Cancel</button>
                 <button class="btn-invite u-8ca0e139" id="twofa-disable-confirm" >Disable 2FA</button>
@@ -2579,7 +2579,7 @@
          anything is sent. A password change signs out every other device, so
          it must never fire on a single stray click. Cancel-only like the 2FA
          modals (no backdrop/Escape dismissal). -->
-    <div class="modal" id="change-pw-confirm-modal" style="display:none">
+    <div class="modal u-cb458930" id="change-pw-confirm-modal" >
         <div class="modal-content u-55210628" >
             <h3 class="u-bff1e648" >Change Password?</h3>
             <p class="u-dd782726" >This signs out <strong>every other device</strong> on your account immediately &mdash; they will need the new password to sign in again. This device stays signed in.</p>
@@ -2594,7 +2594,7 @@
     <!-- E2E message search palette (Ctrl+K = global; the header button scopes
          it to the current channel/DM). Results are decrypted client-side; the
          server only ever sees HMAC tokens. -->
-    <div class="modal-overlay" id="search-panel" style="display:none">
+    <div class="modal-overlay u-cb458930" id="search-panel" >
         <div class="modal-content search-panel-content">
             <div class="search-panel-header">
                 <span id="search-panel-title">Search</span>
@@ -2604,7 +2604,7 @@
                 <input type="text" id="search-input" placeholder="Search messages…" class="modal-input auth-code-input u-7623f055"  autocomplete="off" />
                 <button type="button" id="search-clear-btn" class="toggle-visibility-btn" title="Clear">&times;</button>
             </div>
-            <div id="search-user-chips" class="search-user-chips" style="display:none"></div>
+            <div id="search-user-chips" class="search-user-chips u-cb458930" ></div>
             <div id="search-results" class="search-results-list"></div>
             <div class="search-panel-hint" id="search-hint">Type to search this conversation. Click a person below to see only their messages — combine both to find a specific message from them.</div>
         </div>
@@ -2614,7 +2614,7 @@
          other device (per-device sign-out is password-gated like kick-all so a
          stolen session can't sign out devices one at a time). Cancel-only like
          the password-change / 2FA modals; title/description are set by JS. -->
-    <div class="modal" id="kick-all-confirm-modal" style="display:none">
+    <div class="modal u-cb458930" id="kick-all-confirm-modal" >
         <div class="modal-content u-55210628" >
             <h3 class="u-bff1e648"  id="kick-all-confirm-title">Sign out all other devices?</h3>
             <p class="u-35cc8073"  id="kick-all-confirm-desc">This device stays signed in. Every other device is signed out immediately &mdash; including from voice channels and calls &mdash; and will need to sign in again.</p>
@@ -2622,7 +2622,7 @@
                 <input type="password" id="kick-all-password" placeholder="Enter your password to confirm" class="modal-input auth-code-input u-7623f055"  autocomplete="current-password" />
                 <button type="button" class="toggle-visibility-btn" id="toggle-kick-all-password" title="Show/Hide"><svg class="ui-icon" width="14" height="14"><use href="#icon-eye"/></svg></button>
             </div>
-            <p class="u-eea5b4cf" id="kick-all-error" style="display:none"></p>
+            <p class="u-eea5b4cf u-cb458930" id="kick-all-error" ></p>
             <div class="modal-actions">
                 <button class="btn-cancel" id="kick-all-confirm-cancel">Cancel</button>
                 <button class="btn-invite u-8ca0e139" id="kick-all-confirm-yes" >Yes, Sign Out</button>
@@ -2631,11 +2631,11 @@
     </div>
 
     <!-- Channel/Category Permissions modal -->
-    <div class="modal" id="channel-perm-modal" style="display:none">
-        <div class="modal-content u-ccf8077a" style="display:flex">
-            <div class="u-072a6ac8" style="display:flex">
+    <div class="modal u-cb458930" id="channel-perm-modal" >
+        <div class="modal-content u-ccf8077a u-f7dbba7a" >
+            <div class="u-072a6ac8 u-f7dbba7a" >
                 <h3 class="u-3754b0fc" id="channel-perm-modal-title" >Edit Permissions</h3>
-                <div class="u-aebb47c0" style="display:flex">
+                <div class="u-aebb47c0 u-f7dbba7a" >
                     <button class="btn-cancel u-ab5fb27a" id="channel-perm-cancel" >Cancel</button>
                     <button class="btn-invite u-ca143b13" id="channel-perm-save" >Save</button>
                     <button class="u-089cc371" id="channel-perm-modal-close"  title="Close">&times;</button>
@@ -2651,12 +2651,12 @@
     </div>
 
     <!-- Schedule Message modal -->
-    <div class="modal" id="schedule-msg-modal" style="display:none">
+    <div class="modal u-cb458930" id="schedule-msg-modal" >
         <div class="modal-content u-0fd8744d" >
             <h3 class="u-21011b65" >Schedule Message</h3>
             <p class="u-8bd9c67e" >Your message is encrypted locally and sent automatically at the scheduled time.</p>
             <textarea id="schedule-msg-text" placeholder="Type your message..." rows="3" class="modal-input u-65a2e0eb" ></textarea>
-            <div class="u-a7a349e9" style="display:flex">
+            <div class="u-a7a349e9 u-f7dbba7a" >
                 <div class="auth-input-row u-0b472152" >
                     <label class="u-7b479dff" >Date</label>
                     <input type="date" id="schedule-msg-date" class="modal-input u-97445a8d"  />
@@ -2666,7 +2666,7 @@
                     <input type="time" id="schedule-msg-time" class="modal-input u-97445a8d"  />
                 </div>
             </div>
-            <p class="u-0b41b3df" id="schedule-msg-error" style="display:none"></p>
+            <p class="u-0b41b3df u-cb458930" id="schedule-msg-error" ></p>
             <div class="u-9e00ace2" id="schedule-msg-list" ></div>
             <div class="modal-actions">
                 <button class="btn-cancel" id="schedule-msg-cancel">Cancel</button>

@@ -253,6 +253,11 @@ pub struct AppState {
     /// `None` when it has never spoken or is currently hidden. See
     /// [`watch_page_alive`].
     pub page_alive_at: Mutex<Option<std::time::Instant>>,
+    /// Whether the page has reported itself hidden (`PAGE_HIDDEN_EVENT`). While
+    /// true the watchdog must not count silence: a backgrounded Android activity
+    /// (or a minimized window) stops its timers legitimately, and rescueing it
+    /// would kick the user out of the app and out of any call in progress.
+    pub page_hidden: Mutex<bool>,
     /// The native wipe overlay (desktop, `wipe_overlay.rs`): hidden for the
     /// rest of this run when the user presses "Hide this button". In memory on
     /// purpose — a fresh launch always has the button back.
@@ -260,6 +265,9 @@ pub struct AppState {
     /// Whether the overlay is showing its panel (expanded) rather than the
     /// button, so geometry and re-sync agree with what the page is showing.
     pub wipe_panel_open: Mutex<bool>,
+    /// Whether the saved host is currently unreachable. The wipe overlay only
+    /// appears after the host has been unreachable for 60 seconds.
+    pub host_unreachable: Mutex<bool>,
 }
 
 // ── Certificate pinning helpers ──────────────────────────────────────────
@@ -530,6 +538,50 @@ fn rescue_silent_page(app: &tauri::AppHandle) {
 /// timers legitimately — but the window coming back **on screen** to a page that
 /// never reports again is watched from scratch, so a page that died while nobody
 /// was looking cannot leave the user stuck behind it (`page_has_stopped`).
+/// On desktop, show the native wipe overlay only while the configured host is
+/// unreachable (offline / page not reachable). When the host answers, hide it
+/// so the always-on button does not have to be dismissed by hand.
+#[cfg(desktop)]
+fn watch_host_reachability(app: tauri::AppHandle) {
+    use std::time::{Duration, Instant};
+    std::thread::spawn(move || {
+        // Only show the wipe control after the host has been unreachable for
+        // at least 60 seconds. Hide it again as soon as the host answers.
+        let mut unreachable_since: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let url = app.state::<AppState>().cfg.lock().ok().and_then(|c| c.server_url.clone());
+            let reachable = match url {
+                Some(u) => {
+                    let client = reqwest::blocking::Client::builder()
+                        .danger_accept_invalid_certs(true)
+                        .timeout(Duration::from_secs(5))
+                        .build();
+                    match client {
+                        Ok(c) => c.get(&u).send().map(|_| true).unwrap_or(false),
+                        Err(_) => false,
+                    }
+                }
+                None => true,
+            };
+            if reachable {
+                unreachable_since = None;
+                if let Ok(mut h) = app.state::<AppState>().host_unreachable.lock() {
+                    *h = false;
+                }
+            } else {
+                let since = unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(60) {
+                    if let Ok(mut h) = app.state::<AppState>().host_unreachable.lock() {
+                        *h = true;
+                    }
+                }
+            }
+            wipe_overlay::sync(&app);
+        }
+    });
+}
+
 fn watch_page_alive(app: tauri::AppHandle) {
     /// The watchdog's own tick, and the granularity of `silent_for`.
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -552,10 +604,20 @@ fn watch_page_alive(app: tauri::AppHandle) {
                 };
                 guard.map(|at| at.elapsed())
             };
+            // A page that has reported itself hidden (a minimized desktop window,
+            // a backgrounded Android activity) is legitimately silent: do not
+            // count that silence and do not rescue. This is what keeps a
+            // backgrounded phone in its call instead of being kicked to setup.
+            let is_hidden = app
+                .state::<AppState>()
+                .page_hidden
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(false);
             // The address screen heartbeats too, and it is a local page with the
             // overlay on it: only a remote window is ever rescued.
             let on_remote = !window.url().map(|u| is_app_page(&u)).unwrap_or(false);
-            if !on_remote || !window_is_on_screen(&window) {
+            if is_hidden || !on_remote || !window_is_on_screen(&window) {
                 silent_for = std::time::Duration::ZERO;
                 continue;
             }
@@ -1957,6 +2019,9 @@ pub fn run() {
                     if let Ok(mut slot) = for_alive.state::<AppState>().page_alive_at.lock() {
                         *slot = Some(std::time::Instant::now());
                     }
+                    if let Ok(mut hidden) = for_alive.state::<AppState>().page_hidden.lock() {
+                        *hidden = false;
+                    }
                 });
             }
             {
@@ -1964,13 +2029,21 @@ pub fn run() {
                 handle.listen(PAGE_HIDDEN_EVENT, move |_| {
                     // Hidden is not dead: drop the timestamp so the watchdog
                     // stops counting, instead of reading a throttled or frozen
-                    // page as one that has crashed.
+                    // page as one that has crashed. Remember that the page is
+                    // hidden so the watchdog keeps ignoring silence for as long
+                    // as it stays hidden (an Android activity backgrounded for
+                    // minutes must not be rescued).
                     if let Ok(mut slot) = for_hidden.state::<AppState>().page_alive_at.lock() {
                         *slot = None;
+                    }
+                    if let Ok(mut hidden) = for_hidden.state::<AppState>().page_hidden.lock() {
+                        *hidden = true;
                     }
                 });
             }
             watch_page_alive(handle.clone());
+            #[cfg(desktop)]
+            watch_host_reachability(handle.clone());
 
             // F3: the page's desktop-toast requests. Payload is the same shape
             // `showBrowserNotification` emits: {title, body, ttl}.

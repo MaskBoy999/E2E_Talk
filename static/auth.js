@@ -121,7 +121,23 @@ document.addEventListener('DOMContentLoaded', () => {
         // 4) IndexedDB audio cache (ringtone + notification sound blobs).
         try { indexedDB.deleteDatabase('e2e_notif_sound'); } catch (_) {}
     }
-    wipeAllClientData();
+    // Only wipe when there is actually a leftover session to protect against:
+    // a genuine logout/expiry leaves the device key (and usually identity /
+    // hmac keys) in place, so the wipe must run. When storage was reclaimed by
+    // the OS (device key gone, nothing left to leak) there is nothing to
+    // protect and wiping would only destroy whatever survived — including the
+    // preserved media caches — and force a heavier re-login. The explicit
+    // logout marker covers paths that clear the device key too.
+    var _shouldWipe = false;
+    try {
+        if (localStorage.getItem('e2e_session_ended') === '1') _shouldWipe = true;
+        if (new URLSearchParams(window.location.search).get('wiped') === '1') _shouldWipe = true;
+        if (localStorage.getItem('e2e_device_key')) _shouldWipe = true;
+    } catch (_) { _shouldWipe = true; }
+    if (_shouldWipe) {
+        wipeAllClientData();
+    }
+    try { localStorage.removeItem('e2e_session_ended'); } catch (_) {}
 
     // --- Toggle visibility for password inputs ---
     function setupToggleVisibility(btnId, inputId) {

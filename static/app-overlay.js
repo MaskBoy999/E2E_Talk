@@ -73,8 +73,44 @@
 (function () {
     'use strict';
 
-    var HIDDEN_KEY = 'e2eOverlayHidden';
-    var NAME_PREFIX = 'e2echat-overlay:';
+    // The button is no longer always-on: it appears only while the device is
+    // offline or the saved host is unreachable, and disappears again once the
+    // connection comes back. There is nothing to "hide" for a whole run.
+    var _hostReachable = true;
+    var _offlineSince = null;
+
+    function isOfflineNow() {
+        var offline = false;
+        try { if (!navigator.onLine) offline = true; } catch (_) {}
+        if (!_hostReachable) offline = true;
+        if (offline) {
+            if (_offlineSince === null) _offlineSince = Date.now();
+            if (Date.now() - _offlineSince < 60000) return false;
+            return true;
+        }
+        _offlineSince = null;
+        return false;
+    }
+
+    function probeReachability() {
+        if (typeof navigator === 'undefined') return;
+        if (!navigator.onLine) { _hostReachable = false; updateOfflineButton(); return; }
+        var ctrl = null;
+        try { ctrl = new AbortController(); } catch (_) { ctrl = null; }
+        var timer = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (_) {} }, 4000);
+        var opts = { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' };
+        if (ctrl) opts.signal = ctrl.signal;
+        fetch('/', opts).then(function () { _hostReachable = true; }).catch(function () { _hostReachable = false; }).finally(function () { clearTimeout(timer); updateOfflineButton(); });
+    }
+
+    function updateOfflineButton() {
+        try { ensureButton(); } catch (_) {}
+        // If we came back online, drop the page-drawn button.
+        if (!isOfflineNow() && _button && _button.parentNode) {
+            _button.parentNode.removeChild(_button);
+            _button = null;
+        }
+    }
     // The only two keys a wipe keeps. Both are plain numbers set in
     // Settings → Security, and both are worthless to an attacker.
     var KEEP_KEYS = { 'session_duration_seconds': 1, 'reauth_duration_seconds': 1 };
@@ -91,32 +127,8 @@
      * about where the answer came from: 'session' is the normal path, 'name' is
      * the cross-origin hop, and 'none' means "show it".
      */
-    function hiddenState() {
-        try {
-            if (sessionStorage.getItem(HIDDEN_KEY) === '1') return 'session';
-        } catch (_) {}
-        try {
-            if (window.name && window.name.indexOf(NAME_PREFIX) === 0) {
-                return window.name.slice(NAME_PREFIX.length) === 'hidden' ? 'name' : 'none';
-            }
-        } catch (_) {}
-        return 'none';
-    }
-
-    function setHidden(hidden) {
-        try {
-            if (hidden) sessionStorage.setItem(HIDDEN_KEY, '1');
-            else sessionStorage.removeItem(HIDDEN_KEY);
-        } catch (_) {}
-        try {
-            // The carrier that counts (see the file header): a plain string owned
-            // by the browsing context, preserved across every navigation in this
-            // window — including the box's local→remote hop — and gone when the
-            // app is restarted. Nothing else in the app uses it (checked).
-            if (hidden) window.name = NAME_PREFIX + 'hidden';
-            else if (window.name && window.name.indexOf(NAME_PREFIX) === 0) window.name = '';
-        } catch (_) {}
-    }
+    function hiddenState() { return 'none'; }
+    function setHidden(hidden) {}
 
     // ── the wipe ─────────────────────────────────────────────────────────
 
@@ -301,7 +313,7 @@
             '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
             '<button type="button" data-app-wipe-erase style="' + BTN +
             'border-color:#ed4245;background:rgba(237,66,69,0.12);color:#ed4245">Erase everything</button>' +
-            '<button type="button" data-app-wipe-hide style="' + BTN + '">Hide this button</button>' +
+
             '<button type="button" data-app-wipe-cancel style="' + BTN + '">Cancel</button>' +
             '</div>';
         root.appendChild(panel);
@@ -322,12 +334,6 @@
             closePanel();
         });
 
-        panel.querySelector('[data-app-wipe-hide]').addEventListener('click', function () {
-            setHidden(true);
-            closePanel();
-            if (_button && _button.parentNode) _button.parentNode.removeChild(_button);
-            _button = null;
-        });
 
         // Two presses, never one: this is irreversible and the button lives in a
         // corner where a mis-click is easy. The first press arms it, and the
@@ -397,9 +403,9 @@
         // `boot()` already returns early in a browser; this is the gate on the
         // drawing function itself, so no future caller can re-introduce it.
         if (!tauri()) return;
-        if (nativeOverlayOwnsButton()) return; // the shell's own window draws it (desktop)
-        if (hiddenState() !== 'none') return;
+        if (nativeOverlayOwnsButton()) return; // desktop: Rust shows/hides the native window
         if (!document.body) return;
+        if (!isOfflineNow()) return;
         if (_button && _button.isConnected) return;
         buildButton();
     }
@@ -450,6 +456,12 @@
         // desktop a live page is still the thing that can sign out server-side.
         listenForShellWipe();
         ensureButton();
+        // Offline tracking: only draw the wipe button while the device is
+        // offline or the saved host is unreachable.
+        try { probeReachability(); } catch (_) {}
+        try { setInterval(probeReachability, 15000); } catch (_) {}
+        try { window.addEventListener('online', updateOfflineButton); } catch (_) {}
+        try { window.addEventListener('offline', updateOfflineButton); } catch (_) {}
         // Re-assert when the top-level DOM changes, but never after the user hid
         // it (ensureButton() checks that itself). Two shallow observers: the
         // button lives directly under <body>, so a body-level childList watch
