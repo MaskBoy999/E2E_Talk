@@ -70,6 +70,12 @@
         // readable BEFORE any storage key exists (it is what produces one),
         // so encrypting it under that key would be circular.
         'e2e_key_vault': true,
+        // Auth's "a real logout happened" marker (auth.js / chat.js). It must be
+        // readable before any storage key exists — the login page reads it to
+        // decide whether to wipe — so it is a one-character plaintext flag, not
+        // a secret. Encrypting it made the wipe depend on the decrypt key being
+        // ready and identical across the logout and the next page load.
+        'e2e_session_ended': true,
     };
 
     var SESSION_KEY_NAME = '_ssk';
