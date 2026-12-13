@@ -268,6 +268,10 @@ pub struct AppState {
     /// Whether the saved host is currently unreachable. The wipe overlay only
     /// appears after the host has been unreachable for 60 seconds.
     pub host_unreachable: Mutex<bool>,
+    /// Epoch millis when the saved host was first found unreachable this run
+    /// (mobile). `None` while the host is reachable or unknown. Used by the
+    /// page to start the 60-second offline timer at launch.
+    pub host_unreachable_since_ms: Mutex<Option<u64>>,
 }
 
 // ── Certificate pinning helpers ──────────────────────────────────────────
@@ -396,6 +400,9 @@ fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
             if cert_probe::fingerprint_of_classified(&url).is_ok() {
                 // Somewhere behind that error page the host has appeared; load
                 // the app for real, still without asking for anything.
+                if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
+                    *ts = None;
+                }
                 eprintln!("saved host {url} answered again; loading the app");
                 match url.parse::<tauri::Url>() {
                     Ok(parsed) => {
@@ -582,6 +589,8 @@ fn watch_host_reachability(app: tauri::AppHandle) {
     });
 }
 
+#[allow(dead_code)]
+#[cfg(desktop)]
 fn watch_page_alive(app: tauri::AppHandle) {
     /// The watchdog's own tick, and the granularity of `silent_for`.
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1379,7 +1388,9 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn get_config(state: tauri::State<'_, AppState>) -> Config {
-    state.cfg.lock().unwrap().clone()
+    let mut cfg = state.cfg.lock().unwrap().clone();
+    cfg.host_unreachable_since_ms = *state.host_unreachable_since_ms.lock().unwrap();
+    cfg
 }
 
 /// The reason the last launch fell back to this setup screen, or `None`.
@@ -1587,6 +1598,9 @@ async fn save_config(
     // This launch works — drop any stale failure the setup screen is showing.
     if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
         *slot = None;
+    }
+    if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
+        *ts = None;
     }
     if let Some(w) = app.get_webview_window(SETUP_LABEL) {
         let _ = w.close();
@@ -1925,10 +1939,16 @@ pub fn run() {
                 Launch::App => Some(url),
                 Launch::Setup => {
                     eprintln!("nothing is listening at {url}; showing setup");
+                    if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
+                        *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
+                    }
                     None
                 }
                 Launch::AppUnconfirmed => {
                     eprintln!("saved host {url} did not answer yet; opening the app and watching");
+                    if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
+                        *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
+                    }
                     watch_unconfirmed_host(handle.clone(), url.clone());
                     Some(url)
                 }
@@ -1944,8 +1964,16 @@ pub fn run() {
                         if let Ok(mut slot) = handle.state::<AppState>().startup_error.lock() {
                             *slot = Some(e);
                         }
+                        if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
+                            *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
+                        }
                         let _ = open_setup(&handle);
                     } else {
+                        // The host answered this launch — forget any unreachable
+                        // stamp from an earlier run of this process.
+                        if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
+                            *ts = None;
+                        }
                         // Desktop opens the window straight at the host, so a
                         // host that is not there leaves the WebView's own error
                         // page — no scripts, no wipe overlay. Watch it from
@@ -2041,7 +2069,14 @@ pub fn run() {
                     }
                 });
             }
-            watch_page_alive(handle.clone());
+            // The page watchdog's auto-rescue to the setup screen is disabled on
+            // every platform: an automatic redirect there is indistinguishable
+            // from a wipe to the user (the chat origin's data becomes
+            // unreachable) and pre-empts the manual "clear all data" button.
+            // Launch-time handling (watch_unconfirmed_host / launch_for) still
+            // routes a dead host to the setup screen, and the native overlay /
+            // in-page button appear after 60 s offline. Desktop-only
+            // watch_host_reachability still drives the native overlay.
             #[cfg(desktop)]
             watch_host_reachability(handle.clone());
 

@@ -138,6 +138,18 @@
             if (p && typeof p.then === 'function') {
                 p.then(function (cfg) {
                     if (cfg && cfg.server_url) _hostUrl = cfg.server_url;
+                    // Start the 60-second offline timer from when the host was
+                    // first found unreachable this run, not from when this page
+                    // happened to load (which may be 30+ s later on Android).
+                    try {
+                        if (cfg && cfg.host_unreachable_since_ms) {
+                            var ts = Number(cfg.host_unreachable_since_ms);
+                            if (isFinite(ts) && ts > 0) {
+                                if (ts > Date.now()) ts = Date.now();
+                                _offlineSince = ts;
+                            }
+                        }
+                    } catch (_) {}
                     // Re-probe once the saved host is known: on a bundled page
                     // (e.g. the Android setup screen) '/' is the page itself and
                     // always answers, so without this the offline button would
