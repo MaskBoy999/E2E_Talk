@@ -78,8 +78,33 @@
     // connection comes back. There is nothing to "hide" for a whole run.
     var _hostReachable = true;
     var _offlineSince = null;
+    // On the box's address screen (a local page) there is no same-origin host
+    // to probe, so probe the saved address instead of '/'. Filled in lazily.
+    var _hostUrl = null;
+
+    function hasSavedHost() {
+        // A page served by the remote server always has a host (its own origin),
+        // so the button may appear there. A bundled page (tauri.localhost) only
+        // has a host when one is saved or typed into the address field.
+        try {
+            var href = String(window.location.href || '');
+            if (href.indexOf('tauri.localhost') === -1 && href.indexOf('tauri://') === -1) {
+                return true;
+            }
+        } catch (_) {}
+        try {
+            var input = document.getElementById('server-url');
+            if (input && input.value && input.value.trim()) return true;
+        } catch (_) {}
+        if (_hostUrl) return true;
+        return false;
+    }
 
     function isOfflineNow() {
+        // No saved host means nothing to recover: the button is only for a
+        // saved connection that has gone unreachable, so do not show it on a
+        // setup screen with no address entered.
+        if (!hasSavedHost()) { _offlineSince = null; return false; }
         var offline = false;
         try { if (!navigator.onLine) offline = true; } catch (_) {}
         if (!_hostReachable) offline = true;
@@ -92,15 +117,64 @@
         return false;
     }
 
+    function normalizeHostUrl(raw) {
+        var input = (raw || '').trim();
+        if (!input) return null;
+        var v = /^https?:\/\//i.test(input) ? input : 'https://' + input;
+        try {
+            var u = new URL(v);
+            if (!/:[0-9]+(\/|$|\?|#)/.test(input)) u.port = '3443';
+            return u.origin;
+        } catch (_) {
+            return v;
+        }
+    }
+
+    function loadHostUrl() {
+        var t = tauri();
+        if (!t || !t.core || typeof t.core.invoke !== 'function') return;
+        try {
+            var p = t.core.invoke('get_config');
+            if (p && typeof p.then === 'function') {
+                p.then(function (cfg) {
+                    if (cfg && cfg.server_url) _hostUrl = cfg.server_url;
+                    // Re-probe once the saved host is known: on a bundled page
+                    // (e.g. the Android setup screen) '/' is the page itself and
+                    // always answers, so without this the offline button would
+                    // never appear when the saved host is unreachable.
+                    try { probeReachability(); } catch (_) {}
+                }).catch(function () {});
+            }
+        } catch (_) {}
+    }
+
+    function probeTarget() {
+        try {
+            var input = document.getElementById('server-url');
+            if (input && input.value && input.value.trim()) {
+                var n = normalizeHostUrl(input.value);
+                if (n) return n;
+            }
+        } catch (_) {}
+        if (_hostUrl) return _hostUrl;
+        return '/';
+    }
+
     function probeReachability() {
         if (typeof navigator === 'undefined') return;
         if (!navigator.onLine) { _hostReachable = false; updateOfflineButton(); return; }
+        var target = probeTarget();
+        var sameOrigin = (target === '/' || (function () {
+            try { return new URL(target, window.location.href).origin === window.location.origin; } catch (_) { return false; }
+        })());
         var ctrl = null;
         try { ctrl = new AbortController(); } catch (_) { ctrl = null; }
         var timer = setTimeout(function () { try { if (ctrl) ctrl.abort(); } catch (_) {} }, 4000);
-        var opts = { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' };
+        var opts = { method: 'HEAD', cache: 'no-store', mode: sameOrigin ? 'same-origin' : 'no-cors' };
+        if (!sameOrigin) opts.credentials = 'omit';
+        else opts.credentials = 'same-origin';
         if (ctrl) opts.signal = ctrl.signal;
-        fetch('/', opts).then(function () { _hostReachable = true; }).catch(function () { _hostReachable = false; }).finally(function () { clearTimeout(timer); updateOfflineButton(); });
+        fetch(target, opts).then(function () { _hostReachable = true; }).catch(function () { _hostReachable = false; }).finally(function () { clearTimeout(timer); updateOfflineButton(); });
     }
 
     function updateOfflineButton() {
@@ -455,6 +529,7 @@
         // on every platform: on a phone the page still owns the button, and on
         // desktop a live page is still the thing that can sign out server-side.
         listenForShellWipe();
+        try { loadHostUrl(); } catch (_) {}
         ensureButton();
         // Offline tracking: only draw the wipe button while the device is
         // offline or the saved host is unreachable.
