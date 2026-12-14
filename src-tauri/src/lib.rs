@@ -352,6 +352,30 @@ fn launch_for(url: &str) -> Launch {
     launch_for_probe(cert_probe::fingerprint_of_classified(url))
 }
 
+/// Quick TCP-level check whether `url`'s host:port accepts a connection within
+/// `timeout`. Used by the launch watchers so a redirect to the setup screen
+/// happens before the WebView's own error page takes over. Does not verify the
+/// certificate — that is still done by the full fingerprint probe when needed.
+fn host_tcp_up(url: &str, timeout: std::time::Duration) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port().unwrap_or(443);
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Watch an *unconfirmed* host from behind the app window that was just opened.
 ///
 /// The launch is deliberately not delayed by this: the window opens immediately,
@@ -397,19 +421,27 @@ fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
                 return;
             }
 
-            if cert_probe::fingerprint_of_classified(&url).is_ok() {
+            if host_tcp_up(&url, std::time::Duration::from_secs(2)) {
                 // Somewhere behind that error page the host has appeared; load
                 // the app for real, still without asking for anything.
                 if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
                     *ts = None;
                 }
                 eprintln!("saved host {url} answered again; loading the app");
-                match url.parse::<tauri::Url>() {
-                    Ok(parsed) => {
-                        let _ = window.navigate(parsed);
+                let app2 = app.clone();
+                let url2 = url.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(window) = app2.get_webview_window(MAIN_LABEL) {
+                        match url2.parse::<tauri::Url>() {
+                            Ok(parsed) => {
+                                if let Err(e) = window.navigate(parsed) {
+                                    eprintln!("could not re-open {url2}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("could not parse {url2}: {e}"),
+                        }
                     }
-                    Err(e) => eprintln!("could not re-open {url}: {e}"),
-                }
+                });
                 return;
             }
         }
@@ -423,7 +455,16 @@ fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
                  Tailscale is connected on this device, then save this address again."
             ));
         }
-        let _ = open_setup_in_main(&app);
+        let app2 = app.clone();
+        let res = app.run_on_main_thread(move || {
+            match open_setup_in_main(&app2) {
+                Ok(_) => eprintln!("open_setup_in_main ok"),
+                Err(e) => eprintln!("open_setup_in_main failed: {e}"),
+            }
+        });
+        if let Err(e) = res {
+            eprintln!("run_on_main_thread failed: {e:?}");
+        }
     });
 }
 
@@ -478,6 +519,13 @@ fn watch_closed_host(app: tauri::AppHandle, url: String) {
                 return;
             }
 
+            // Fast path: a TCP connect that succeeds means the host is up,
+            // even if the full TLS probe would take its 5 s budget. This keeps
+            // the redirect to the setup screen ahead of the WebView's own error
+            // page.
+            if host_tcp_up(&url, std::time::Duration::from_secs(2)) {
+                return; // it answered; the app page is on its way
+            }
             match cert_probe::fingerprint_of_classified(&url) {
                 Ok(_) => return, // it answered; the app page is on its way
                 // Nothing is listening. No amount of waiting will change that,
@@ -496,7 +544,12 @@ fn watch_closed_host(app: tauri::AppHandle, url: String) {
                  then save this address again."
             ));
         }
-        let _ = open_setup_in_main(&app);
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Err(e) = open_setup_in_main(&app2) {
+                eprintln!("open_setup_in_main failed: {e}");
+            }
+        });
     });
 }
 
@@ -590,7 +643,6 @@ fn watch_host_reachability(app: tauri::AppHandle) {
 }
 
 #[allow(dead_code)]
-#[cfg(desktop)]
 fn watch_page_alive(app: tauri::AppHandle) {
     /// The watchdog's own tick, and the granularity of `silent_for`.
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2079,6 +2131,13 @@ pub fn run() {
             // watch_host_reachability still drives the native overlay.
             #[cfg(desktop)]
             watch_host_reachability(handle.clone());
+            // On Android there is no native overlay window, so the only way the
+            // "clear all data" button can reach the screen is the setup page.
+            // Re-enable the page watchdog there as a fallback: a WebView error
+            // page runs no script and never heartbeats, so it gets rescued to
+            // the setup page, where the button appears after 60 s offline.
+            #[cfg(not(desktop))]
+            watch_page_alive(handle.clone());
 
             // F3: the page's desktop-toast requests. Payload is the same shape
             // `showBrowserNotification` emits: {title, body, ttl}.
