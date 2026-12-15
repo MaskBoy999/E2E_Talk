@@ -155,6 +155,7 @@
                     // (e.g. the Android setup screen) '/' is the page itself and
                     // always answers, so without this the offline button would
                     // never appear when the saved host is unreachable.
+                    try { ensureButton(); } catch (_) {}
                     try { probeReachability(); } catch (_) {}
                     try {
                         if (!_probeInterval) {
@@ -557,6 +558,9 @@
         // own '/' cannot masquerade as a reachable saved host.
         try { window.addEventListener('online', updateOfflineButton); } catch (_) {}
         try { window.addEventListener('offline', updateOfflineButton); } catch (_) {}
+        // Make sure the button appears once the 60-second offline window has
+        // elapsed, even if no probe or visibility event fires to trigger it.
+        try { setInterval(function () { try { ensureButton(); } catch (_) {} }, 5000); } catch (_) {}
         // Re-assert when the top-level DOM changes, but never after the user hid
         // it (ensureButton() checks that itself). Two shallow observers: the
         // button lives directly under <body>, so a body-level childList watch
