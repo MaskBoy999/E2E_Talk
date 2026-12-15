@@ -310,7 +310,6 @@ fn pin_mismatch(pinned: Option<&str>, probed: Result<String, String>) -> Option<
 }
 
 /// What a cold start concluded about the saved address.
-#[cfg(not(desktop))]
 #[derive(Debug, PartialEq, Eq)]
 enum Launch {
     /// The host answered — open the app window.
@@ -324,19 +323,7 @@ enum Launch {
 }
 
 /// Which screen a saved address should open, given one probe result.
-///
-/// This is the whole of the box's relaunch rule, and it exists because the rule
-/// used to be "the probe did not succeed → show the address screen". On a phone
-/// that is the wrong answer most of the time: Tailscale needs a moment to come
-/// up after a cold boot, and the box then demanded the address be typed again
-/// even though the saved one was perfectly correct — with the user's session
-/// gone, because the app window never opened. Only a **refusal** is evidence
-/// that there is genuinely nothing at that IP/port; anything else (a timeout, a
-/// DNS answer that never comes, a TLS failure) is "could not tell yet".
-///
-/// Pure, so the rule is unit-tested rather than argued about — see
-/// `saved_address_routing_never_strands_the_user`.
-#[cfg(not(desktop))]
+#[cfg_attr(not(desktop), allow(dead_code))]
 fn launch_for_probe(probe: Result<String, cert_probe::ProbeFailure>) -> Launch {
     match probe {
         Ok(_) => Launch::App,
@@ -347,7 +334,6 @@ fn launch_for_probe(probe: Result<String, cert_probe::ProbeFailure>) -> Launch {
 
 /// Probe the saved address for the launch decision. Bounded by the connect/read
 /// timeouts in `cert_probe`.
-#[cfg(not(desktop))]
 fn launch_for(url: &str) -> Launch {
     launch_for_probe(cert_probe::fingerprint_of_classified(url))
 }
@@ -396,56 +382,7 @@ fn host_tcp_up(url: &str, timeout: std::time::Duration) -> bool {
 /// they asked for it deliberately through *Settings → Change server address*,
 /// and nothing should yank it away mid-typing).
 #[cfg(not(desktop))]
-fn watch_host_for_autoload(app: tauri::AppHandle, url: String) {
-    // Poll the saved host for ~30 s. If it answers, take the user into the app
-    // automatically (navigating from the local setup page, which is reliable,
-    // unlike redirecting a WebView that is sitting on its own error page). If it
-    // never answers, leave them on the address screen with manual control.
-    std::thread::spawn(move || {
-        for _ in 0..12 {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
-
-            let saved = app
-                .state::<AppState>()
-                .cfg
-                .lock()
-                .ok()
-                .and_then(|c| c.server_url.clone());
-            if saved.as_deref() != Some(url.as_str()) {
-                return; // the user changed the address
-            }
-
-            if host_tcp_up(&url, std::time::Duration::from_secs(2)) {
-                if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
-                    *ts = None;
-                }
-                eprintln!("saved host {url} answered; loading the app");
-                let app2 = app.clone();
-                let url2 = url.clone();
-                let _ = app.run_on_main_thread(move || {
-                    if let Some(window) = app2.get_webview_window(MAIN_LABEL) {
-                        // Only take over when we are still on a local page, so a
-                        // user who has since opened the chat is not yanked away.
-                        if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
-                            match url2.parse::<tauri::Url>() {
-                                Ok(parsed) => {
-                                    if let Err(e) = window.navigate(parsed) {
-                                        eprintln!("could not load {url2}: {e}");
-                                    }
-                                }
-                                Err(e) => eprintln!("could not parse {url2}: {e}"),
-                            }
-                        }
-                    }
-                });
-                return;
-            }
-        }
-        eprintln!("saved host {url} never answered during autoload wait; staying on setup");
-    });
-}
-
-#[cfg(not(desktop))]
+#[allow(dead_code)]
 fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
     std::thread::spawn(move || {
         // 12 × 2.5 s ≈ 30 s. Long enough for a phone's Tailscale to come up,
@@ -2031,12 +1968,9 @@ pub fn run() {
             // still escape from). Cost on the happy path is one extra TLS
             // handshake, because `open_main` probes again for the pin.
             let saved_url = cfg.server_url.clone();
-            // Mobile routing rule (see `launch_for_probe`): a refused address —
-            // and only a refused address — goes to the setup screen. A host that
-            // could not be reached yet opens the app window anyway and is watched
-            // from behind, because re-typing a correct address is not a fix for
-            // "Tailscale has not finished starting".
-            #[cfg(not(desktop))]
+            // Same routing on every platform: a refused address goes to the setup
+            // screen; an unreachable (but not refused) one shows setup too so the
+            // wipe button can appear there after 60 s offline.
             let saved_url = saved_url.and_then(|url| match launch_for(&url) {
                 Launch::App => Some(url),
                 Launch::Setup => {
@@ -2050,18 +1984,14 @@ pub fn run() {
                     // Show the address screen straight away instead of opening the
                     // app window at an unreachable host: the WebView's own error page
                     // runs no script, so the "clear all data" button (which lives
-                    // on the local setup page) could never appear there, and the
-                    // redirect that was meant to rescue it did not take effect on
-                    // Android. The setup screen is a local page, so the button can
-                    // appear after 60 s offline, and the user keeps manual control.
-                    eprintln!("saved host {url} did not answer yet; showing setup and watching for it");
+                    // on the local setup page) could never appear there. The setup
+                    // screen is a local page, so the button can appear after 60 s
+                    // offline, and the user keeps manual control — no automatic
+                    // navigation into the app.
+                    eprintln!("saved host {url} did not answer yet; showing setup");
                     if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
                         *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
                     }
-                    // If Tailscale finishes starting within ~30 s, take the user
-                    // into the app automatically; otherwise they stay on the
-                    // address screen with manual control.
-                    watch_host_for_autoload(handle.clone(), url.clone());
                     None
                 }
             });
@@ -2191,13 +2121,12 @@ pub fn run() {
             // watch_host_reachability still drives the native overlay.
             #[cfg(desktop)]
             watch_host_reachability(handle.clone());
-            // On Android there is no native overlay window, so the only way the
-            // "clear all data" button can reach the screen is the setup page.
-            // Re-enable the page watchdog there as a fallback: a WebView error
-            // page runs no script and never heartbeats, so it gets rescued to
-            // the setup page, where the button appears after 60 s offline.
-            #[cfg(not(desktop))]
-            watch_page_alive(handle.clone());
+            // No automatic rescue on any platform: the user asked for a manual
+            // button, not an automatic redirect that looks like a wipe. The
+            // setup screen is shown up front when the host is unreachable
+            // (launch_for / AppUnconfirmed), so the button can appear there
+            // after 60 s offline without any watchdog navigation.
+            // (watch_page_alive intentionally not started.)
 
             // F3: the page's desktop-toast requests. Payload is the same shape
             // `showBrowserNotification` emits: {title, body, ttl}.

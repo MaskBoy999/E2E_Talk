@@ -81,6 +81,7 @@
     // On the box's address screen (a local page) there is no same-origin host
     // to probe, so probe the saved address instead of '/'. Filled in lazily.
     var _hostUrl = null;
+    var _probeInterval = null;
 
     function hasSavedHost() {
         // A page served by the remote server always has a host (its own origin),
@@ -155,7 +156,14 @@
                     // always answers, so without this the offline button would
                     // never appear when the saved host is unreachable.
                     try { probeReachability(); } catch (_) {}
-                }).catch(function () {});
+                    try {
+                        if (!_probeInterval) {
+                            _probeInterval = setInterval(probeReachability, 15000);
+                        }
+                    } catch (_) {}
+                }).catch(function () {
+                    try { probeReachability(); } catch (_) {}
+                });
             }
         } catch (_) {}
     }
@@ -544,9 +552,9 @@
         try { loadHostUrl(); } catch (_) {}
         ensureButton();
         // Offline tracking: only draw the wipe button while the device is
-        // offline or the saved host is unreachable.
-        try { probeReachability(); } catch (_) {}
-        try { setInterval(probeReachability, 15000); } catch (_) {}
+        // offline or the saved host is unreachable. Probing starts in
+        // loadHostUrl() once the saved host is known, so a bundled page's
+        // own '/' cannot masquerade as a reachable saved host.
         try { window.addEventListener('online', updateOfflineButton); } catch (_) {}
         try { window.addEventListener('offline', updateOfflineButton); } catch (_) {}
         // Re-assert when the top-level DOM changes, but never after the user hid
