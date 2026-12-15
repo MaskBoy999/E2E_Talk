@@ -30,6 +30,10 @@ const COMMANDS: &[&str] = &[
     // copy"/export has to be written by native code. Rust on desktop (the
     // user's Downloads dir), MediaStore in Kotlin on Android.
     "saveFile",
+    // Wipe every WebView's browsing data (cookies, localStorage, IndexedDB,
+    // caches) before the shell forgets the saved connection on "Clear all app
+    // data". Android in Kotlin, desktop in Rust.
+    "wipeAllBrowsingData",
 ];
 
 fn main() {

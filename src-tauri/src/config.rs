@@ -22,12 +22,6 @@ pub struct Config {
     /// The server uses a self-signed cert, so pinning the fingerprint is what
     /// lets us reject a swapped/MITM certificate instead of trusting anything.
     pub pinned_cert_sha256: Option<String>,
-    /// Epoch millis when the saved host was first found unreachable this run.
-    /// Transient: never persisted (always `None` on disk). The page uses it to
-    /// start the 60-second offline timer at launch instead of when the setup
-    /// screen happens to load.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_unreachable_since_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -37,7 +31,6 @@ impl Default for Config {
             auto_start: false,
             minimize_to_tray: true,
             pinned_cert_sha256: None,
-            host_unreachable_since_ms: None,
         }
     }
 }

@@ -36,6 +36,7 @@ which is what stops Doze from quietly ending an ongoing call.
 - `allow-captionsStop`
 - `allow-copyFileToClipboard`
 - `allow-saveFile`
+- `allow-wipeAllBrowsingData`
 
 ## Permission Table
 
@@ -536,6 +537,32 @@ Enables the vibrate command without any pre-configured scope.
 <td>
 
 Denies the vibrate command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`box-shell:allow-wipeAllBrowsingData`
+
+</td>
+<td>
+
+Enables the wipeAllBrowsingData command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`box-shell:deny-wipeAllBrowsingData`
+
+</td>
+<td>
+
+Denies the wipeAllBrowsingData command without any pre-configured scope.
 
 </td>
 </tr>

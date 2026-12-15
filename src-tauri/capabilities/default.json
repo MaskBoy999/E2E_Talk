@@ -7,6 +7,7 @@
     "core:default",
     "notification:default",
     "autostart:default",
-    "desktop-control:default"
+    "desktop-control:default",
+    "box-shell:default"
   ]
 }

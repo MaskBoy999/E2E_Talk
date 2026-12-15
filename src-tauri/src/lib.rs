@@ -18,12 +18,6 @@ mod config;
 #[cfg(windows)]
 mod win_webview;
 
-// Desktop: the native always-on "clear all app data" overlay window. See the
-// module docs — it exists so the wipe control (and the wipe itself) survives
-// the WebView's own error page, a blank/grey boot and a host that is gone for
-// good, none of which can run a page script to draw one.
-#[cfg(desktop)]
-mod wipe_overlay;
 // Desktop toast with an OS-enforced expiration (F3): the notification plugin
 // has no close on desktop, so `box:notify` bypasses it on Windows.
 #[cfg(desktop)]
@@ -50,6 +44,7 @@ use config::Config;
 const MAIN_LABEL: &str = "main";
 const SETUP_LABEL: &str = "setup";
 const SETUP_PAGE: &str = "box-setup.html";
+const OFFLINE_PAGE: &str = "offline.html";
 
 /// Event the web app's *Settings → Connection* tab emits to ask for the setup
 /// screen. It has to be an event and not a command: the main window renders the
@@ -58,95 +53,7 @@ const SETUP_PAGE: &str = "box-setup.html";
 /// origin does get).
 const CHANGE_SERVER_EVENT: &str = "box:change-server";
 
-/// The always-on "clear all app data" overlay (`static/app-overlay.js`) has
-/// erased the page's own storage and signed the account out; what is left is the
-/// one thing a page cannot reach — the *connection*, which lives in this shell's
-/// config file (server address + the pinned certificate). Without this the next
-/// launch would open the app window straight back at the old host.
-const CLEAR_CONNECTION_EVENT: &str = "box:clear-connection";
 
-/// The running page's liveness beacon, and the pair of events that bracket it.
-///
-/// The one state this shell cannot otherwise see is a main window showing the
-/// WebView's **own** error page ("can't reach this page", `ERR_CONNECTION_
-/// REFUSED`). That page runs no script at all, so `static/app-overlay.js` never
-/// executes and the always-on "clear all app data" control is the first thing to
-/// disappear — exactly when the saved server has gone away for good and the user
-/// most needs a way back to the address screen. From Rust the window still looks
-/// perfect: visible, focused, its URL still the remote address, no error
-/// reported anywhere.
-///
-/// So the overlay emits [`PAGE_ALIVE_EVENT`] every few seconds while it is
-/// running and visible, and [`PAGE_HIDDEN_EVENT`] when the page is hidden (a
-/// minimized desktop window, a backgrounded Android activity — where timers are
-/// throttled or frozen and silence means nothing). `watch_page_alive` treats
-/// *visible* silence as "this is the error page" and puts the window back on the
-/// bundled address screen, which is a local page and therefore does run the
-/// overlay. A page that never reports at all is watched the same way once the
-/// launch watchers (`watch_closed_host` / `watch_unconfirmed_host`) have had
-/// their half-minute, so a page that died while the window was minimized cannot
-/// leave the user stuck either — see [`PAGE_ALIVE_STARTUP_GRACE`].
-const PAGE_ALIVE_EVENT: &str = "box:page-alive";
-const PAGE_HIDDEN_EVENT: &str = "box:page-hidden";
-
-/// How long a **visible** page may be silent before the shell assumes it is the
-/// WebView's own error page. Long enough to survive a stall, short enough that
-/// the wait is not itself the complaint.
-const PAGE_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
-
-/// How long the app runs before a window that is on the remote address and has
-/// **never** heard from the page is treated as one the user is stuck behind.
-///
-/// The launch path owns the first half-minute and is the more precise answer
-/// there (`watch_closed_host` / `watch_unconfirmed_host` probe the host
-/// directly, and a refused port is certain on the first pass). This grace is the
-/// backstop for what that path cannot see — a page that died while the window
-/// was hidden or minimized, where the launch watcher has already returned and no
-/// beacon was ever missed because none was ever recorded.
-const PAGE_ALIVE_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(40);
-
-/// Everything the watchdog decides, as a pure function, so the rule can be
-/// tested without a window, a thread or a WebView.
-///
-/// `since_beacon` is how long ago the page last reported itself
-/// ([`PAGE_ALIVE_EVENT`]), or `None` when it has never reported at all.
-/// `silent_for` is how long the window has been on screen, on the remote
-/// address, and without a report. `running_for` is how long the app has been up.
-fn page_has_stopped(
-    since_beacon: Option<std::time::Duration>,
-    silent_for: std::time::Duration,
-    running_for: std::time::Duration,
-) -> bool {
-    match since_beacon {
-        // It reported, then it stopped: whatever is in the window now — the
-        // WebView's error page, or a page that hung — is not the app.
-        Some(since) => since >= PAGE_ALIVE_TIMEOUT,
-        // It has never reported. Past the launch grace that is no longer "still
-        // starting": no page this app serves stays silent for half a minute, so
-        // the window is on the error page, on a page that failed to run, or on
-        // nothing at all.
-        None => running_for >= PAGE_ALIVE_STARTUP_GRACE && silent_for >= PAGE_ALIVE_TIMEOUT,
-    }
-}
-
-/// Whether the main window is somewhere the user can see it, and so a page that
-/// has gone quiet has *stopped* rather than been parked.
-///
-/// A minimized desktop window and a hidden-to-tray one both stop their timers
-/// legitimately (`box:page-hidden`), and a backgrounded Android activity does
-/// too — so silence there means nothing at all.
-#[cfg(desktop)]
-fn window_is_on_screen(window: &tauri::WebviewWindow) -> bool {
-    let visible = window.is_visible().unwrap_or(true);
-    let minimized = window.is_minimized().unwrap_or(false);
-    visible && !minimized
-}
-#[cfg(not(desktop))]
-fn window_is_on_screen(_window: &tauri::WebviewWindow) -> bool {
-    // Android reports the window as visible even while the activity is
-    // backgrounded; `box:page-hidden` is what covers that case.
-    true
-}
 
 /// Event the page raises to ask for a **desktop** toast (audit fix F3,
 /// `FEATURE_PLAN.md`). An event rather than an app command for the same reason
@@ -245,33 +152,10 @@ pub struct AppState {
     /// Why the last launch could not open the app window, if it could not.
     ///
     /// Startup falls back to the setup screen when the saved host is broken
-    /// (certificate changed, address dead), and until this existed that fallback
-    /// was silent: the user just saw the address screen again. On a phone there
-    /// is no console to read, so the reason has to reach the page.
+    /// (certificate changed), and until this existed that fallback was silent:
+    /// the user just saw the address screen again. On a phone there is no
+    /// console to read, so the reason has to reach the page.
     pub startup_error: Mutex<Option<String>>,
-    /// When the running page last said it was alive (`PAGE_ALIVE_EVENT`), or
-    /// `None` when it has never spoken or is currently hidden. See
-    /// [`watch_page_alive`].
-    pub page_alive_at: Mutex<Option<std::time::Instant>>,
-    /// Whether the page has reported itself hidden (`PAGE_HIDDEN_EVENT`). While
-    /// true the watchdog must not count silence: a backgrounded Android activity
-    /// (or a minimized window) stops its timers legitimately, and rescueing it
-    /// would kick the user out of the app and out of any call in progress.
-    pub page_hidden: Mutex<bool>,
-    /// The native wipe overlay (desktop, `wipe_overlay.rs`): hidden for the
-    /// rest of this run when the user presses "Hide this button". In memory on
-    /// purpose — a fresh launch always has the button back.
-    pub wipe_overlay_hidden: Mutex<bool>,
-    /// Whether the overlay is showing its panel (expanded) rather than the
-    /// button, so geometry and re-sync agree with what the page is showing.
-    pub wipe_panel_open: Mutex<bool>,
-    /// Whether the saved host is currently unreachable. The wipe overlay only
-    /// appears after the host has been unreachable for 60 seconds.
-    pub host_unreachable: Mutex<bool>,
-    /// Epoch millis when the saved host was first found unreachable this run
-    /// (mobile). `None` while the host is reachable or unknown. Used by the
-    /// page to start the 60-second offline timer at launch.
-    pub host_unreachable_since_ms: Mutex<Option<u64>>,
 }
 
 // ── Certificate pinning helpers ──────────────────────────────────────────
@@ -309,34 +193,6 @@ fn pin_mismatch(pinned: Option<&str>, probed: Result<String, String>) -> Option<
     }
 }
 
-/// What a cold start concluded about the saved address.
-#[derive(Debug, PartialEq, Eq)]
-enum Launch {
-    /// The host answered — open the app window.
-    App,
-    /// The host answered *and refused*: nothing is listening there, so the only
-    /// screen that can fix it is the address screen.
-    Setup,
-    /// No answer at all. Open the app window anyway (see [`launch_for_probe`])
-    /// and watch from behind it in case the host never turns up.
-    AppUnconfirmed,
-}
-
-/// Which screen a saved address should open, given one probe result.
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn launch_for_probe(probe: Result<String, cert_probe::ProbeFailure>) -> Launch {
-    match probe {
-        Ok(_) => Launch::App,
-        Err(cert_probe::ProbeFailure::Refused) => Launch::Setup,
-        Err(cert_probe::ProbeFailure::Unknown(_)) => Launch::AppUnconfirmed,
-    }
-}
-
-/// Probe the saved address for the launch decision. Bounded by the connect/read
-/// timeouts in `cert_probe`.
-fn launch_for(url: &str) -> Launch {
-    launch_for_probe(cert_probe::fingerprint_of_classified(url))
-}
 
 /// Quick TCP-level check whether `url`'s host:port accepts a connection within
 /// `timeout`. Used by the launch watchers so a redirect to the setup screen
@@ -362,327 +218,64 @@ fn host_tcp_up(url: &str, timeout: std::time::Duration) -> bool {
     false
 }
 
-/// Watch an *unconfirmed* host from behind the app window that was just opened.
+/// Watch the saved host and show the offline recovery page after one minute.
 ///
-/// The launch is deliberately not delayed by this: the window opens immediately,
-/// which is what was asked for. The problem it solves is the one the old
-/// behaviour was avoiding — a phone has no tray and no address bar, so an app
-/// window sitting on the WebView's own error page used to have no way out at all.
+/// Runs on every platform. The shell owns the 60-second rule: after the saved
+/// server has been unreachable for 60 seconds, the main window is pointed at
+/// the bundled `static/offline.html` page, which draws the "Clear all app data"
+/// button from the start. The button never exists on the website because that
+/// page only shows it when `window.__TAURI__` is present.
 ///
-/// So, off the main thread and with no effect on startup time:
-///
-/// * if the host answers within ~30 s (Tailscale finishing its own start-up is
-///   the usual reason it did not answer yet), the window is pointed at it again
-///   and the app simply loads — the user never sees the address screen;
-/// * if it never answers, the address screen is shown *with the reason*, which
-///   is the only place an address can be corrected on a phone.
-///
-/// It gives up as soon as the user has taken over: the saved address changed, or
-/// the window is showing one of the app's own bundled pages (the setup screen —
-/// they asked for it deliberately through *Settings → Change server address*,
-/// and nothing should yank it away mid-typing).
-#[cfg(not(desktop))]
-#[allow(dead_code)]
-fn watch_unconfirmed_host(app: tauri::AppHandle, url: String) {
-    std::thread::spawn(move || {
-        // 12 × 2.5 s ≈ 30 s. Long enough for a phone's Tailscale to come up,
-        // short enough that the address screen still appears in the same launch.
-        for _ in 0..12 {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
-
-            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
-                return; // closed, or the app is shutting down
-            };
-            // The user has moved on: another address was saved, or they opened
-            // the address screen themselves.
-            let saved = app
-                .state::<AppState>()
-                .cfg
-                .lock()
-                .ok()
-                .and_then(|c| c.server_url.clone());
-            if saved.as_deref() != Some(url.as_str()) {
-                return;
-            }
-            if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
-                return;
-            }
-
-            if host_tcp_up(&url, std::time::Duration::from_secs(2)) {
-                // Somewhere behind that error page the host has appeared; load
-                // the app for real, still without asking for anything.
-                if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
-                    *ts = None;
-                }
-                eprintln!("saved host {url} answered again; loading the app");
-                let app2 = app.clone();
-                let url2 = url.clone();
-                let _ = app.run_on_main_thread(move || {
-                    if let Some(window) = app2.get_webview_window(MAIN_LABEL) {
-                        match url2.parse::<tauri::Url>() {
-                            Ok(parsed) => {
-                                if let Err(e) = window.navigate(parsed) {
-                                    eprintln!("could not re-open {url2}: {e}");
-                                }
-                            }
-                            Err(e) => eprintln!("could not parse {url2}: {e}"),
-                        }
-                    }
-                });
-                return;
-            }
-        }
-
-        // Never answered. Say why on the address screen, which is the only
-        // screen on a phone that can do anything about it.
-        eprintln!("saved host {url} never answered; showing setup");
-        if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
-            *slot = Some(format!(
-                "Nothing answered at {url}. Check that the host is running and that \
-                 Tailscale is connected on this device, then save this address again."
-            ));
-        }
-        let app2 = app.clone();
-        let res = app.run_on_main_thread(move || {
-            match open_setup_in_main(&app2) {
-                Ok(_) => eprintln!("open_setup_in_main ok"),
-                Err(e) => eprintln!("open_setup_in_main failed: {e}"),
-            }
-        });
-        if let Err(e) = res {
-            eprintln!("run_on_main_thread failed: {e:?}");
-        }
-    });
-}
-
-/// Desktop twin of [`watch_unconfirmed_host`].
-///
-/// Desktop launches straight into the app window pointed at the saved address
-/// (deliberately: the tray can always get you back to the address screen, and
-/// probing up front would delay every launch by the connect timeout). The one
-/// hole in that is an address that is **refused** — a closed server — because
-/// then nothing ever paints except the WebView's own error page, and that page
-/// runs no script whatsoever. `static/app-overlay.js` never executes, so the
-/// "erase everything" control — which is supposed to be in the app in every
-/// state — is the first thing to disappear, exactly when a wipe is most likely
-/// to be wanted.
-///
-/// So the window still opens immediately, and this watcher runs behind it, off
-/// the main thread:
-///
-/// * a closed port is detected on the first pass (TCP refuses instantly) and the
-///   main window is put on the bundled address screen, which is a local page and
-///   therefore has the overlay;
-/// * a host that is merely slow (it may still be starting) gets ~20 s of grace
-///   and is then routed the same way;
-/// * a host that answers is left alone — the page loads and this returns.
-///
-/// It gives up as soon as the user has taken over, exactly like the mobile
-/// version: the saved address changed, or the window is already on one of the
-/// app's own pages.
-#[cfg(desktop)]
-fn watch_closed_host(app: tauri::AppHandle, url: String) {
-    std::thread::spawn(move || {
-        for attempt in 0..9 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(2500));
-            }
-
-            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
-                return; // closed, or the app is shutting down
-            };
-            // The user has moved on: another address was saved, or they opened
-            // the address screen themselves.
-            let saved = app
-                .state::<AppState>()
-                .cfg
-                .lock()
-                .ok()
-                .and_then(|c| c.server_url.clone());
-            if saved.as_deref() != Some(url.as_str()) {
-                return;
-            }
-            if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
-                return;
-            }
-
-            // Fast path: a TCP connect that succeeds means the host is up,
-            // even if the full TLS probe would take its 5 s budget. This keeps
-            // the redirect to the setup screen ahead of the WebView's own error
-            // page.
-            if host_tcp_up(&url, std::time::Duration::from_secs(2)) {
-                return; // it answered; the app page is on its way
-            }
-            match cert_probe::fingerprint_of_classified(&url) {
-                Ok(_) => return, // it answered; the app page is on its way
-                // Nothing is listening. No amount of waiting will change that,
-                // so stop waiting for it.
-                Err(cert_probe::ProbeFailure::Refused) => break,
-                // Could not tell yet (slow start, DNS, TLS). Give it the rest of
-                // the window.
-                Err(cert_probe::ProbeFailure::Unknown(_)) => {}
-            }
-        }
-
-        eprintln!("saved host {url} did not answer; showing setup so the overlay exists");
-        if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
-            *slot = Some(format!(
-                "Nothing answered at {url}. Check that the server is running and reachable, \
-                 then save this address again."
-            ));
-        }
-        let app2 = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Err(e) = open_setup_in_main(&app2) {
-                eprintln!("open_setup_in_main failed: {e}");
-            }
-        });
-    });
-}
-
-/// Put the main window back on the bundled address screen because the page
-/// inside it stopped running, and record why.
-///
-/// The address screen is a *local* page, so it runs `app-overlay.js` — which is
-/// the whole point: the control the user needs when the server is gone exists
-/// there and nowhere on the WebView's error page.
-fn rescue_silent_page(app: &tauri::AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN_LABEL) else {
-        return;
-    };
-    // Already local (the setup screen heartbeats too): nothing to rescue.
-    if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
-        return;
-    }
-    let saved = app
-        .state::<AppState>()
-        .cfg
-        .lock()
-        .ok()
-        .and_then(|c| c.server_url.clone());
-    if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
-        *slot = Some(match saved {
-            Some(url) => format!(
-                "Nothing is answering at {url} any more. Check that the server is \
-                 running and reachable, then save this address again."
-            ),
-            None => "The chat page stopped responding. Enter the server address again.".to_string(),
-        });
-    }
-    let _ = open_setup_in_main(app);
-}
-
-/// Watch the main window for a page that has stopped running.
-///
-/// Started once per run (see `setup`). It never probes the network: a live page
-/// reports itself ([`PAGE_ALIVE_EVENT`]), and this reacts only to that report
-/// going quiet while the window is still on the remote address — which is
-/// precisely the WebView's own error page, and precisely the state where the
-/// wipe overlay cannot exist (see [`PAGE_ALIVE_EVENT`]).
-///
-/// A page that has gone quiet while the window is hidden is left alone — a
-/// minimized desktop window and a backgrounded Android activity stop their
-/// timers legitimately — but the window coming back **on screen** to a page that
-/// never reports again is watched from scratch, so a page that died while nobody
-/// was looking cannot leave the user stuck behind it (`page_has_stopped`).
-/// On desktop, show the native wipe overlay only while the configured host is
-/// unreachable (offline / page not reachable). When the host answers, hide it
-/// so the always-on button does not have to be dismissed by hand.
-#[cfg(desktop)]
+/// A window that is already on a bundled page (the setup screen, the offline
+/// page) is left alone: the user is either typing an address or already looking
+/// at the recovery page.
 fn watch_host_reachability(app: tauri::AppHandle) {
     use std::time::{Duration, Instant};
+    const CHECK_EVERY: Duration = Duration::from_secs(5);
+    const OFFLINE_AFTER: Duration = Duration::from_secs(60);
     std::thread::spawn(move || {
-        // Only show the wipe control after the host has been unreachable for
-        // at least 60 seconds. Hide it again as soon as the host answers.
         let mut unreachable_since: Option<Instant> = None;
         loop {
-            std::thread::sleep(Duration::from_secs(10));
-            let url = app.state::<AppState>().cfg.lock().ok().and_then(|c| c.server_url.clone());
-            let reachable = match url {
-                Some(u) => {
-                    let client = reqwest::blocking::Client::builder()
-                        .danger_accept_invalid_certs(true)
-                        .timeout(Duration::from_secs(5))
-                        .build();
-                    match client {
-                        Ok(c) => c.get(&u).send().map(|_| true).unwrap_or(false),
-                        Err(_) => false,
-                    }
-                }
-                None => true,
-            };
-            if reachable {
-                unreachable_since = None;
-                if let Ok(mut h) = app.state::<AppState>().host_unreachable.lock() {
-                    *h = false;
-                }
-            } else {
-                let since = unreachable_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_secs(60) {
-                    if let Ok(mut h) = app.state::<AppState>().host_unreachable.lock() {
-                        *h = true;
-                    }
-                }
-            }
-            wipe_overlay::sync(&app);
-        }
-    });
-}
-
-#[allow(dead_code)]
-fn watch_page_alive(app: tauri::AppHandle) {
-    /// The watchdog's own tick, and the granularity of `silent_for`.
-    const TICK: std::time::Duration = std::time::Duration::from_secs(5);
-
-    std::thread::spawn(move || {
-        let launched_at = std::time::Instant::now();
-        // How long the window has been on screen, on the remote address, with no
-        // report from the page: reset by every report, and by the window leaving
-        // the screen or showing one of our own pages.
-        let mut silent_for = std::time::Duration::ZERO;
-        loop {
-            std::thread::sleep(TICK);
-            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
-                return; // window closed, or the app is shutting down
-            };
-            let since_beacon = {
-                let state = app.state::<AppState>();
-                let Ok(guard) = state.page_alive_at.lock() else {
-                    return; // poisoned: the app is going down anyway
-                };
-                guard.map(|at| at.elapsed())
-            };
-            // A page that has reported itself hidden (a minimized desktop window,
-            // a backgrounded Android activity) is legitimately silent: do not
-            // count that silence and do not rescue. This is what keeps a
-            // backgrounded phone in its call instead of being kicked to setup.
-            let is_hidden = app
+            std::thread::sleep(CHECK_EVERY);
+            let url = app
                 .state::<AppState>()
-                .page_hidden
+                .cfg
                 .lock()
-                .map(|g| *g)
-                .unwrap_or(false);
-            // The address screen heartbeats too, and it is a local page with the
-            // overlay on it: only a remote window is ever rescued.
-            let on_remote = !window.url().map(|u| is_app_page(&u)).unwrap_or(false);
-            if is_hidden || !on_remote || !window_is_on_screen(&window) {
-                silent_for = std::time::Duration::ZERO;
+                .ok()
+                .and_then(|c| c.server_url.clone());
+            let Some(url) = url else {
+                unreachable_since = None;
+                continue;
+            };
+            if host_tcp_up(&url, Duration::from_secs(2)) {
+                unreachable_since = None;
                 continue;
             }
-            match since_beacon {
-                Some(_) => silent_for = std::time::Duration::ZERO,
-                None => silent_for += TICK,
-            }
-            if !page_has_stopped(since_beacon, silent_for, launched_at.elapsed()) {
+            let since = unreachable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < OFFLINE_AFTER {
                 continue;
             }
-            // Disarm first: the address screen heartbeats again a moment from
-            // now, and until it does this must not fire twice.
-            if let Ok(mut guard) = app.state::<AppState>().page_alive_at.lock() {
-                *guard = None;
+            let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+                return;
+            };
+            if window.url().map(|u| is_app_page(&u)).unwrap_or(false) {
+                continue;
             }
-            silent_for = std::time::Duration::ZERO;
-            rescue_silent_page(&app);
+            unreachable_since = None;
+            eprintln!("saved host {url} unreachable for 60 s; opening the offline page");
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(window) = app2.get_webview_window(MAIN_LABEL) {
+                    match app_page_url(OFFLINE_PAGE) {
+                        Ok(page) => {
+                            if let Err(e) = window.navigate(page) {
+                                eprintln!("could not open the offline page: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("could not build the offline page URL: {e}"),
+                    }
+                }
+            });
         }
     });
 }
@@ -692,43 +285,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// The watchdog's rule, at its boundaries.
-    ///
-    /// This is the rule that decides whether the user is looking at the WebView's
-    /// own error page — the state in which the app has no wipe control at all and
-    /// no way to change host — so the two ways it can be wrong both matter: firing
-    /// while the page is simply slow (which steals a working window) and staying
-    /// quiet while the page is gone (which strands the user).
-    #[test]
-    fn the_page_watchdog_rescues_a_page_that_has_stopped_and_only_that() {
-        let none = None;
-        let long_ago = Some(PAGE_ALIVE_TIMEOUT + Duration::from_secs(1));
-        let just_now = Some(Duration::from_secs(1));
-        let never = Duration::ZERO;
-        let long_up = PAGE_ALIVE_STARTUP_GRACE + Duration::from_secs(1);
-        let just_started = Duration::from_secs(1);
 
-        // A page that reported and then went quiet is the error page.
-        assert!(page_has_stopped(long_ago, never, long_up));
-        // …but a page that reported a moment ago is a working app, however long
-        // it has been up and however quiet the last tick was.
-        assert!(!page_has_stopped(just_now, never, long_up));
-
-        // A page that has *never* reported is rescued only after the launch grace
-        // AND after it has been silent on screen for the full timeout: this is the
-        // page that died while the window was hidden, which the launch watchers
-        // have already given up on.
-        assert!(!page_has_stopped(none, PAGE_ALIVE_TIMEOUT, just_started), "still starting up");
-        assert!(!page_has_stopped(none, PAGE_ALIVE_TIMEOUT - Duration::from_secs(1), long_up), "not silent long enough");
-        assert!(page_has_stopped(none, PAGE_ALIVE_TIMEOUT, long_up), "past the grace, silent on screen");
-
-        // The boundary itself is inclusive on both clocks, so a window that has
-        // been on screen and silent for exactly the timeout is not rescued only by
-        // a rounding accident.
-        assert!(page_has_stopped(Some(PAGE_ALIVE_TIMEOUT), never, just_started));
-    }
-
-    /// A launch that cannot establish a pin must be refused rather than opened:
     /// the window would be handed the host's self-signed certificate with nothing
     /// to accept it, which is Chromium's "Your connection isn't private" page
     /// instead of the app.
@@ -821,30 +378,7 @@ mod tests {
         );
     }
 
-    /// The relaunch rule, on every kind of probe answer.
-    ///
-    /// The regression it guards is the box's oldest mobile complaint: a cold
-    /// start showed the address screen ("enter the IP again") whenever the probe
-    /// did not come back instantly, even though the saved address was fine — most
-    /// often because Tailscale needs a moment after a phone boots. Only a
-    /// *refusal* may route to setup; a timeout must open the app window.
-    #[cfg(not(desktop))]
-    #[test]
-    fn saved_address_routing_never_strands_the_user() {
-        use cert_probe::ProbeFailure;
-        assert_eq!(launch_for_probe(Ok("aa11".into())), Launch::App);
-        assert_eq!(launch_for_probe(Err(ProbeFailure::Refused)), Launch::Setup);
-        assert_eq!(
-            launch_for_probe(Err(ProbeFailure::Unknown("timed out".into()))),
-            Launch::AppUnconfirmed
-        );
-        assert_eq!(
-            launch_for_probe(Err(ProbeFailure::Unknown("Cannot resolve x: dns".into()))),
-            Launch::AppUnconfirmed
-        );
-    }
 
-    /// A changed certificate must be reported as a changed certificate, not as
     /// an unreachable host: the message is the only diagnosis the setup screen can
     /// give, and the two need completely different responses from the user.
     #[test]
@@ -1290,10 +824,6 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         // Navigation allowlist — see `nav_allowlist`.
         .on_navigation(nav_allowlist(app));
 
-    #[cfg(desktop)]
-    {
-        builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
-    }
     if let Some(args) = webview_browser_args() {
         builder = builder.additional_browser_args(&args);
     }
@@ -1374,10 +904,6 @@ fn open_setup_in_main(app: &tauri::AppHandle) -> Result<(), String> {
         .inner_size(560.0, 660.0)
         .on_navigation(nav_allowlist(app));
 
-    #[cfg(desktop)]
-    {
-        builder = builder.initialization_script(wipe_overlay::INIT_SCRIPT);
-    }
     if let Some(args) = webview_browser_args() {
         builder = builder.additional_browser_args(&args);
     }
@@ -1408,7 +934,6 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
                 .inner_size(560.0, 660.0)
                 .resizable(false);
         if let Some(args) = webview_browser_args() {
-            setup_builder = setup_builder.initialization_script(wipe_overlay::INIT_SCRIPT);
             setup_builder = setup_builder.additional_browser_args(&args);
         }
         match setup_builder.build()
@@ -1427,9 +952,7 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn get_config(state: tauri::State<'_, AppState>) -> Config {
-    let mut cfg = state.cfg.lock().unwrap().clone();
-    cfg.host_unreachable_since_ms = *state.host_unreachable_since_ms.lock().unwrap();
-    cfg
+    state.cfg.lock().unwrap().clone()
 }
 
 /// The reason the last launch fell back to this setup screen, or `None`.
@@ -1638,9 +1161,6 @@ async fn save_config(
     if let Ok(mut slot) = app.state::<AppState>().startup_error.lock() {
         *slot = None;
     }
-    if let Ok(mut ts) = app.state::<AppState>().host_unreachable_since_ms.lock() {
-        *ts = None;
-    }
     if let Some(w) = app.get_webview_window(SETUP_LABEL) {
         let _ = w.close();
     }
@@ -1664,11 +1184,9 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-/// The command form of [`CLEAR_CONNECTION_EVENT`], for **local** pages only —
-/// the setup screen has the same wipe button and can call app commands directly
-/// (`open_setup`/`show_setup` are reached the same two ways). The app's own page
-/// is served by the host, where Tauri refuses app commands, so it asks over the
-/// event channel instead.
+/// Called by the offline recovery page (`static/offline.js`) after its native
+/// browsing-data wipe: forgets the saved address and pinned certificate and puts
+/// the setup screen back in this window. Local pages only.
 #[tauri::command]
 fn reset_connection(app: tauri::AppHandle) -> Result<(), String> {
     forget_connection(&app);
@@ -1968,68 +1486,21 @@ pub fn run() {
             // still escape from). Cost on the happy path is one extra TLS
             // handshake, because `open_main` probes again for the pin.
             let saved_url = cfg.server_url.clone();
-            // Same routing on every platform: a refused address goes to the setup
-            // screen; an unreachable (but not refused) one shows setup too so the
-            // wipe button can appear there after 60 s offline.
-            let saved_url = saved_url.and_then(|url| match launch_for(&url) {
-                Launch::App => Some(url),
-                Launch::Setup => {
-                    eprintln!("nothing is listening at {url}; showing setup");
-                    if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
-                        *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
-                    }
-                    None
-                }
-                Launch::AppUnconfirmed => {
-                    // Show the address screen straight away instead of opening the
-                    // app window at an unreachable host: the WebView's own error page
-                    // runs no script, so the "clear all data" button (which lives
-                    // on the local setup page) could never appear there. The setup
-                    // screen is a local page, so the button can appear after 60 s
-                    // offline, and the user keeps manual control — no automatic
-                    // navigation into the app.
-                    eprintln!("saved host {url} did not answer yet; showing setup");
-                    if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
-                        *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
-                    }
-                    None
-                }
-            });
-
             match saved_url.as_deref() {
                 Some(url) => {
+                    // Open the app window straight at the saved host on every
+                    // platform, reachable or not. The reachability watcher
+                    // shows the offline recovery page (with the "Clear all app
+                    // data" button) after 60 seconds without a connection.
                     if let Err(e) = open_main(&handle, url) {
-                        // A broken saved address must not strand the user: fall back.
-                        // Record *why* — the setup screen shows it, because on a
-                        // phone this is the only channel that exists.
                         eprintln!("open_main failed ({e}); opening setup");
                         if let Ok(mut slot) = handle.state::<AppState>().startup_error.lock() {
                             *slot = Some(e);
                         }
-                        if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
-                            *ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
-                        }
                         let _ = open_setup(&handle);
-                    } else {
-                        // The host answered this launch — forget any unreachable
-                        // stamp from an earlier run of this process.
-                        if let Ok(mut ts) = handle.state::<AppState>().host_unreachable_since_ms.lock() {
-                            *ts = None;
-                        }
-                        // Desktop opens the window straight at the host, so a
-                        // host that is not there leaves the WebView's own error
-                        // page — no scripts, no wipe overlay. Watch it from
-                        // behind and fall back to the local address screen (see
-                        // `watch_closed_host`). Mobile already answered this
-                        // question before opening the window.
-                        #[cfg(desktop)]
-                        watch_closed_host(handle.clone(), url.to_string());
                     }
                 }
                 None => {
-                    // First run — or, on mobile, a host we could not reach.
-                    // `open_setup` itself takes over the main window where the
-                    // platform refuses a second one.
                     if let Err(e) = open_setup(&handle) {
                         eprintln!("open_setup failed: {e}");
                     }
@@ -2056,77 +1527,9 @@ pub fn run() {
                 });
             }
 
-            // The overlay's "erase everything" (see CLEAR_CONNECTION_EVENT).
-            // All-platform, like the change-server listener above: a phone needs
-            // it too, and the page reaches no app command on any platform.
-            {
-                let for_wipe = handle.clone();
-                handle.listen(CLEAR_CONNECTION_EVENT, move |_| {
-                    // The emitting page has already signed out and wiped what
-                    // JS can reach. This adds the half only the shell can do —
-                    // the WebView's own storage, HttpOnly cookies included —
-                    // and then drops the saved address and pinned certificate.
-                    // Every platform: on Android the page still draws its own
-                    // button and asks this way, and the clearing is harmless
-                    // when the page's JS wipe already ran.
-                    if let Some(main) = for_wipe.get_webview_window(MAIN_LABEL) {
-                        if let Err(e) = main.clear_all_browsing_data() {
-                            eprintln!(
-                                "{CLEAR_CONNECTION_EVENT}: could not clear the WebView's storage: {e}"
-                            );
-                        }
-                    }
-                    forget_connection(&for_wipe);
-                });
-            }
-
-            // The running page's liveness beacon (see PAGE_ALIVE_EVENT). Both
-            // handlers only write a timestamp, so the page may emit them as
-            // often as it likes — the event costs nothing to listen for.
-            {
-                let for_alive = handle.clone();
-                handle.listen(PAGE_ALIVE_EVENT, move |_| {
-                    if let Ok(mut slot) = for_alive.state::<AppState>().page_alive_at.lock() {
-                        *slot = Some(std::time::Instant::now());
-                    }
-                    if let Ok(mut hidden) = for_alive.state::<AppState>().page_hidden.lock() {
-                        *hidden = false;
-                    }
-                });
-            }
-            {
-                let for_hidden = handle.clone();
-                handle.listen(PAGE_HIDDEN_EVENT, move |_| {
-                    // Hidden is not dead: drop the timestamp so the watchdog
-                    // stops counting, instead of reading a throttled or frozen
-                    // page as one that has crashed. Remember that the page is
-                    // hidden so the watchdog keeps ignoring silence for as long
-                    // as it stays hidden (an Android activity backgrounded for
-                    // minutes must not be rescued).
-                    if let Ok(mut slot) = for_hidden.state::<AppState>().page_alive_at.lock() {
-                        *slot = None;
-                    }
-                    if let Ok(mut hidden) = for_hidden.state::<AppState>().page_hidden.lock() {
-                        *hidden = true;
-                    }
-                });
-            }
-            // The page watchdog's auto-rescue to the setup screen is disabled on
-            // every platform: an automatic redirect there is indistinguishable
-            // from a wipe to the user (the chat origin's data becomes
-            // unreachable) and pre-empts the manual "clear all data" button.
-            // Launch-time handling (watch_unconfirmed_host / launch_for) still
-            // routes a dead host to the setup screen, and the native overlay /
-            // in-page button appear after 60 s offline. Desktop-only
-            // watch_host_reachability still drives the native overlay.
-            #[cfg(desktop)]
+            // Show the offline recovery page after the saved host has been
+            // unreachable for 60 seconds (all platforms).
             watch_host_reachability(handle.clone());
-            // No automatic rescue on any platform: the user asked for a manual
-            // button, not an automatic redirect that looks like a wipe. The
-            // setup screen is shown up front when the host is unreachable
-            // (launch_for / AppUnconfirmed), so the button can appear there
-            // after 60 s offline without any watchdog navigation.
-            // (watch_page_alive intentionally not started.)
 
             // F3: the page's desktop-toast requests. Payload is the same shape
             // `showBrowserNotification` emits: {title, body, ttl}.
@@ -2281,12 +1684,6 @@ pub fn run() {
             #[cfg(desktop)]
             build_tray(&handle)?;
 
-            // The native wipe overlay (desktop): created here, kept in place
-            // from here on. It is what makes "the button is always there" true
-            // even when the WebView cannot run a page at all — the error page,
-            // a blank boot, a host that stopped hosting forever.
-            #[cfg(desktop)]
-            wipe_overlay::install(&handle);
             Ok(())
         });
 
@@ -2304,19 +1701,6 @@ pub fn run() {
             if minimize && window.label() == MAIN_LABEL {
                 api.prevent_close();
                 let _ = window.hide();
-            }
-        }
-        // Keep the native wipe overlay glued to whichever window the user is
-        // looking at, and hidden when none of them is on screen (minimized,
-        // hidden to the tray). The overlay's own events are ignored: it is what
-        // gets positioned, not what it floats over.
-        if window.label() != wipe_overlay::LABEL {
-            match event {
-                WindowEvent::Moved(_)
-                | WindowEvent::Resized(_)
-                | WindowEvent::Focused(_)
-                | WindowEvent::CloseRequested { .. } => wipe_overlay::sync(window.app_handle()),
-                _ => {}
             }
         }
     });

@@ -29,12 +29,16 @@ import android.speech.SpeechRecognizer
 import android.util.Base64
 import android.view.Window
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebStorageCompat
+import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -751,6 +755,44 @@ class BoxShellPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(out)
         } catch (e: Exception) {
             invoke.reject("saveFile: ${e.message}")
+        }
+    }
+
+    /**
+     * Wipe every WebView's browsing data before the shell forgets the saved
+     * connection on "Clear all app data".
+     *
+     * `WebStorageCompat.deleteBrowsingData` clears network cache, cookies and
+     * all JavaScript-readable storage (localStorage, IndexedDB) in one call. It
+     * needs WebViewFeature.DELETE_BROWSING_DATA; on older WebView builds fall
+     * back to CookieManager.removeAllCookies + WebStorage.deleteAllData. The
+     * app's own non-WebView storage is cleared by the Rust half of the wipe.
+     */
+    @Command
+    fun wipeAllBrowsingData(invoke: Invoke) {
+        activity.runOnUiThread {
+            val cookies = try { CookieManager.getInstance() } catch (_: Exception) { null }
+            val storage = try { WebStorage.getInstance() } catch (_: Exception) { null }
+            val fallback = {
+                try { cookies?.removeAllCookies(null) } catch (_: Exception) {}
+                try { cookies?.flush() } catch (_: Exception) {}
+                try { storage?.deleteAllData() } catch (_: Exception) {}
+            }
+            try {
+                if (storage != null && WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+                    WebStorageCompat.deleteBrowsingData(storage, Runnable {
+                        try { cookies?.removeAllCookies(null) } catch (_: Exception) {}
+                        try { cookies?.flush() } catch (_: Exception) {}
+                        invoke.resolve()
+                    })
+                } else {
+                    fallback()
+                    invoke.resolve()
+                }
+            } catch (e: Exception) {
+                fallback()
+                invoke.resolve()
+            }
         }
     }
 

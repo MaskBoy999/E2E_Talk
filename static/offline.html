@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+<title>E2E Chat — Server unreachable</title>
+<style>
+    :root {
+        --bg: #1e1f22;
+        --panel: #2b2d31;
+        --text: #dbdee1;
+        --muted: #949ba4;
+        --accent: #4fc3f7;
+        --danger: #ed4245;
+        --border: #3f4147;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 14px;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+    .wrap { padding: 28px 26px 22px; max-width: 560px; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    .sub { color: var(--muted); font-size: 13px; margin: 0 0 18px; line-height: 1.5; }
+    .addr { color: var(--text); font-family: ui-monospace, "Cascadia Code", Menlo, monospace; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+    button {
+        font: inherit;
+        border-radius: 6px;
+        padding: 10px 16px;
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+    }
+    button:hover { filter: brightness(1.12); }
+    button:disabled { opacity: .55; cursor: default; }
+    #app-wipe-button {
+        border-color: var(--danger);
+        background: rgba(237, 66, 69, .12);
+        color: var(--danger);
+        font-weight: 600;
+    }
+    #app-wipe-button[hidden], #app-wipe-panel[hidden], #browser-note[hidden] { display: none; }
+    #app-wipe-panel {
+        margin-top: 18px;
+        padding: 16px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        max-width: 420px;
+    }
+    #app-wipe-panel .title { font-weight: 700; margin-bottom: 6px; }
+    #app-wipe-panel .explain { color: var(--muted); line-height: 1.5; }
+    #app-wipe-status { min-height: 1.2em; margin-top: 10px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+    <h1>E2E Chat</h1>
+    <p class="sub" id="offline-message">
+        The saved server <span class="addr" id="offline-address"></span> has not been reachable
+        for one minute. Check that the server is running and that Tailscale is connected.
+    </p>
+
+    <div class="row" id="app-actions" hidden>
+        <button id="app-wipe-button" type="button">Clear all app data</button>
+        <button id="reconnect-button" type="button">Try again</button>
+    </div>
+
+    <div id="app-wipe-panel" role="dialog" aria-label="Clear all app data" hidden>
+        <div class="title">Clear all app data</div>
+        <div class="explain">
+            Erases every login, key, setting and cached file stored on this device, and
+            forgets the saved server connection — you will have to enter the address again.
+            Messages stay on the server; they are not deleted. This cannot be undone.
+        </div>
+        <div id="app-wipe-status"></div>
+        <div class="row">
+            <button type="button" id="app-wipe-erase">Erase everything</button>
+            <button type="button" id="app-wipe-cancel">Cancel</button>
+        </div>
+    </div>
+
+    <p class="sub" id="browser-note" hidden>
+        This page only works inside the E2E Chat app.
+    </p>
+</div>
+<script src="offline.js?v=1"></script>
+</body>
+</html>

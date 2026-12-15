@@ -193,6 +193,22 @@ fn saveFile<R: Runtime>(
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Clear every WebView's browsing data on desktop (cookies, localStorage,
+/// IndexedDB, cache). The Android half of the same command lives in Kotlin
+/// (`BoxShellPlugin.kt`) and also clears cookies and all JS-readable storage.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+#[allow(non_snake_case)]
+fn wipeAllBrowsingData<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+    use tauri::Manager;
+    for label in ["main", "setup"] {
+        if let Some(w) = app.get_webview_window(label) {
+            w.clear_all_browsing_data().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Split the legacy raw body described on [`file_payload`].
 #[cfg(not(target_os = "android"))]
 fn split_body(body: &[u8]) -> Result<(&str, &[u8]), String> {
@@ -262,8 +278,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     // half is Kotlin — registering a Rust handler for the same name there would
     // shadow it, so the handler is compiled out instead of branched at runtime.
     #[cfg(not(target_os = "android"))]
-    let builder =
-        builder.invoke_handler(tauri::generate_handler![copyFileToClipboard, saveFile]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        copyFileToClipboard,
+        saveFile,
+        wipeAllBrowsingData
+    ]);
     builder
         .setup(|app, api| {
             #[cfg(target_os = "android")]

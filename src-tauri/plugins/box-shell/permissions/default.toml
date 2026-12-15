@@ -30,4 +30,6 @@ permissions = [
     # `<a download>` on a blob: URL, so downloads, exports and "Save a copy"
     # only produce a file through this command.
     "allow-saveFile",
+    # Wiping the WebView's own browsing data for "Clear all app data".
+    "allow-wipeAllBrowsingData",
 ]

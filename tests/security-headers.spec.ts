@@ -81,7 +81,7 @@ test.describe('Security Headers (S1 CSP + S2 HSTS)', () => {
         // this asserts the prose (/path:line texts, generated buttons) was
         // actually converted, so a future edit cannot silently reintroduce a
         // dead inline handler that the CSP then refuses.
-        for (const p of ['/index.html', '/login.html', '/admin.html', '/pair.html', '/box-setup.html', '/box-wipe.html']) {
+        for (const p of ['/index.html', '/login.html', '/admin.html', '/pair.html', '/box-setup.html', '/offline.html']) {
             const html = await (await request.get(`${BASE}${p}`)).text();
             expect(html, `${p} carries an inline <script> block`)
                 .not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
