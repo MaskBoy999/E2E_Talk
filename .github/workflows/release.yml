@@ -210,7 +210,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
+          - platform: ubuntu-24.04
             args: ''
             label: linux-x64
           - platform: windows-latest
@@ -226,7 +226,7 @@ jobs:
 
       # Tauri's Linux toolchain.
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libpipewire-0.3-dev libclang-dev
@@ -505,7 +505,7 @@ jobs:
       # asserts the AUR push never comes back.
       # ---------------------------------------------------------------------
       - name: Build Arch package (pacman)
-        if: startsWith(github.ref, 'refs/tags/') && matrix.platform == 'ubuntu-22.04'
+        if: startsWith(github.ref, 'refs/tags/') && matrix.platform == 'ubuntu-24.04'
         shell: bash
         run: |
           set -euo pipefail

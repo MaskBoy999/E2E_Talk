@@ -136,7 +136,7 @@ test.describe('Arch packaging', () => {
     // build must happen in an Arch container — GitHub has no Arch runner —
     // with makepkg producing the artifact and pacman itself reading it back.
     expect(block).toContain("startsWith(github.ref, 'refs/tags/')");
-    expect(block).toContain('ubuntu-22.04');
+    expect(block).toContain('ubuntu-24.04');
     expect(block).toContain('archlinux:base-devel');
     expect(block).toContain('makepkg');
     expect(block).toContain('pacman -Qp'); // CI reads the artifact back…
