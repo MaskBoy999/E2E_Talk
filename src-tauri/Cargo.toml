@@ -1,6 +1,6 @@
 [package]
 name = "e2e-chat-app"
-version = "0.2.64"
+version = "0.2.65"
 description = "E2E Chat — native desktop shell for the encrypted chat app"
 authors = ["E2E Chat"]
 edition = "2021"
@@ -16,15 +16,11 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "dynamic-acl"] }
 tauri-plugin-notification = "2"
-# The native consent dialog for take the wheel: arming must be answered by
-# someone at this machine, never by the page that asked.
-tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"
 # Android foreground-service keepalive for voice calls (inert on desktop).
 tauri-plugin-call-service = { path = "plugins/call-service" }
-# OS-level input injection for take the wheel (desktop only; reports
-# "needs the desktop app" everywhere else).
+# Native screen capture and sharing for the desktop app.
 tauri-plugin-desktop-control = { path = "plugins/desktop-control" }
 # Android shell behaviour: immersive system bars + a Back button that closes the
 # current layer instead of the app (inert on desktop).
@@ -67,6 +63,14 @@ windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "F
 # point (wry exposes no TLS API and Tauri hands us the raw view).
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "2.0", features = ["v2_6"] }
+# Linux toast replacement + expiry (src/toast.rs). Already in the tree via
+# tauri-plugin-notification, so this only makes the API nameable.
+notify-rust = "4"
+# Wayland push-to-talk through the XDG Desktop Portal GlobalShortcuts API
+# (src/linux_ptt.rs). The X11 path keeps tauri-plugin-global-shortcut.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 
 [profile.release]
 codegen-units = 1

@@ -18,12 +18,19 @@ arch=('x86_64')
 url='https://github.com/MaskBoy999/E2E_Talk'
 license=('ISC')
 # Every entry here is load-bearing and cross-checked against the published .deb
+# except xdg-utils and libpulse: the app calls xdg-mime at startup to register
+# its e2e-chat:// deep-link handler (desktop-file-utils is already needed for
+# the same path), and it calls parec from libpulse to record the default
+# output's monitor for screen-share audio (PipeWire or PulseAudio).
 # by tools/check-arch-deps.mjs: gtk3/webkit2gtk-4.1/libsoup3/libayatana-appindicator
 # are the binary's own shared libraries, cairo/glib2/pango/gdk-pixbuf2 are what
 # GTK and WebKit link against, dbus is the session bus libwebkit's network process
 # needs, and librsvg is GTK's SVG loader (without it GTK silently drops every SVG
 # icon it is asked to render). Keep this on ONE line.
-depends=('cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libayatana-appindicator' 'librsvg' 'libsoup3' 'pango' 'webkit2gtk-4.1')
+depends=('cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libayatana-appindicator' 'libpulse' 'librsvg' 'libsoup3' 'pango' 'webkit2gtk-4.1' 'xdg-utils')
+optdepends=('wl-clipboard: copy files to the clipboard on Wayland' 'xclip: copy files to the clipboard on X11' 'pipewire-audio: system audio capture with pw-record when parec is unavailable')
+# optdepends: the clipboard file copy runs wl-copy (Wayland) or xclip (X11);
+# screen-share audio uses parec from libpulse, with pw-record as fallback.
 options=('!strip')
 install=e2e-chat-bin.install
 # The exact asset name Tauri publishes (verified against the published release),

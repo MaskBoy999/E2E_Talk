@@ -121,11 +121,51 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// macOS / Linux: the same plugin path the shim used — no worse than the
-/// status quo (neither platform had close-through-the-plugin either), and the
-/// Windows Action Center retention is the case F3 was filed for. The tag/
-/// expiration guarantees are Windows-specific.
-#[cfg(not(windows))]
+/// Linux: the same guarantees through the notification server directly.
+///
+/// `tauri-plugin-notification` posts with no replacement id and no timeout, so
+/// every toast stays in the notification center until dismissed. This reuses
+/// the server id of the previous toast (the next one replaces it) and passes
+/// the expiry as the notification timeout, clamped like the Windows path.
+#[cfg(target_os = "linux")]
+pub fn show(
+    _app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    ttl_secs: u64,
+) -> Result<(), String> {
+    show_linux(title, body, ttl_secs)
+}
+
+#[cfg(target_os = "linux")]
+fn show_linux(title: &str, body: &str, ttl_secs: u64) -> Result<(), String> {
+    use notify_rust::{Notification, Timeout};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Server-assigned id of the last toast shown this run; 0 means none.
+    static LAST_ID: AtomicU32 = AtomicU32::new(0);
+
+    let ttl = ttl_secs.clamp(1, 3600);
+    let mut toast = Notification::new();
+    toast
+        .appname("E2E Chat")
+        .summary(title)
+        .body(body)
+        .timeout(Timeout::Milliseconds((ttl * 1000) as u32));
+    let previous = LAST_ID.load(Ordering::Relaxed);
+    if previous != 0 {
+        // replaces_id: the server replaces the previous toast in place.
+        toast.id(previous);
+    }
+    let handle = toast.show().map_err(|e| e.to_string())?;
+    LAST_ID.store(handle.id(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// macOS: the same plugin path the shim used — no close or expiration through
+/// the plugin, and the Windows Action Center retention is the case F3 was
+/// filed for. The tag/expiration guarantees are Windows-specific.
+#[cfg(target_os = "macos")]
 pub fn show(
     app: &tauri::AppHandle,
     title: &str,
@@ -140,3 +180,4 @@ pub fn show(
         .show()
         .map_err(|e| e.to_string())
 }
+

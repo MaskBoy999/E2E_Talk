@@ -264,25 +264,33 @@ fn on_path(tool: &str) -> bool {
 
 /// X11/Wayland: a URI list is the closest thing either has to a file list.
 ///
-/// `wl-copy` (Wayland) is preferred, then `xclip` (X11). Neither is part of a
-/// base install, so a machine with neither gets an error that says what to do
-/// rather than a silent no-op. Note that both tools keep a process alive to
-/// serve the selection — that is how X11 selections work, and it is their
-/// process, not ours.
+/// The session decides the preferred tool: `wl-copy` on Wayland, `xclip` on
+/// X11. The other is tried if the preferred one is missing (xclip also works
+/// on Wayland through XWayland). Neither is part of a base install, so a
+/// machine with neither gets an error that says what to do rather than a
+/// silent no-op. Note that both tools keep a process alive to serve the
+/// selection — that is how X11 selections work, and it is their process, not
+/// ours.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn set_clipboard_file(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let payload = format!("{}\r\n", file_uri(path));
-    let (tool, args): (&str, &[&str]) = if on_path("wl-copy") {
-        ("wl-copy", &["--type", "text/uri-list"])
-    } else if on_path("xclip") {
-        ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"])
+    let wl = ("wl-copy", &["--type", "text/uri-list"][..]);
+    let x11 = (
+        "xclip",
+        &["-selection", "clipboard", "-t", "text/uri-list", "-i"][..],
+    );
+    let order = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        [wl, x11]
     } else {
+        [x11, wl]
+    };
+    let Some((tool, args)) = order.into_iter().find(|(tool, _)| on_path(tool)) else {
         return Err(
-            "clipboard: neither wl-copy nor xclip is installed, so a file cannot reach the \
-             clipboard on this system — use Save a copy instead"
+            "clipboard: neither wl-copy (wl-clipboard) nor xclip is installed, so a file \
+             cannot reach the clipboard on this system — use Save a copy instead"
                 .to_string(),
         );
     };
@@ -300,13 +308,22 @@ fn set_clipboard_file(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| format!("clipboard: {tool}: {e}"))?;
     }
     drop(child.stdin.take());
-    let out = child
-        .wait_with_output()
+    // Wait for the direct child only. On success both tools fork a background
+    // process that keeps serving the selection and inherits stderr; waiting
+    // for EOF on that pipe (wait_with_output) would block until the user
+    // pastes somewhere else.
+    let status = child
+        .wait()
         .map_err(|e| format!("clipboard: {tool}: {e}"))?;
-    if out.status.success() {
+    if status.success() {
         Ok(())
     } else {
-        Err(format!("clipboard: {tool}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut err);
+        }
+        Err(format!("clipboard: {tool}: {}", err.trim()))
     }
 }
 
@@ -356,6 +373,36 @@ mod windows_clipboard {
             clipboard_first_path().to_lowercase(),
             file.to_string_lossy().to_lowercase(),
         );
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_clipboard {
+    use super::{file_uri, on_path, set_clipboard_file};
+    use std::process::Command;
+
+    #[test]
+    fn a_copied_file_reaches_the_x11_uri_list() {
+        if std::env::var_os("DISPLAY").is_none() || !on_path("xclip") {
+            return;
+        }
+        let dir = std::env::temp_dir().join("e2e-clipboard-linux-round-trip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clipboard test.bin");
+        std::fs::write(&file, b"MZ pretend installer").unwrap();
+
+        set_clipboard_file(&file).expect("the file reaches the X11 clipboard");
+
+        let out = Command::new("xclip")
+            .args(["-selection", "clipboard", "-o", "-t", "text/uri-list"])
+            .output()
+            .expect("xclip reads the clipboard back");
+        assert!(out.status.success(), "xclip failed: {}", String::from_utf8_lossy(&out.stderr));
+        let uri = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(uri.trim(), file_uri(&file));
+        assert!(uri.contains("clipboard%20test.bin"), "spaces are escaped in the URI: {uri}");
+        assert!(file.exists(), "the file the clipboard points at must still exist");
         let _ = std::fs::remove_file(&file);
     }
 }

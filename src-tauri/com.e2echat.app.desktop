@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Network;
+Comment=Encrypted chat, calls and screen share
+Exec=e2e-chat-app %U
+StartupWMClass=e2e-chat-app
+Icon=e2e-chat-app
+Name=E2E Chat
+NoDisplay=true
+Terminal=false
+Type=Application

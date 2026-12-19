@@ -2260,21 +2260,11 @@
         }
         if (useVideoRelay('screen')) {
             // Server voice channel: relay screen video via WebSocket.
-            // Screen audio is relayed too if audio relay is active,
-            // otherwise it stays on WebRTC mesh.
+            // Screen audio is its own feed: relay it even when there is no
+            // mic (or the mic is muted), so muting the mic never silences a
+            // screen share and a mic-less client still shares system audio.
             startVideoRelay(stream, 'screen');
-            if (_audioRelayTimer) {
-                startScreenAudioRelay();
-            } else {
-                // Add audio tracks to peers (audio is still on mesh)
-                var audioTracks = stream.getAudioTracks();
-                for (var uid in S.peers) {
-                    var pc = S.peers[uid];
-                    audioTracks.forEach(function (track) {
-                        try { pc.addTrack(track, stream); } catch (_) {}
-                    });
-                }
-            }
+            startScreenAudioRelay();
         } else {
             addLocalTracksToAllPeers();
         }
@@ -2434,11 +2424,12 @@
         // the worklet module it needs loads asynchronously. Whether it is
         // wanted is the sheet's answer, persisted in S.settings.
         //
-        // Only the Android half has a PCM source (AudioRecord); a desktop
-        // capture is video, so asking for audio there would put a permanently
-        // silent track on the stream and make peers show a volume control for
-        // sound that does not exist.
-        var wantAudio = _screenProbe().isAndroid && S.settings.shareScreenAudio !== false;
+        // Only Android and Linux have a native PCM source: Android mirrors
+        // playback with AudioRecord, Linux records the default output's
+        // monitor (PulseAudio or PipeWire). A browser desktop capture gets its
+        // audio from getDisplayMedia instead.
+        var wantAudio = (_screenProbe().isAndroid || _screenProbe().isLinux)
+            && S.settings.shareScreenAudio !== false;
         _screenDiag.audioState = wantAudio ? 'starting' : 'off';
         _screenDiag.audioRate = 0;
         _screenDiag.audioFrames = 0;
@@ -2666,8 +2657,9 @@
 
     // ── App audio: native PCM → a real audio track on the screen stream ──
     //
-    // The Kotlin side mirrors the device's playback into 20 ms PCM16 chunks and
-    // pushes them over the same channel the video frames use. They are fed
+    // The native side (Android AudioRecord, or the Linux monitor source)
+    // mirrors playback into 20 ms PCM16 chunks and pushes them over the same
+    // channel the video frames use. They are fed
     // through the relay's existing playback worklet into a
     // MediaStreamAudioDestinationNode, and that track is added to the canvas
     // stream — so the result is exactly the artifact a desktop share produces
@@ -6579,6 +6571,7 @@
     function openScreenShareSheet() {
         if (_shareSheet) return;
         var android = _screenProbe().isAndroid;
+        var linux = _screenProbe().isLinux;
         var audioOn = S.settings.shareScreenAudio !== false;
 
         var overlay = document.createElement('div');
@@ -6598,6 +6591,15 @@
                 + '</div>'
             : '<div class="share-sheet" role="dialog" aria-modal="true" aria-label="What to share">'
                 + '<h3 class="share-sheet-title">What to share</h3>'
+                + (linux
+                    ? '<div class="share-sheet-section">Audio stream</div>'
+                        + '<label class="share-sheet-switch">'
+                        + '<span class="share-sheet-switch-label">Share system audio</span>'
+                        + '<input type="checkbox" id="share-sheet-audio"' + (audioOn ? ' checked' : '') + '>'
+                        + '<span class="share-sheet-track"><span class="share-sheet-knob"></span></span>'
+                        + '</label>'
+                        + '<p class="share-sheet-hint">Others hear the sound playing on this computer. The default output monitor is recorded. Copy-protected audio may stay silent.</p>'
+                    : '')
                 + '<div class="share-sheet-section">Sources</div>'
                 + '<div class="share-sources" id="share-sources">'
                 + '<p class="share-sheet-hint">Looking for windows…</p>'
@@ -6672,8 +6674,8 @@
     // them up from S.settings and passes them to the native side).
     function confirmScreenShare() {
         var audio = _shareSheet && _shareSheet.querySelector('#share-sheet-audio');
-        // Only the Android sheet asks about audio; a desktop capture is video, so
-        // its answer must not overwrite the phone's stored choice.
+        // Android and Linux ask about audio; a browser desktop capture gets its
+        // audio from getDisplayMedia, so it must not overwrite the stored choice.
         if (audio) {
             S.settings.shareScreenAudio = !!audio.checked;
             saveSettings();
@@ -11542,6 +11544,7 @@
     // Screen audio relay capture (separate from mic)
     var _screenAudioRelayTimer = null;
     var _screenAudioRelaySab = null;
+    var _screenAudioRelayRate = 0;
     var _screenAudioRelayInt = null;
     var _screenAudioRelayFloat = null;
     var _screenAudioRelayPoll = null;
@@ -11744,69 +11747,95 @@
         if (!audioTracks.length) return;
         var stream = new MediaStream([audioTracks[0]]);
         var audioCtx = ensureAudioCtx();
-        if (!audioCtx) return;
+        if (!audioCtx || !audioCtx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
         var source = audioCtx.createMediaStreamSource(stream);
-        var SAB_SIZE = 8 + RELAY_SAMPLE_RATE * 4;
-        if (typeof SharedArrayBuffer !== 'undefined' && audioCtx.audioWorklet) {
-            _screenAudioRelaySab = new SharedArrayBuffer(SAB_SIZE);
-            _screenAudioRelayInt = new Int32Array(_screenAudioRelaySab);
-            _screenAudioRelayFloat = new Float32Array(_screenAudioRelaySab, 8);
-            Atomics.store(_screenAudioRelayInt, 0, 0);
-            Atomics.store(_screenAudioRelayInt, 1, 0);
-
-            var startCaptureWorklet = function () {
-                var node = new AudioWorkletNode(audioCtx, 'relay-capture-processor', {
+        _screenAudioRelayRate = audioCtx.sampleRate || RELAY_SAMPLE_RATE;
+        var useSab = typeof SharedArrayBuffer !== 'undefined';
+        var startCaptureWorklet = function () {
+            var node;
+            if (useSab) {
+                _screenAudioRelaySab = new SharedArrayBuffer(8 + RELAY_SAMPLE_RATE * 4);
+                _screenAudioRelayInt = new Int32Array(_screenAudioRelaySab);
+                _screenAudioRelayFloat = new Float32Array(_screenAudioRelaySab, 8);
+                Atomics.store(_screenAudioRelayInt, 0, 0);
+                Atomics.store(_screenAudioRelayInt, 1, 0);
+                node = new AudioWorkletNode(audioCtx, 'relay-capture-processor', {
                     processorOptions: { sharedBuffer: _screenAudioRelaySab }
                 });
-                source.connect(node);
-                var silent = audioCtx.createGain();
-                silent.gain.value = 0;
-                node.connect(silent);
-                silent.connect(audioCtx.destination);
-                _screenAudioRelayTimer = { source: source, node: node, silent: silent };
+            } else {
+                // No SharedArrayBuffer (WebKitGTK): the worklet posts each
+                // 128-sample block here; frame, encrypt and send on the main
+                // thread.
+                node = new AudioWorkletNode(audioCtx, 'relay-capture-processor');
+                var chunks = [];
+                var chunksLen = 0;
+                node.port.onmessage = function (e) {
+                    var samples = e.data && e.data.type === 'samples' ? e.data.samples : null;
+                    if (!samples || !samples.length) return;
+                    chunks.push(samples);
+                    chunksLen += samples.length;
+                    while (chunksLen >= RELAY_FRAME_SAMPLES) {
+                        var frame = new Float32Array(RELAY_FRAME_SAMPLES);
+                        var off = 0;
+                        while (off < RELAY_FRAME_SAMPLES) {
+                            var head = chunks[0];
+                            var need = RELAY_FRAME_SAMPLES - off;
+                            if (head.length <= need) {
+                                frame.set(head, off);
+                                off += head.length;
+                                chunks.shift();
+                            } else {
+                                frame.set(head.subarray(0, need), off);
+                                chunks[0] = head.subarray(need);
+                                off += need;
+                            }
+                        }
+                        chunksLen -= RELAY_FRAME_SAMPLES;
+                        sendScreenAudioRelayFrame(frame, _screenAudioRelayRate);
+                    }
+                };
+            }
+            source.connect(node);
+            var silent = audioCtx.createGain();
+            silent.gain.value = 0;
+            node.connect(silent);
+            silent.connect(audioCtx.destination);
+            _screenAudioRelayTimer = { source: source, node: node, silent: silent };
+            if (useSab) {
                 _screenAudioRelayPoll = setInterval(function () {
                     pollScreenAudioRelaySAB();
                     if (document.visibilityState === 'hidden') startScreenAudioRelayMcPoll();
                 }, 10);
                 if (document.visibilityState === 'hidden') startScreenAudioRelayMcPoll();
-            };
-            audioCtx.audioWorklet.addModule('relay-capture-processor.js').then(startCaptureWorklet).catch(function () {
-                startScreenAudioRelayFallback(source, audioCtx);
-            });
-        } else {
-            startScreenAudioRelayFallback(source, audioCtx);
-        }
+            }
+        };
+        audioCtx.audioWorklet.addModule('relay-capture-processor.js').then(startCaptureWorklet).catch(function (e) {
+            console.warn('[VOICE] Screen audio relay capture failed:', e);
+        });
     }
 
-    function startScreenAudioRelayFallback(source, audioCtx) {
-        var processor = audioCtx.createScriptProcessor(2048, 1, 1);
-        processor.onaudioprocess = function (e) {
-            try {
-                if (!S.connected || !S.roomKeyB64 || S.muted || S.deafened) return;
-                var w = getWs();
-                if (!w || w.readyState !== WebSocket.OPEN) return;
-                if (w.bufferedAmount > RELAY_AUDIO_MAX_BUFFERED) return;
-                var pcm = e.inputBuffer.getChannelData(0);
-                var targetRate = getRelayScreenAudioQuality();
-                var downsampled = downsampleRelayAudio(pcm, RELAY_SAMPLE_RATE, targetRate);
-                var int16 = new Int16Array(downsampled.length);
-                for (var i = 0; i < downsampled.length; i++) {
-                    var s = Math.max(-1, Math.min(1, downsampled[i]));
-                    int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                }
-                var raw = new Uint8Array(int16.buffer);
-                var keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
-                var enc = E2ECrypto.aeadEncrypt(raw, keyBytes);
-                var kindStr = getRelayScreenAudioKind(targetRate);
-                sendRelayBinary(kindStr, enc.nonce, new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.ciphertext)));
-            } catch (_) {}
-        };
-        source.connect(processor);
-        var silent = audioCtx.createGain();
-        silent.gain.value = 0;
-        processor.connect(silent);
-        silent.connect(audioCtx.destination);
-        _screenAudioRelayTimer = { source: source, processor: processor, silent: silent };
+    function sendScreenAudioRelayFrame(pcm, srcRate) {
+        try {
+            // Screen audio is not microphone audio: mic mute (S.muted) must
+            // not stop it.
+            if (!S.connected || !S.roomKeyB64 || S.deafened) return;
+            if (!S.localStreams.screen || !S.localStreams.screen.getAudioTracks().length) return;
+            var w = getWs();
+            if (!w || w.readyState !== WebSocket.OPEN) return;
+            if (w.bufferedAmount > RELAY_AUDIO_MAX_BUFFERED) return;
+            var targetRate = getRelayScreenAudioQuality();
+            var downsampled = downsampleRelayAudio(pcm, srcRate || RELAY_SAMPLE_RATE, targetRate);
+            var int16 = new Int16Array(downsampled.length);
+            for (var i = 0; i < downsampled.length; i++) {
+                var s = Math.max(-1, Math.min(1, downsampled[i]));
+                int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            }
+            var raw = new Uint8Array(int16.buffer);
+            var keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
+            var enc = E2ECrypto.aeadEncrypt(raw, keyBytes);
+            var kindStr = getRelayScreenAudioKind(targetRate);
+            sendRelayBinary(kindStr, enc.nonce, new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.ciphertext)));
+        } catch (_) {}
     }
 
     // Same worker clock as the mic poll. The old version never stood down when
@@ -11841,11 +11870,9 @@
 
     function pollScreenAudioRelaySAB() {
         try {
-            if (!S.connected || !S.roomKeyB64 || S.muted || S.deafened) return;
+            if (!S.connected || !S.roomKeyB64 || S.deafened) return;
+            if (!_screenAudioRelayInt || !_screenAudioRelayFloat) return;
             if (!S.localStreams.screen || !S.localStreams.screen.getAudioTracks().length) return;
-            var w = getWs();
-            if (!w || w.readyState !== WebSocket.OPEN) return;
-            if (w.bufferedAmount > RELAY_AUDIO_MAX_BUFFERED) return;
             var readPos = Atomics.load(_screenAudioRelayInt, 1);
             var writePos = Atomics.load(_screenAudioRelayInt, 0);
             var ringLen = _screenAudioRelayFloat.length;
@@ -11856,18 +11883,7 @@
                 pcm[i] = _screenAudioRelayFloat[(readPos + i) % ringLen];
             }
             Atomics.store(_screenAudioRelayInt, 1, (readPos + RELAY_FRAME_SAMPLES) % ringLen);
-            var targetRate = getRelayScreenAudioQuality();
-            var downsampled = downsampleRelayAudio(pcm, RELAY_SAMPLE_RATE, targetRate);
-            var int16 = new Int16Array(downsampled.length);
-            for (var i = 0; i < downsampled.length; i++) {
-                var s = Math.max(-1, Math.min(1, downsampled[i]));
-                int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-            }
-            var raw = new Uint8Array(int16.buffer);
-            var keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
-            var enc = E2ECrypto.aeadEncrypt(raw, keyBytes);
-            var kindStr = getRelayScreenAudioKind(targetRate);
-            sendRelayBinary(kindStr, enc.nonce, new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.ciphertext)));
+            sendScreenAudioRelayFrame(pcm, _screenAudioRelayRate);
         } catch (_) {}
     }
 
@@ -11878,7 +11894,7 @@
             try { _screenAudioRelayMc.terminate(); } catch (_) {}
             _screenAudioRelayMc = null;
         }
-        _screenAudioRelaySab = null; _screenAudioRelayInt = null; _screenAudioRelayFloat = null;
+        _screenAudioRelaySab = null; _screenAudioRelayInt = null; _screenAudioRelayFloat = null; _screenAudioRelayRate = 0;
         if (_screenAudioRelayTimer) {
             try {
                 if (_screenAudioRelayTimer.processor) _screenAudioRelayTimer.processor.disconnect();
@@ -12839,7 +12855,7 @@
                     + (d.audioBytes ? ' · ' + fmtBytes(d.audioBytes) : '')
                     + (d.audioError ? ' — ' + esc(d.audioError) : '') + '</div>');
                 if (d.audioState === 'error') {
-                    rows.push('<div class="u-2eded3b0" >' + icon('warning') + ' the screen audio was refused — Android only mirrors apps that allow playback capture (DRM/copy-protected audio never can), and the capture policy is per-app.</div>');
+                    rows.push('<div class="u-2eded3b0" >' + icon('warning') + ' the screen audio was refused — on Android only apps that allow playback capture can be mirrored (DRM/copy-protected audio never can), and the capture policy is per-app; on Linux check that a PulseAudio/PipeWire monitor source exists.</div>');
                 }
             }
             if (d.state === 'capturing' && d.frames === 0) {

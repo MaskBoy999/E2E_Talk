@@ -34,7 +34,7 @@ const ALLOWED_PLACEHOLDERS = new Set(['@PKGVER@', '@SHA256@']);
 // not listed here are parsed but never published.
 const SRCINFO_FIELDS = [
   'pkgdesc', 'pkgver', 'pkgrel', 'url', 'install', 'arch', 'license',
-  'depends', 'options', 'noextract', 'source_x86_64', 'sha256sums_x86_64',
+  'depends', 'optdepends', 'options', 'noextract', 'source_x86_64', 'sha256sums_x86_64',
 ];
 const REQUIRED_FIELDS = [
   'pkgname', 'pkgver', 'pkgrel', 'pkgdesc', 'arch', 'url', 'license',

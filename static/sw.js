@@ -59,7 +59,10 @@
 // password recovery) and a login both delete keys this build dropped
 // (`e2e_invite_*`), and a restore only writes the bundle's current key set, so
 // an old blob cannot put an invite code back on the device.
-const CACHE_NAME = 'e2e-chat-v30';
+// v31: `voice.js?v=39` — Linux screen-share system audio relays even when the
+// mic is muted or absent, and follows the actual AudioContext sample rate on
+// WebKitGTK instead of assuming 48 kHz.
+const CACHE_NAME = 'e2e-chat-v31';
 const STATIC_ASSETS = [
     '/',
     '/index.html',

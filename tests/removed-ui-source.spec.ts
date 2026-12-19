@@ -24,4 +24,18 @@ test.describe('Removed UI uses the app icon set, not emoji', () => {
         expect(index).not.toContain('dm-mini-bar-tw');
         expect(fs.existsSync(path.join(root, 'tests/take-wheel.spec.ts'))).toBe(false);
     });
+
+    test('take-the-wheel native injection is gone from the code', () => {
+        const plugin = read('src-tauri/plugins/desktop-control/src/lib.rs');
+        const build = read('src-tauri/plugins/desktop-control/build.rs');
+        expect(plugin).not.toContain('fn arm(');
+        expect(plugin).not.toContain('fn inject(');
+        expect(plugin).not.toContain('fn disarm(');
+        expect(plugin).not.toContain('Enigo');
+        expect(build).not.toContain('"arm"');
+        expect(build).not.toContain('"inject"');
+        const main = read('src-tauri/src/lib.rs');
+        expect(main).not.toContain('remote-desktop-control');
+        expect(main).not.toContain('tauri_plugin_dialog');
+    });
 });

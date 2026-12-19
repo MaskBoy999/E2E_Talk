@@ -14,6 +14,9 @@ mod cert_probe;
 // WebKitGTK certificate hook (Linux) — compiled everywhere so its pure helpers
 // stay unit-testable; `install` is a no-op outside Linux. See the file header.
 mod linux_webview;
+// Wayland push-to-talk through the XDG Desktop Portal GlobalShortcuts API.
+#[cfg(target_os = "linux")]
+mod linux_ptt;
 mod config;
 #[cfg(windows)]
 mod win_webview;
@@ -528,17 +531,15 @@ fn grant_remote_ipc(app: &tauri::AppHandle, server_url: &str) {
         eprintln!("grant_remote_ipc: box-shell for {origin} failed: {e}");
     }
 
-    // Take the wheel: OS-level pointer/keyboard injection. Its own capability,
-    // for the same containment reason as the two above — a failure to resolve
-    // it must never take notifications or calls down with it. Arming is local
-    // and per-session (see the plugin's docs); this grant only makes the
-    // commands reachable from the page that already holds the page's own keys.
-    let desktop_control = CapabilityBuilder::new("remote-desktop-control")
+    // Native screen capture. Its own capability, for the same containment
+    // reason as the two above — a failure to resolve it must never take
+    // notifications or calls down with it.
+    let desktop_control = CapabilityBuilder::new("remote-screen-capture")
         .remote(origin.clone())
         .window(MAIN_LABEL)
         .permission("desktop-control:default");
     if let Err(e) = app.add_capability(desktop_control) {
-        eprintln!("grant_remote_ipc: desktop-control for {origin} failed: {e}");
+        eprintln!("grant_remote_ipc: screen-capture for {origin} failed: {e}");
     }
 }
 
@@ -1178,9 +1179,6 @@ fn show_setup(app: tauri::AppHandle) -> Result<(), String> {
 /// Quit the app (used by the setup screen's Quit button).
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
-    // A live wheel is stopped first: `exit` skips the plugin's destructor, and
-    // that destructor is what releases keys a driver is still holding.
-    tauri_plugin_desktop_control::stop(&app);
     app.exit(0);
 }
 
@@ -1318,9 +1316,6 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let _ = open_setup(app);
             }
             "quit" => {
-                // Same reason as `quit_app`: release whatever a driver is holding
-                // before the process goes, because `exit` skips destructors.
-                tauri_plugin_desktop_control::stop(app);
                 app.exit(0)
             }
             _ => {}
@@ -1414,9 +1409,8 @@ pub fn run() {
         // Android foreground-service keepalive for voice calls. Registered on
         // every platform so the ACL is identical; on desktop it does nothing.
         .plugin(tauri_plugin_call_service::init())
-        // Native dialogs. take-the-wheel's `arm` uses it as its consent gate, so
-        // it is registered before that plugin's setup installs the prompt.
-        .plugin(tauri_plugin_dialog::init())
+        // Native screen capture for desktops whose webview cannot capture its
+        // own screen.
         .plugin(tauri_plugin_desktop_control::init())
         // Android shell behaviour: immersive system bars, and Back closing the
         // current layer instead of the app. Also registered everywhere so the
@@ -1433,17 +1427,40 @@ pub fn run() {
     // Rust only, so no capability/ACL entry is involved (the ACL gates IPC from
     // the webview, and nothing here is callable from it). The handler carries
     // key state and nothing else — no channel, no partner, no content.
+    //
+    // Global hotkeys are an optional convenience. On Linux Wayland the X11
+    // grab does not work, so the app relies on the in-app hold-to-talk control
+    // there; X11 and other desktops keep the global hotkey.
     #[cfg(desktop)]
-    let builder = builder.plugin(
-        tauri_plugin_global_shortcut::Builder::new()
-            .with_handler(|app, _shortcut, event| {
-                use tauri_plugin_global_shortcut::ShortcutState;
-                let down = event.state == ShortcutState::Pressed;
-                if let Err(e) = app.emit(PTT_EVENT, PttPayload { down }) {
-                    eprintln!("{PTT_EVENT}: could not reach the page: {e}");
-                }
-            })                .build(),
-    );
+    let builder = {
+        #[cfg(target_os = "linux")]
+        let is_wayland = std::env::var("XDG_SESSION_TYPE")
+            .ok()
+            .map(|s| s.trim().eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+            || std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        #[cfg(not(target_os = "linux"))]
+        let is_wayland = false;
+
+        if is_wayland {
+            builder
+        } else {
+            builder.plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(|app, _shortcut, event| {
+                        use tauri_plugin_global_shortcut::ShortcutState;
+                        let down = event.state == ShortcutState::Pressed;
+                        if let Err(e) = app.emit(PTT_EVENT, PttPayload { down }) {
+                            eprintln!("{PTT_EVENT}: could not reach the page: {e}");
+                        }
+                    })
+                    .build(),
+            )
+        }
+    };
 
     // 4.4 (FEATURE_PLAN.md): e2e-chat:// scheme registration comes from
     // tauri.conf.json (plugins.deep-link.desktop.schemes). The page only ever
@@ -1466,6 +1483,21 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // Linux: make sure the e2e-chat:// scheme has a desktop handler
+            // whose Exec forwards the URL (`%u`). The bundled desktop entry
+            // ships one; this also covers AppImage and dev builds, and
+            // replaces a handler that was registered without a URL argument.
+            #[cfg(target_os = "linux")]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let deep_link = handle.deep_link();
+                if !deep_link.is_registered("e2e-chat").unwrap_or(false) {
+                    if let Err(e) = deep_link.register_all() {
+                        eprintln!("deep-link: could not register e2e-chat scheme: {e}");
+                    }
+                }
+            }
 
             // Load persisted config into shared state.
             let cfg = config::load(&handle);
@@ -1641,8 +1673,6 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-
                 #[derive(serde::Deserialize, Default)]
                 #[serde(default)]
                 struct PttShortcut {
@@ -1650,20 +1680,44 @@ pub fn run() {
                     accelerator: String,
                 }
 
+                #[cfg(target_os = "linux")]
+                let portal_ptt = if linux_ptt::is_wayland_session() {
+                    let for_portal = handle.clone();
+                    Some(linux_ptt::start(move |down| {
+                        if let Err(e) =
+                            for_portal.emit(PTT_EVENT, PttPayload { down })
+                        {
+                            eprintln!("{PTT_EVENT}: could not reach the page: {e}");
+                        }
+                    }))
+                } else {
+                    None
+                };
+
                 let for_ptt = handle.clone();
                 handle.listen(PTT_SHORTCUT_EVENT, move |event| {
                     let cfg =
                         serde_json::from_str::<PttShortcut>(event.payload()).unwrap_or_default();
-                    let shortcuts = for_ptt.global_shortcut();
-                    let _ = shortcuts.unregister_all();
-                    if !cfg.enabled {
-                        return;
-                    }
                     let accelerator = if cfg.accelerator.trim().is_empty() {
                         DEFAULT_PTT_SHORTCUT.to_string()
                     } else {
                         cfg.accelerator.trim().to_string()
                     };
+
+                    #[cfg(target_os = "linux")]
+                    if let Some(portal) = &portal_ptt {
+                        portal.set_shortcut(
+                            if cfg.enabled { Some(accelerator) } else { None },
+                        );
+                        return;
+                    }
+
+                    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                    let shortcuts = for_ptt.global_shortcut();
+                    let _ = shortcuts.unregister_all();
+                    if !cfg.enabled {
+                        return;
+                    }
                     match accelerator.parse::<tauri_plugin_global_shortcut::Shortcut>() {
                         Ok(sc) => {
                             if let Err(e) = shortcuts.register(sc) {

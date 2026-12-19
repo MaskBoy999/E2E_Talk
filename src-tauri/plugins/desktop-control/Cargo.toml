@@ -1,7 +1,7 @@
 [package]
 name = "tauri-plugin-desktop-control"
 version = "0.1.0"
-description = "OS-level pointer and keyboard injection for take the wheel"
+description = "Native screen capture for the desktop app"
 authors = ["E2E Chat"]
 edition = "2021"
 rust-version = "1.77"
@@ -17,24 +17,15 @@ serde = { version = "1", features = ["derive"] }
 # The capture channel carries untyped JSON messages ({type, mime, jpeg, …}), so
 # the page and the Android half agree on one shape without a second struct.
 serde_json = "1"
-# The consent gate: a native OS dialog, so arming is a local decision rather
-# than something the requesting page can answer for itself.
-tauri-plugin-dialog = "2"
-
-# enigo is the injection backend: `SendInput` on Windows, XTest on X11. It is
-# deliberately desktop-only — Android injects through an AccessibilityService
-# (a later phase), and the plugin reports "needs the desktop app" there.
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-enigo = "0.6"
-
-# X11 only. enigo injects through XTest but reports a single "main" display, so
-# `displays` asks XRandR itself: every monitor's real origin, which is what makes
-# a click on the second screen land on the second screen. Already in the tree as
-# enigo's own dependency; the direct edge only adds the monitor query.
+# X11 screen capture reads the root window and lists windows.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["randr"] }
-# Whole-screen capture for a session with no ScreenCast portal: XGetImage for the
-# pixels, PNG for the wire (the page paints frames with an <img>), base64 for the
-# JSON channel. All three are already in the tree.
+# Whole-screen capture: X11 reads XGetImage directly; Wayland asks the XDG
+# Desktop Portal ScreenCast for a session and pulls frames from the PipeWire
+# stream it returns. PNG for the wire (the page paints frames with an <img>),
+# base64 for the JSON channel.
 png = "0.17"
 base64 = "0.22"
+# Wayland screen capture: portal client (session + picker) and PipeWire client.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+pipewire = "0.10"
