@@ -27,7 +27,7 @@ license=('ISC')
 # GTK and WebKit link against, dbus is the session bus libwebkit's network process
 # needs, and librsvg is GTK's SVG loader (without it GTK silently drops every SVG
 # icon it is asked to render). Keep this on ONE line.
-depends=('cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libayatana-appindicator' 'libpulse' 'librsvg' 'libsoup3' 'pango' 'webkit2gtk-4.1' 'xdg-utils')
+depends=('cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libayatana-appindicator' 'libpulse' 'librsvg' 'libsoup3' 'pango' 'pipewire' 'webkit2gtk-4.1' 'xdg-utils')
 optdepends=('wl-clipboard: copy files to the clipboard on Wayland' 'xclip: copy files to the clipboard on X11' 'pipewire-audio: system audio capture with pw-record when parec is unavailable')
 # optdepends: the clipboard file copy runs wl-copy (Wayland) or xclip (X11);
 # screen-share audio uses parec from libpulse, with pw-record as fallback.

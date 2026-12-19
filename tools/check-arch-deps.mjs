@@ -83,6 +83,8 @@ const DEB_TO_ARCH = {
   'libgstreamer1.0-0': 'gstreamer',
   'libgstreamer-plugins-base1.0-0': 'gst-plugins-base-libs',
   'libgstreamer-plugins-bad1.0-0': 'gst-plugins-bad-libs',
+  'libpipewire-0.3-0': 'pipewire',
+  'libpipewire-0.3-0t64': 'pipewire',
 };
 
 // Shared library -> Arch package. Same idea as above, for the NEEDED scan.
@@ -129,6 +131,7 @@ const LIB_TO_ARCH = {
   'libxkbcommon.so': 'libxkbcommon',
   'libgbm.so': 'mesa',
   'libdrm.so': 'libdrm',
+  'libpipewire-0.3.so': 'pipewire',
 };
 
 // Referenced only through dlopen() and absent from a minimal install by design
