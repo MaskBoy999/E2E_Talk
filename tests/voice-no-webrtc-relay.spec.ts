@@ -1,12 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { registerUser, createVoiceServer, joinVoice, inviteAndJoin, newUserPage } from './_voice-helpers';
 
-// WebKitGTK 2.54 — the engine of the Linux desktop app — ships with WebRTC
-// removed, so a real page there has no `RTCPeerConnection` at all. These tests
-// recreate exactly that page and pin what the app now relies on: its media
-// modes resolve to the server relay, the relay capture loop starts, and a
-// member without WebRTC makes the room relay to it instead of offering a mesh
-// peer that can never be built.
+// The transport mode is always the user's choice: mesh (default) or relay
+// (explicitly selected). A page without WebRTC or a member without WebRTC must
+// never silently move the room to relay.
 
 test.use({
     launchOptions: {
@@ -32,8 +29,8 @@ async function stripWebRtc(page: any) {
 const modesOf = (page: any) =>
     page.evaluate(() => (window as any).VoiceManager.getMediaModes());
 
-test.describe('A page with no WebRTC relays instead of building peers', () => {
-    test('the camera goes over the relay and no peer is ever built', async ({ page }) => {
+test.describe('Mode choice is honored with or without WebRTC', () => {
+    test('a page with no WebRTC keeps mesh and relays only when relay is chosen', async ({ page }) => {
         await stripWebRtc(page);
         const ts = Date.now();
         await registerUser(page, 'nortc_a_' + ts);
@@ -43,36 +40,49 @@ test.describe('A page with no WebRTC relays instead of building peers', () => {
 
         const joined = await modesOf(page);
         expect(joined.hasRtc).toBe(false);
-        expect(joined.audio).toBe('relay');
-        expect(joined.camera).toBe('relay');
-        expect(joined.screen).toBe('relay');
+        expect(joined.audio).toBe('mesh');
+        expect(joined.camera).toBe('mesh');
+        expect(joined.screen).toBe('mesh');
+        expect(joined.peers).toBe(0);
+        expect(joined.cameraRelayLoop).toBe(false);
 
         await page.click('#voice-bar-camera');
-        await page.waitForTimeout(4000);
+        await page.waitForTimeout(1500);
+        const meshCam = await modesOf(page);
+        expect(meshCam.camera).toBe('mesh');
+        expect(meshCam.cameraRelayLoop).toBe(false);
+        expect(meshCam.peers).toBe(0);
 
-        const after = await modesOf(page);
-        // The relay capture loop is the proof the share is live; zero peers is
-        // the proof it is not trying to build a mesh at all.
-        expect(after.cameraRelayLoop).toBe(true);
-        expect(after.peers).toBe(0);
+        await page.evaluate(() => (window as any).VoiceManager.setSelfCameraMode('relay'));
+        await page.waitForTimeout(2000);
+        const relayCam = await modesOf(page);
+        expect(relayCam.camera).toBe('relay');
+        expect(relayCam.cameraRelayLoop).toBe(true);
+        expect(relayCam.audio).toBe('mesh');
+        expect(relayCam.screen).toBe('mesh');
+        expect(relayCam.peers).toBe(0);
     });
 
-    test('the room relays to the member that has no WebRTC', async ({ page, context }) => {
+    test('a room does not switch to relay because one member has no WebRTC', async ({ page, context }) => {
         await stripWebRtc(page);
         const ts = Date.now();
-        const u1 = await registerUser(page, 'nortc_own_' + ts);
+        await registerUser(page, 'nortc_own_' + ts);
         const srv = await createVoiceServer(page, 'nortcroom' + ts);
 
         const { page: page2, u: u2 } = await newUserPage(context, 'nortc_b');
         await inviteAndJoin(page, page2, srv, u2);
 
-        // The RTC-capable member resolves its own feeds to the relay purely
-        // because a member of the room announced it has no WebRTC.
         await page2.waitForTimeout(2500);
         const seen = await modesOf(page2);
         expect(seen.hasRtc).toBe(true);
-        expect(seen.noRtcMembers).toContain(u1.user.id);
-        expect(seen.camera).toBe('relay');
-        expect(seen.audio).toBe('relay');
+        expect(seen.audio).toBe('mesh');
+        expect(seen.camera).toBe('mesh');
+        expect(seen.screen).toBe('mesh');
+        expect(seen.cameraRelayLoop).toBe(false);
+
+        const own = await modesOf(page);
+        expect(own.audio).toBe('mesh');
+        expect(own.camera).toBe('mesh');
+        expect(own.screen).toBe('mesh');
     });
 });

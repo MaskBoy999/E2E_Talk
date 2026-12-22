@@ -9700,7 +9700,7 @@ body.streamer-mode .dm-avatar:hover {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    min-width: 190px;
+    min-width: 220px;
     padding: 6px;
     background: #23233a;
     border: 1px solid var(--border-color, #3a3a55);
@@ -9724,6 +9724,56 @@ body.streamer-mode .dm-avatar:hover {
 .voice-cam-opt-menu button:hover { background: #2c2c46; }
 .voice-cam-opt-menu button.active { background: #3a3340; color: #b39ddb; }
 .voice-cam-opt-divider { height: 1px; background: var(--bg-border, #2a2a4a); margin: 4px 0; }
+.voice-cam-opt-notice {
+    max-width: 230px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: rgba(255, 183, 77, 0.12);
+    color: #ffb74d;
+    font-size: 12px;
+    line-height: 1.35;
+    white-space: normal;
+}
+.voice-cam-opt-menu button.voice-cam-opt-relay-all {
+    justify-content: center;
+    background: #2e4a3a;
+    color: #a5d6a7;
+    font-weight: 600;
+}
+.voice-cam-opt-menu button.voice-cam-opt-relay-all:hover { background: #375a46; }
+.voice-mesh-notice,
+.voice-bar-notice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(255, 183, 77, 0.12);
+    border: 1px solid rgba(255, 183, 77, 0.35);
+    color: #ffcc80;
+    font-size: 12px;
+    line-height: 1.4;
+}
+.voice-bar-notice {
+    margin-top: 6px;
+    padding: 6px 8px;
+    font-size: 11px;
+}
+.voice-mesh-notice button,
+.voice-bar-notice button {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 8px;
+    background: #2e4a3a;
+    color: #a5d6a7;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.voice-mesh-notice button:hover,
+.voice-bar-notice button:hover { background: #375a46; }
 
 /* Picture-in-Picture picker — one section per user (avatar + colored display
    name + username), each with their camera / screen feeds as icon buttons,

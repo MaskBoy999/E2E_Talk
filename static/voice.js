@@ -195,15 +195,18 @@
         _audioModeOverrides: {},
         _videoModeOverrides: {},
         _cameraModeOverrides: {},
-        // Members of the current voice room whose page has no WebRTC at all
-        // (`no_rtc` in their voice_state) — the room relays to them.
-        _voiceNoRtc: {},
         _screenModeOverrides: {},
         // Relay video frame blob URLs: { 'uid_kind': blobUrl }
         // Stored so renderPopup() can re-inject <img> tiles after rebuilding.
         _relayVideoFrames: {},
         // Relay audio jitter buffer queues: uid → { queue: [...], nextPlayTime: number }
         _relayAudioQueues: {},
+        // WebRTC mesh media is allowed only when the encoded transform is
+        // proven to run (see probeMeshE2ee). Engines with the standard API are
+        // trusted; WebKitGTK exposes the API without implementing it, so it is
+        // probed at init before any peer can be created.
+        _meshE2eeSupported: !!window.RTCRtpScriptTransform && !_isWebKitGtk(),
+        _meshE2eeProbed: !_isWebKitGtk(),
     };
 
     var e2eeWorker = null;
@@ -257,9 +260,9 @@
         setVideoWatchdogSecs: setVideoWatchdogSecs,
         getScreenDiag: getScreenDiag,
         // Which transport each media kind is actually using, and whether this
-        // page can build a peer at all. Read by the diagnostics panel and by
-        // the no-WebRTC spec: WebKitGTK 2.54 has no `RTCPeerConnection`, so
-        // every kind resolves to the relay there.
+        // page can build a peer at all. Read by the diagnostics panel and the
+        // focused specs. The mode is always the user's choice: mesh (default)
+        // or relay (explicit), never switched for them.
         getMediaModes: function () {
             var selfId = getSelfId();
             return {
@@ -269,7 +272,6 @@
                 camera: resolveCameraMode(selfId),
                 screen: resolveScreenMode(selfId),
                 cameraRelayLoop: !!(S._relayTimers && S._relayTimers.camera),
-                noRtcMembers: Object.keys(S._voiceNoRtc || {}),
             };
         },
         getPeerDiag: function () { return collectPeerDiag(); },
@@ -502,6 +504,9 @@
         // Debug helpers (used by tests)
         _debug: {
             state: S,
+            meshUnavailable: function () { return meshUnavailable(); },
+            refreshMeshUnavailableUI: function () { updateMeshUnavailableUI(); },
+            useRelayForAll: function () { useRelayForAll(); },
             getMembers: function () { return S.members; },
             getRoomKey: function () { return S.roomKeyB64; },
             getSigKey: function () { return S.sigKeyB64; },
@@ -666,6 +671,16 @@
             obs.observe(hdr, { childList: true, subtree: true });
         }
         maybeInjectDmCallButtons();
+        // Prove the encoded transform really runs before any mesh peer is
+        // allowed to exist; rebuild any peers requested while it was pending.
+        probeMeshE2ee().then(function (ok) {
+            updateMeshUnavailableUI();
+            if (!ok || !S.connected) return;
+            var selfId = getSelfId();
+            Object.keys(S.members || {}).forEach(function (uid, i) {
+                if (uid !== selfId && !S.peers[uid]) schedulePeerCreation(uid, i * 100);
+            });
+        });
     }
 
     function loadSettings() {
@@ -1057,13 +1072,146 @@
             // ?v= busts the browser cache for the worker — a stale cached
             // e2ee-worker.js silently breaks E2EE on EVERY room type (same
             // stale-cache class of bug as voice.js, which is also versioned).
-            try { e2eeWorker = new Worker('/e2ee-worker.js?v=3'); } catch (_) {}
+            try { e2eeWorker = new Worker('/e2ee-worker.js?v=4'); } catch (_) {}
             armVoiceAudioDebug();
         }
         if (!window.RTCRtpScriptTransform && !S._warnedNoE2ee) {
             S._warnedNoE2ee = true;
-            showToast('This browser does not support end-to-end media encryption — audio/video in calls is NOT encrypted here.');
+            S._e2eeUnavailable = true;
+            showToast('This browser does not support end-to-end media encryption. Calls are blocked to avoid sending unencrypted media.');
         }
+    }
+
+    // WebKitGTK's GStreamer WebRTC backend (2.54.x) exposes
+    // RTCRtpScriptTransform but never routes encoded frames through it — the
+    // sender/receiver transform backends are notImplemented() stubs. Peers
+    // would then send media in the clear while the UI claims E2EE. So on
+    // WebKitGTK the transform is proven with a throwaway local loopback call
+    // before any mesh peer is allowed to exist; when it fails, mesh stays
+    // blocked (relay, which is app-level E2EE, keeps working) and the user is
+    // told why. Other engines are trusted on the API's presence.
+    var _meshE2eeProbe = null;
+    function probeMeshE2ee() {
+        if (_meshE2eeProbe) return _meshE2eeProbe;
+        if (!_isWebKitGtk() || !window.RTCRtpScriptTransform) {
+            _meshE2eeProbe = Promise.resolve(!!S._meshE2eeSupported);
+            return _meshE2eeProbe;
+        }
+        _meshE2eeProbe = new Promise(function (resolve) {
+            var settled = false, timer = null, worker = null, pc1 = null, pc2 = null, stream = null, paint = null, video = null;
+            function finish(ok) {
+                if (settled) return;
+                settled = true;
+                S._meshE2eeSupported = !!ok;
+                S._meshE2eeProbed = true;
+                try { if (timer) clearTimeout(timer); } catch (_) {}
+                try { if (paint) clearInterval(paint); } catch (_) {}
+                try { if (worker) worker.terminate(); } catch (_) {}
+                try { if (pc1) pc1.close(); } catch (_) {}
+                try { if (pc2) pc2.close(); } catch (_) {}
+                try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {}
+                try { if (video) { video.srcObject = null; video.remove(); } } catch (_) {}
+                resolve(S._meshE2eeSupported);
+            }
+            timer = setTimeout(function () { finish(false); }, 4000);
+            try {
+                worker = new Worker('/e2ee-worker.js?v=4');
+                worker.onmessage = function (ev) {
+                    var d = ev.data || {};
+                    if (d.type === 'voice-e2ee-stats' && d.stats && (d.stats.enc > 0 || d.stats.dec > 0)) finish(true);
+                };
+                var canvas = document.createElement('canvas');
+                canvas.width = 64; canvas.height = 48;
+                var cctx = canvas.getContext('2d');
+                var n = 0;
+                paint = setInterval(function () {
+                    cctx.fillStyle = (n++ % 2) ? '#ffffff' : '#000000';
+                    cctx.fillRect(0, 0, 64, 48);
+                }, 30);
+                stream = canvas.captureStream(15);
+                var keyB64 = '';
+                try { keyB64 = E2ECrypto.arrayBufferToBase64(E2ECrypto.generateSymmetricKey()); } catch (_) {}
+                pc1 = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+                pc2 = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+                var ice1 = [], ice2 = [];
+                function addCand(pc, c) {
+                    if (!pc || !c || !pc.remoteDescription) return false;
+                    try { pc.addIceCandidate(c).catch(function () {}); } catch (_) {}
+                    return true;
+                }
+                pc1.onicecandidate = function (e) { if (!e.candidate) return; if (!addCand(pc2, e.candidate)) ice1.push(e.candidate); };
+                pc2.onicecandidate = function (e) { if (!e.candidate) return; if (!addCand(pc1, e.candidate)) ice2.push(e.candidate); };
+                var tr = pc1.addTransceiver(stream.getVideoTracks()[0], { direction: 'sendrecv' });
+                tr.sender.transform = new RTCRtpScriptTransform(worker, { operation: 'encrypt', key: keyB64 });
+                pc2.ontrack = function (ev) {
+                    try { ev.receiver.transform = new RTCRtpScriptTransform(worker, { operation: 'decrypt', key: keyB64 }); } catch (_) {}
+                    try {
+                        video = document.createElement('video');
+                        video.muted = true; video.playsInline = true;
+                        video.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;';
+                        document.body.appendChild(video);
+                        video.srcObject = new MediaStream([ev.track]);
+                        video.play().catch(function () {});
+                    } catch (_) {}
+                };
+                pc1.createOffer().then(function (o) { return pc1.setLocalDescription(o); })
+                    .then(function () { return pc2.setRemoteDescription(pc1.localDescription); })
+                    .then(function () { ice1.forEach(function (c) { addCand(pc2, c); }); ice1 = []; return pc2.createAnswer(); })
+                    .then(function (a) { return pc2.setLocalDescription(a); })
+                    .then(function () { return pc1.setRemoteDescription(pc2.localDescription); })
+                    .then(function () { ice2.forEach(function (c) { addCand(pc1, c); }); ice2 = []; })
+                    .catch(function () { finish(false); });
+            } catch (_) { finish(false); }
+        });
+        return _meshE2eeProbe;
+    }
+
+    var _meshUnsupportedWarned = false;
+    function warnMeshUnsupported() {
+        if (_meshUnsupportedWarned) return;
+        _meshUnsupportedWarned = true;
+        showToast('P2P mesh is unavailable on this device: this WebKit build cannot encrypt it. Choose Server relay in the camera options (⋯) menu.');
+    }
+
+    // True when this engine/device cannot run the encoded transform (e.g.
+    // WebKitGTK 2.54's GStreamer backend). The UI then states plainly that
+    // P2P mesh is unavailable and offers an explicit, one-click Server relay
+    // choice. Modes are never changed without the user's click.
+    function meshUnavailable() {
+        return !!S._meshE2eeProbed && !S._meshE2eeSupported;
+    }
+
+    // Explicit user action (button in the mesh-unavailable notice): set all
+    // three media kinds to Server relay. Never called automatically.
+    function useRelayForAll() {
+        var selfId = getSelfId();
+        if (!selfId) return;
+        var changed = [];
+        if (resolveAudioMode(selfId) !== 'relay') { setSelfAudioMode('relay'); changed.push('Audio'); }
+        if (resolveCameraMode(selfId) !== 'relay') { setSelfCameraMode('relay'); changed.push('Camera'); }
+        if (resolveScreenMode(selfId) !== 'relay') { setSelfScreenMode('relay'); changed.push('Screen'); }
+        updateMeshUnavailableUI();
+        showToast(changed.length
+            ? ('Server relay selected for: ' + changed.join(', '))
+            : 'Audio, Camera and Screen already use Server relay.');
+    }
+
+    // Show/hide the persistent "P2P mesh is unavailable" notices (voice bar,
+    // voice channel view) and the one-click relay buttons when mesh cannot
+    // run on this device.
+    function updateMeshUnavailableUI() {
+        var show = meshUnavailable();
+        var barNotice = el('voice-bar-mesh-notice');
+        if (barNotice) setDisplay(barNotice, show ? 'flex' : 'none');
+        var popupNotice = el('voice-mesh-notice');
+        if (popupNotice) setDisplay(popupNotice, show ? 'flex' : 'none');
+        var dmNotice = el('dm-call-mesh-notice');
+        if (dmNotice) setDisplay(dmNotice, show ? 'flex' : 'none');
+        var notice = el('cam-opt-mesh-notice');
+        if (notice) setDisplay(notice, show ? 'block' : 'none');
+        var relayAll = el('cam-opt-use-relay');
+        if (relayAll) setDisplay(relayAll, show ? '' : 'none');
+        updateCamOptMenuState();
     }
 
     // ------------------------------------------------------------------
@@ -2127,12 +2275,12 @@
                 var cvt = stream.getVideoTracks()[0];
                 if (cvt) { try { cvt.contentHint = 'motion'; } catch (_) {} }
                 if (useVideoRelay('camera')) {
-                    // Server voice channel: relay video via WebSocket
+                    // Camera mode is relay: send frames over the WebSocket.
                     startVideoRelay(stream, 'camera');
                 } else {
                     addLocalTracksToAllPeers();
                     if (!_hasWebRtc()) {
-                        showToast('This engine has no WebRTC — the camera is only sent in server voice channels.');
+                        showToast('This engine has no WebRTC — camera cannot be sent in mesh mode.');
                     }
                 }
                 sendVoiceState();
@@ -2350,12 +2498,67 @@
     // app itself, which is also what gives them a source picker of their own (the
     // desktop's lists the screen and every window). A browser keeps its own
     // picker.
-    // WebKitGTK 2.54 ships with WebRTC removed (upstream disabled it; LibWebRTC
-    // lands in 2.56), and that is the engine of the Linux desktop app. There is
-    // no `RTCPeerConnection` on such a page at all, so a mesh peer cannot be
-    // built: media has to travel over the WebSocket relay, which needs no RTC.
+    // WebKitGTK — the engine of the Linux desktop app. Ubuntu's build has no
+    // `RTCPeerConnection` at all; Arch's 2.54.5 exposes it and its GStreamer
+    // backend does connect when the peer is built with bundlePolicy
+    // "max-bundle" (webrtcbin does not implement the default balanced policy;
+    // see createPeer). So WebKitGTK uses the mesh when it has the API, exactly
+    // like Chrome and Firefox, and the user's mode choice is never overridden.
+    function _isWebKitGtk() {
+        var ua = navigator.userAgent || '';
+        return /Linux/.test(ua) && /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Firefox\//.test(ua);
+    }
+
     function _hasWebRtc() {
         return typeof RTCPeerConnection !== 'undefined';
+    }
+
+    // WebKitGTK's GStreamer WebRTC backend (webrtcbin) fixes the encoder to
+    // the FIRST codec in the offer's m-line and never re-negotiates it (see
+    // the handover doc on WebKitGTK 2.54). If that first codec is one WebKit
+    // cannot encode (e.g. H.264 via openh264 needing a specific setup), the
+    // video m-line is rejected (m=video 0) and screen/camera video never
+    // flows. Forcing VP8 first — which vp8enc supports and WebKit handles
+    // correctly — makes P2P mesh video work on Linux. No-op on other engines.
+    function _preferVp8OnPeer(pc) {
+        if (!_isWebKitGtk()) return;
+        if (typeof RTCPeerConnection === 'undefined') return;
+        if (!pc || typeof pc.getTransceivers !== 'function') return;
+        var caps = null;
+        try {
+            if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+                caps = RTCRtpSender.getCapabilities('video');
+            }
+        } catch (_) { caps = null; }
+        if (!caps || !caps.codecs || !caps.codecs.length) return;
+        // Build a codec list with VP8 first, then the rest in original order.
+        var vp8 = [];
+        var rest = [];
+        for (var i = 0; i < caps.codecs.length; i++) {
+            var c = caps.codecs[i];
+            if (c && /vp8/i.test(c.mimeType || '')) vp8.push(c);
+            else rest.push(c);
+        }
+        var ordered = vp8.concat(rest);
+        if (!vp8.length) return; // no VP8 available; don't touch
+        var trs = pc.getTransceivers();
+        for (var t = 0; t < trs.length; t++) {
+            var tr = trs[t];
+            if (!tr || tr.stopped) continue;
+            if (!tr.sender || tr.sender.track === null && !tr.sender.track) {
+                // transceiver may still be recv-only; only tune senders
+            }
+            var isVideo = false;
+            try { isVideo = tr.sender && tr.sender.track && tr.sender.track.kind === 'video'; } catch (_) {}
+            if (!isVideo) {
+                // Also tune transceivers whose mid/kind indicates video even
+                // before a track is attached.
+                try { isVideo = (tr.mid && /video/i.test(tr.mid)) || (tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'video'); } catch (_) {}
+            }
+            if (!isVideo) continue;
+            if (typeof tr.setCodecPreferences !== 'function') continue;
+            try { tr.setCodecPreferences(ordered); } catch (_) {}
+        }
     }
 
     function _screenCaptureIsNative() {
@@ -2409,6 +2612,16 @@
         var tauri = window.__TAURI__;
         var canvas = document.createElement('canvas');
         var ctx = canvas.getContext('2d');
+        try {
+            canvas.style.position = 'fixed';
+            canvas.style.left = '-100000px';
+            canvas.style.top = '-100000px';
+            canvas.style.width = '1px';
+            canvas.style.height = '1px';
+            canvas.style.opacity = '0.01';
+            canvas.style.pointerEvents = 'none';
+            if (document.body) document.body.appendChild(canvas);
+        } catch (_) {}
         var pending = [];
         var attached = false;
         var stopped = false;
@@ -2500,6 +2713,7 @@
                 _screenDiag.state = 'stopped';
                 // The native side has already released the projection — drop our
                 // handle so stopScreen() does not ask it to stop a second time.
+                if (_nativeScreen && _nativeScreen.canvas) { try { _nativeScreen.canvas.remove(); } catch (_) {} }
                 _nativeScreen = null;
                 stopScreen();
                 return;
@@ -2522,6 +2736,7 @@
 
         function _abortNativeScreen(why) {
             stopped = true;
+            if (_nativeScreen && _nativeScreen.canvas) { try { _nativeScreen.canvas.remove(); } catch (_) {} }
             _nativeScreen = null;
             // Cancelling the picker (or a failed start) leaves an audio graph
             // with nothing feeding it — close it here too, not only in
@@ -2563,10 +2778,6 @@
                 if (!attached) {
                     attached = true;
                     _attachCanvasStream();
-                } else if (state.track && state.track.requestFrame) {
-                    // captureStream(0) only emits on an explicit requestFrame(),
-                    // which keeps one captured frame -> exactly one relayed frame.
-                    try { state.track.requestFrame(); } catch (_) {}
                 }
                 _drainNativeFrames();
             };
@@ -2580,8 +2791,14 @@
         function _attachCanvasStream() {
             if (stopped) return;
             var stream;
+            var fps = Math.max(1, _screenDiag.fps || 10);
             try {
-                stream = canvas.captureStream(0);
+                // Timed capture stream. WebKitGTK never delivers a frame from
+                // captureStream(0) + requestFrame() (verified on 2.54.5: the
+                // <video> fed by the stream stays at 0×0), so a share using
+                // that form stayed black on every remote. captureStream(fps)
+                // produces frames in both WebKitGTK and Chromium.
+                stream = canvas.captureStream(fps);
             } catch (_) {
                 stream = null;
             }
@@ -2591,29 +2808,25 @@
             }
             state.stream = stream;
             state.track = stream.getVideoTracks()[0] || null;
-            if (state.track && state.track.requestFrame) {
-                try { state.track.requestFrame(); } catch (_) {}
-            }
-            // App audio has to be ON the stream before it is handed over: the
-            // pipeline reads `getAudioTracks()` once, when it chooses between
-            // the relay and the mesh, so a track added later would be silently
-            // dropped (and the share would stay mute until it was restarted).
-            // The worklet module load is async, hence the wait — with a
-            // ceiling, because a slow or failed load must cost nothing but the
-            // audio.
+            // WebKitGTK's canvas captureStream() never delivers a frame to a
+            // <video> element (videoWidth stays 0), so the relay path draws
+            // straight from this canvas instead of replaying the stream.
+            try { stream._voiceCaptureCanvas = canvas; } catch (_) {}
+            _handOverCanvasStream(stream);
+            // App audio becomes a track only when its AudioWorklet graph is
+            // built (async). Attach it the moment it is ready; handing the
+            // stream over must not wait for audio, or a slow/failed worklet
+            // missed the old 1.5 s window and left the share mute for good.
             var ready = _nativeScreenAudioPromise;
-            if (!ready) { _handOverCanvasStream(stream); return; }
-            var settled = false;
-            var hand = function () {
-                if (settled) return;
-                settled = true;
+            if (!ready) return;
+            ready.then(function (track) {
                 if (stopped) return;
-                var track = _nativeScreenAudio && _nativeScreenAudio.track;
-                if (track) { try { stream.addTrack(track); } catch (_) {} }
-                _handOverCanvasStream(stream);
-            };
-            setTimeout(hand, 1500);
-            ready.then(hand, hand);
+                if (!track && _nativeScreenAudio) track = _nativeScreenAudio.track;
+                if (!track || S.localStreams.screen !== stream) return;
+                try { stream.addTrack(track); } catch (_) {}
+                if (useVideoRelay('screen')) startScreenAudioRelay();
+                else if (S.peers && Object.keys(S.peers).length) addLocalTracksToAllPeers();
+            }, function () {});
         }
 
         // Only now does the stream reach the shared pipeline: it is a real
@@ -2773,6 +2986,7 @@
     function _stopNativeScreenCapture() {
         _stopNativeScreenAudio();
         if (!_nativeScreen) return;
+        if (_nativeScreen.canvas) { try { _nativeScreen.canvas.remove(); } catch (_) {} }
         _nativeScreen = null;
         if (_screenDiag.state === 'capturing' || _screenDiag.state === 'requested') {
             _screenDiag.state = 'stopped';
@@ -2888,13 +3102,27 @@
 
     function createPeer(uid) {
         if (S.peers[uid]) return S.peers[uid];
-        // No WebRTC on this engine (WebKitGTK 2.54): there is no peer to build,
-        // and throwing out of the signaling handler would take the call down
-        // with it. The room already knows — media arrives over the relay.
+        // An engine without RTCPeerConnection (e.g. a distro WebKitGTK built
+        // without WebRTC) cannot build a mesh peer. The mode still stays mesh
+        // when that is what the user chose — relay is used only when selected.
         if (!_hasWebRtc()) return null;
-        var pc = new RTCPeerConnection({
-            iceServers: S.iceServers,
-        });
+        // Fail closed: never build a WebRTC peer unless the encoded transform
+        // is known to run (see probeMeshE2ee). Refusing the peer means no
+        // media can be attached or sent, so nothing leaves unencrypted.
+        if (!S._meshE2eeSupported) {
+            warnMeshUnsupported();
+            return null;
+        }
+        var rtcConfig = { iceServers: S.iceServers };
+        // WebKitGTK's GStreamer WebRTC backend (webrtcbin) does not implement
+        // the default "balanced" bundle policy, and with it the peer stays
+        // stuck at ICE checking / DTLS never completes. "max-bundle" is
+        // implemented and connects (verified on WebKitGTK 2.54.5).
+        if (_isWebKitGtk()) rtcConfig.bundlePolicy = 'max-bundle';
+        // Older Chrome needs this flag for the createEncodedStreams() shim
+        // (static/rtc-script-transform-shim.js). Standard API needs no flag.
+        if (window.__e2eRtpScriptTransformShim) rtcConfig.encodedInsertableStreams = true;
+        var pc = new RTCPeerConnection(rtcConfig);
 
         pc.onicecandidate = function (e) {
             if (!e.candidate) return;
@@ -2974,6 +3202,13 @@
         pc._pendingIce = [];
         pc._negotiating = false;
         pc._makingOffer = false;
+        // Local addTrack count + the count already covered by our last answer.
+        // WebKitGTK queues a spurious onnegotiationneeded right after an answer
+        // even when the answer already carried every local track; that second
+        // offer collides with the answer and corrupts the handshake.
+        pc._localAddCount = 0;
+        pc._answerAddCount = -1;
+        pc._answerAt = 0;
         // Video-negotiation watchdog: when a local video track (camera/screen)
         // is added, a glare/rollback race can swallow the renegotiation that
         // carries the video m-line. The sender then encodes ZERO frames — the
@@ -2991,7 +3226,8 @@
         // cycle where the renegotiation itself causes another stall.
         pc._videoWatchLastFire = 0;
         var _watchCooldownMs = 30000; // 30s minimum between fires
-        pc._videoWatchTimer = setInterval(function () {
+        if (!_isWebKitGtk()) {
+            pc._videoWatchTimer = setInterval(function () {
             if (!S.connected || S.peers[uid] !== pc || pc.signalingState === 'closed') {
                 clearInterval(pc._videoWatchTimer);
                 return;
@@ -3195,6 +3431,9 @@
                 }
             }).catch(function () {});
         }, 4000);
+        } else {
+            pc._videoWatchTimer = null;
+        }
         // Perfect negotiation (glare) roles: in a mesh BOTH sides create a peer
         // for the same edge and both fire onnegotiationneeded at once. If both
         // send offers and both roll back (naive rollback), each side ends up
@@ -3210,6 +3449,32 @@
             handleRemoteTrack(uid, e);
         };
         pc.onnegotiationneeded = function () {
+            // An answer is being prepared: its m-lines already carry the local
+            // tracks we just added (see handleSignal). Never emit an offer on
+            // top of it.
+            if (pc._answering) {
+                pc._negotiationQueued = true;
+                return;
+            }
+            // The answer we just sent already carries every local track that was
+            // added before it. WebKitGTK still fires negotiationneeded right
+            // after setLocalDescription(answer) for those same tracks; sending
+            // that second offer races the answer on the remote side and the
+            // glare rollback fails (ICE stays checking). Skip it while no new
+            // local track has been added since the answer.
+            if (pc.signalingState === 'stable' && pc._answerAddCount === pc._localAddCount && Date.now() - pc._answerAt < 1500) {
+                return;
+            }
+            // WebKitGTK cannot renegotiate an established peer in place
+            // (createOffer fails with GStreamer "Cannot re-use mid ...").
+            // Tear down and rebuild with a reset offer instead.
+            if (_isWebKitGtk() && pc.remoteDescription && pc.localDescription && pc.signalingState === 'stable' && !pc._resetting && !(pc._lastResetAt && (Date.now() - pc._lastResetAt) < 15000)) {
+                restartPeerReset(uid);
+                return;
+            }
+            if (_isWebKitGtk() && pc.remoteDescription && pc.localDescription && pc.signalingState === 'stable' && !pc._resetting) {
+                return;
+            }
             // Perfect negotiation: BOTH sides may initiate (that's required for
             // ICE-restart recovery — a polite side whose ICE failed must be able
             // to renegotiate). The polite/impolite roles only decide who yields
@@ -3233,6 +3498,8 @@
             // sides would converge on different SDP pairs (DTLS mismatch).
             pc._makingOffer = true;
             pc._negotiationQueued = false;
+            if (_isWebKitGtk()) addLocalTracks(pc);
+            _preferVp8OnPeer(pc);
             pc.createOffer().then(function (offer) {
                 offer.sdp = mungeSdp(offer.sdp);
                 return pc.setLocalDescription(offer);
@@ -3270,8 +3537,23 @@
         }
 
         S.peers[uid] = pc;
-        addLocalTracks(pc);
-        applySendE2EE(pc);
+        if (_isWebKitGtk()) {
+            // WebKitGTK's GStreamer backend answers a Chrome offer with only
+            // G722/PCMU/PCMA (no Opus) when a local track already exists on the
+            // peer before the remote offer is applied. Chrome rejects that
+            // answer. Defer attaching tracks briefly so an incoming offer is
+            // answered on a clean peer; if none arrives, add tracks and start
+            // our own offer.
+            setTimeout(function () {
+                if (!S.connected || S.peers[uid] !== pc || pc.signalingState !== 'stable' || pc.remoteDescription) return;
+                addLocalTracks(pc);
+                _preferVp8OnPeer(pc);
+                applySendE2EE(pc);
+            }, 200);
+        } else {
+            addLocalTracks(pc);
+            applySendE2EE(pc);
+        }
         // Per-receiver send gating: hold feeds this receiver isn't watching
         // (manual load / unloaded) and audio a deafened receiver can't hear.
         // Feed gating FIRST so tuneVideoSenders only sizes ungated senders.
@@ -3282,6 +3564,62 @@
         // early keyframe kick as a feed that was started after the peer existed.
         kickVideoKeyframes();
         return pc;
+    }
+
+    // WebKitGTK cannot renegotiate an already-answered peer (createOffer fails
+    // with GStreamer "Cannot re-use mid ..."). Instead of in-place renegotiation,
+    // tear the peer down and re-establish it from scratch, signalling reset:true
+    // so the remote side recreates its peer too. Used only on WebKitGTK.
+    function restartPeerReset(uid) {
+        var old = S.peers[uid];
+        if (old && old._lastResetAt && (Date.now() - old._lastResetAt) < 15000) {
+            return;
+        }
+        if (old) old._lastResetAt = Date.now();
+        if (old) {
+            try { clearInterval(old._videoWatchTimer); } catch (_) {}
+            try { old.close(); } catch (_) {}
+            delete S.remoteStreams[uid];
+        }
+        delete S.peers[uid];
+        var pc = createPeer(uid);
+        if (!pc) return;
+        pc._lastResetAt = Date.now();
+        // Attach local tracks immediately (createPeer defers them on WebKit).
+        try { addLocalTracks(pc); } catch (_) {}
+        try { _preferVp8OnPeer(pc); } catch (_) {}
+        try { applySendE2EE(pc); } catch (_) {}
+        tuneFeedSenders(pc, uid);
+        tuneAudioSenders(pc, uid);
+        tuneVideoSenders(pc, uid);
+        pc._resetting = true;
+        pc._negotiating = true;
+        pc._makingOffer = true;
+        pc._negotiationQueued = false;
+        setTimeout(function () {
+        pc.createOffer().then(function (offer) {
+            offer.sdp = mungeSdp(offer.sdp);
+            return pc.setLocalDescription(offer);
+        }).then(function () {
+            pc._negotiating = false;
+            pc._makingOffer = false;
+            pc._resetting = false;
+            send({
+                type: 'voice_signal',
+                room_type: S.roomType,
+                channel_id: S.channelId || '',
+                dm_channel_id: S.dmChannelId || '',
+                to_user_id: uid,
+                signal: { type: 'offer', sdp: pc.localDescription.sdp, reset: true },
+            });
+            tuneVideoSenders(pc);
+        }).catch(function (err) {
+            pc._negotiating = false;
+            pc._makingOffer = false;
+            pc._resetting = false;
+            console.warn('Reset offer failed:', err);
+        });
+        }, 300);
     }
 
     function addLocalTracks(pc) {
@@ -3333,6 +3671,7 @@
             var at = (S.localStreams.processedMic && S.localStreams.processedMic.getAudioTracks()[0]) || S.localStreams.mic.getAudioTracks()[0];
             if (at && !pc.getSenders().find(function (s) { return (s.track && s.track.kind === 'audio') || (s._voiceNulled && s._voiceNulled.kind === 'audio'); })) {
                 pc.addTrack(at, new MediaStream([at]));
+                pc._localAddCount = (pc._localAddCount || 0) + 1;
                 setSenderPriority(at);
             }
         }
@@ -3341,6 +3680,7 @@
                 var vt = S.localStreams.camera.getVideoTracks()[0];
                 if (vt && !pc.getSenders().find(function (s) { return senderOccupied(s, vt); })) {
                     pc.addTrack(vt, new MediaStream([vt]));
+                    pc._localAddCount = (pc._localAddCount || 0) + 1;
                     setSenderPriority(vt);
                 }
             }
@@ -3350,6 +3690,7 @@
                 var st = S.localStreams.screen.getVideoTracks()[0];
                 if (st && !pc.getSenders().find(function (s) { return senderOccupied(s, st); })) {
                     pc.addTrack(st, new MediaStream([st]));
+                    pc._localAddCount = (pc._localAddCount || 0) + 1;
                     setSenderPriority(st);
                 }
             }
@@ -3360,9 +3701,13 @@
             var sat = S.localStreams.screen.getAudioTracks()[0];
             if (sat && !_audioRelayTimer && !pc.getSenders().find(function (s) { return senderOccupied(s, sat); })) {
                 pc.addTrack(sat, new MediaStream([sat]));
+                pc._localAddCount = (pc._localAddCount || 0) + 1;
                 setSenderPriority(sat);
             }
         }
+        // WebKitGTK: force VP8 first on video transceivers so the encoder
+        // (fixed to the first codec of the offer) can actually encode.
+        _preferVp8OnPeer(pc);
         // 1.6: a track added for a NEW peer starts enabled — apply the
         // hold-to-talk gate to it too, or a late joiner would hear the mic
         // while the button is up.
@@ -4202,6 +4547,17 @@
         // rather than displayed, because a transcript someone else pushes into
         // this UI is not something this app shows any more.
         if (signal.type === 'caption') return;
+        // A reset offer means "tear down and rebuild this edge": close the
+        // existing peer first so the new offer is answered on a fresh PC.
+        if (signal && signal.type === 'offer' && signal.reset) {
+            var _oldpc = S.peers[fromUid];
+            if (_oldpc) {
+                try { clearInterval(_oldpc._videoWatchTimer); } catch (_) {}
+                try { _oldpc.close(); } catch (_) {}
+            }
+            delete S.peers[fromUid];
+            delete S.remoteStreams[fromUid];
+        }
         var pc = S.peers[fromUid];
         if (!pc) {
             // A peer we haven't created yet — create it (covers late-joining
@@ -4220,6 +4576,11 @@
         var sdp = signal.sdp;
         if (signal.type === 'offer') {
             var answerOffer = function () {
+                // On WebKitGTK the local track must be added AFTER the remote
+                // offer is applied. Adding it before setRemoteDescription makes
+                // the GStreamer answer drop Opus and offer only G722/PCMU/PCMA,
+                // which Chrome rejects (verified with the app's real tracks).
+                pc._answering = true;
                 pc.setRemoteDescription({ type: 'offer', sdp: sdp }).then(function () {
                     addLocalTracks(pc);
                     applySendE2EE(pc);
@@ -4229,6 +4590,15 @@
                     answer.sdp = mungeSdp(answer.sdp);
                     return pc.setLocalDescription(answer);
                 }).then(function () {
+                    // The answer already carries every local track. Do not
+                    // re-fire a queued onnegotiationneeded right after sending
+                    // it: that sends a second offer on top of the answer and
+                    // the other side's glare rollback corrupts the handshake.
+                    pc._answering = false;
+                    pc._resetting = false;
+                    pc._negotiationQueued = false;
+                    pc._answerAddCount = pc._localAddCount;
+                    pc._answerAt = Date.now();
                     send({
                         type: 'voice_signal',
                         room_type: S.roomType,
@@ -4238,6 +4608,7 @@
                         signal: { type: 'answer', sdp: pc.localDescription.sdp },
                     });
                 }).catch(function (err) {
+                    pc._answering = false;
                     console.warn('Answer failed:', err);
                 });
             };
@@ -4249,9 +4620,12 @@
                 //   - Impolite side (lower id): ignore — we own this edge; the
                 //     polite side answers ours.
                 if (pc._polite) {
+                    pc._answering = true;
                     pc.setLocalDescription({ type: 'rollback' }).then(function () {
                         return pc.setRemoteDescription({ type: 'offer', sdp: sdp });
                     }).then(function () {
+                        // Same WebKitGTK rule as answerOffer: add the track
+                        // after setRemoteDescription so the answer keeps Opus.
                         addLocalTracks(pc);
                         applySendE2EE(pc);
                         flushPendingIce(pc);
@@ -4261,6 +4635,11 @@
                         tuneVideoSenders(pc);
                         return pc.setLocalDescription(answer);
                     }).then(function () {
+                        pc._answering = false;
+                        pc._resetting = false;
+                        pc._negotiationQueued = false;
+                        pc._answerAddCount = pc._localAddCount;
+                        pc._answerAt = Date.now();
                         send({
                             type: 'voice_signal',
                             room_type: S.roomType,
@@ -4270,6 +4649,8 @@
                             signal: { type: 'answer', sdp: pc.localDescription.sdp },
                         });
                     }).catch(function (err) {
+                        pc._answering = false;
+                        pc._resetting = false;
                         console.warn('Answer failed:', err);
                     });
                 }
@@ -4497,6 +4878,38 @@
         deriveRoomKey();
         deriveSignalKey();
         ensureE2eeWorker();
+        if (S._e2eeUnavailable) {
+            // Fail closed: never send media without E2EE.
+            try { leaveVoice(); } catch (_) {}
+            return;
+        }
+        if (S.roomType === 'dm' && _isWebKitGtk() && !S._meshE2eeSupported) {
+            // WebKitGTK cannot encrypt P2P mesh media. Never switch the user's
+            // mode for them: the call stays on whatever mode they chose, and a
+            // warning with a one-click "Use Server relay" option is shown. If
+            // the remote side is explicitly on mesh, a relay↔mesh call would be
+            // one-way, so fail closed and point to the relay option instead.
+            var _remoteMembers = (data.members || []).filter(function (m) { return m.user_id !== getSelfId(); });
+            var _remoteOnMesh = _remoteMembers.some(function (m) {
+                return !m.audio_mode || m.audio_mode === 'mesh';
+            });
+            if (_remoteOnMesh && _remoteMembers.length > 0) {
+                probeMeshE2ee().then(function (ok) {
+                    if (ok || !S.connected || S.roomType !== 'dm') return;
+                    warnMeshUnsupported();
+                    showToast('The other side uses P2P mesh, which this device cannot do. Use Server relay (camera options ⋯) or switch to a Chromium build.');
+                    try { leaveVoice(); } catch (_) {}
+                });
+                return;
+            }
+            // Relay is available on both sides (or unknown): leave the mode as
+            // the user chose. If they have already opted into Server relay the
+            // normal join flow (startMic / camera / screen toggles) runs the
+            // relay pipelines; otherwise the warning below points them at the
+            // one-click switch. No mode is changed here.
+            warnMeshUnsupported();
+            try { updateMeshUnavailableUI(); } catch (_) {}
+        }
 
         // Set member list
         var newMembers = {};
@@ -4668,8 +5081,6 @@
         var newMembers = {};
         list.forEach(function (m) { newMembers[m.user_id] = m; });
         S.members = newMembers;
-        S._voiceNoRtc = {};
-        list.forEach(function (m) { if (m.no_rtc) S._voiceNoRtc[m.user_id] = true; });
 
         var selfId = getSelfId();
 
@@ -4759,8 +5170,6 @@
             (prev.loaded_feeds || []).join(',') !== (member.loaded_feeds || []).join(',') ||
             (prev.unloaded_feeds || []).join(',') !== (member.unloaded_feeds || []).join(',');
         S.members[member.user_id] = member;
-        if (member.no_rtc) S._voiceNoRtc[member.user_id] = true;
-        else delete S._voiceNoRtc[member.user_id];
         // Drop stale relay frames when the sender turns a feed off OR moves it
         // back to the mesh path (the relay <img> must never keep hiding the
         // fresh mesh <video>). Only an EXPLICIT 'mesh' broadcast counts — the
@@ -4901,7 +5310,6 @@
     function handleMemberLeave(uid) {
         if (!S.connected) return;
         delete S.members[uid];
-        delete S._voiceNoRtc[uid];
         if (S.peers[uid]) {
             var _pc2 = S.peers[uid];
             if (_pc2._videoWatchTimer) {
@@ -6749,7 +7157,8 @@
         var mw = 200;
         var x = Math.max(6, Math.min(r.left, window.innerWidth - mw - 8));
         var y = r.bottom + 6;
-        if (y + 130 > window.innerHeight) y = Math.max(6, r.top - 130);
+        var estH = 230;
+        if (y + estH > window.innerHeight) y = Math.max(6, r.top - estH);
         menu.style.left = x + 'px';
         menu.style.top = y + 'px';
         if (menu._camOptDocClick) document.removeEventListener('click', menu._camOptDocClick);
@@ -6780,27 +7189,33 @@
         if (audioMode) setDisplay(audioMode, isDm ? 'none' : '');
         if (cameraMode) setDisplay(cameraMode, isDm ? 'none' : '');
         if (screenMode) setDisplay(screenMode, isDm ? 'none' : '');
+        var meshOff = meshUnavailable();
+        var meshLabel = meshOff ? 'P2P mesh (unavailable)' : 'P2P mesh';
         // Audio mode label
         var alabel = el('cam-opt-audio-mode-label');
         if (alabel) {
             var selfId = getSelfId();
             var aMode = selfId ? resolveAudioMode(selfId) : 'mesh';
-            alabel.textContent = 'Audio: ' + (aMode === 'mesh' ? 'P2P mesh' : 'Server relay');
+            alabel.textContent = 'Audio: ' + (aMode === 'mesh' ? meshLabel : 'Server relay');
         }
         // Camera mode label
         var clabel = el('cam-opt-camera-mode-label');
         if (clabel) {
             var selfId2 = getSelfId();
             var cMode = selfId2 ? resolveCameraMode(selfId2) : 'mesh';
-            clabel.textContent = 'Camera: ' + (cMode === 'mesh' ? 'P2P mesh' : 'Server relay');
+            clabel.textContent = 'Camera: ' + (cMode === 'mesh' ? meshLabel : 'Server relay');
         }
         // Screen mode label
         var slabel = el('cam-opt-screen-mode-label');
         if (slabel) {
             var selfId3 = getSelfId();
             var sMode = selfId3 ? resolveScreenMode(selfId3) : 'mesh';
-            slabel.textContent = 'Screen: ' + (sMode === 'mesh' ? 'P2P mesh' : 'Server relay');
+            slabel.textContent = 'Screen: ' + (sMode === 'mesh' ? meshLabel : 'Server relay');
         }
+        var notice = el('cam-opt-mesh-notice');
+        if (notice) setDisplay(notice, meshOff ? 'block' : 'none');
+        var relayAll = el('cam-opt-use-relay');
+        if (relayAll) setDisplay(relayAll, meshOff ? '' : 'none');
     }
 
     function bindCamOptMenu() {
@@ -6813,29 +7228,35 @@
         var screenMode = el('cam-opt-screen-mode');
         if (flip) flip.addEventListener('click', function (e) { e.stopPropagation(); flipCamera(); closeCamOptMenu(); });
         if (flash) flash.addEventListener('click', function (e) { e.stopPropagation(); toggleCameraFlash(); });
+        function cycleKind(kind, setter, label) {
+            var selfId = getSelfId();
+            var cur = selfId ? (kind === 'audio' ? resolveAudioMode(selfId) : kind === 'camera' ? resolveCameraMode(selfId) : resolveScreenMode(selfId)) : 'mesh';
+            var next = cur === 'relay' ? 'mesh' : 'relay';
+            if (next === 'mesh' && meshUnavailable()) {
+                showToast('P2P mesh is unavailable on this device. ' + label + ' stays on Server relay.');
+                updateCamOptMenuState();
+                return;
+            }
+            setter(next);
+            updateCamOptMenuState();
+        }
         if (audioMode) audioMode.addEventListener('click', function (e) {
             e.stopPropagation();
-            var selfId = getSelfId();
-            var cur = selfId ? (S._audioModeOverrides[selfId] || 'mesh') : 'mesh';
-            var next = cur === 'relay' ? 'mesh' : 'relay';
-            setSelfAudioMode(next);
-            updateCamOptMenuState();
+            cycleKind('audio', setSelfAudioMode, 'Audio');
         });
         if (cameraMode) cameraMode.addEventListener('click', function (e) {
             e.stopPropagation();
-            var selfId = getSelfId();
-            var cur = selfId ? (S._cameraModeOverrides[selfId] || 'mesh') : 'mesh';
-            var next = cur === 'relay' ? 'mesh' : 'relay';
-            setSelfCameraMode(next);
-            updateCamOptMenuState();
+            cycleKind('camera', setSelfCameraMode, 'Camera');
         });
         if (screenMode) screenMode.addEventListener('click', function (e) {
             e.stopPropagation();
-            var selfId = getSelfId();
-            var cur = selfId ? (S._screenModeOverrides[selfId] || 'mesh') : 'mesh';
-            var next = cur === 'relay' ? 'mesh' : 'relay';
-            setSelfScreenMode(next);
-            updateCamOptMenuState();
+            cycleKind('screen', setSelfScreenMode, 'Screen');
+        });
+        var relayAll = el('cam-opt-use-relay');
+        if (relayAll) relayAll.addEventListener('click', function (e) { e.stopPropagation(); useRelayForAll(); });
+        ['voice-mesh-use-relay', 'voice-bar-use-relay'].forEach(function (id) {
+            var b = el(id);
+            if (b) b.addEventListener('click', function (e) { e.stopPropagation(); useRelayForAll(); });
         });
         var off = el('camera-flash-off');
         if (off) off.addEventListener('click', function () { setCameraFlashOn(false); });
@@ -6870,9 +7291,6 @@
             video_mode: selfId ? resolveVideoMode(selfId) : 'mesh',
             camera_mode: selfId ? resolveCameraMode(selfId) : 'mesh',
             screen_mode: selfId ? resolveScreenMode(selfId) : 'mesh',
-            // This page cannot build a peer at all: every other member of the
-            // room relays its media here instead of offering it a mesh.
-            no_rtc: !_hasWebRtc(),
             // Receive-resolution preference: every peer scales its sender for
             // THIS member down to these heights (per-receiver quality).
             recv_camera_res: S.settings.recvCameraRes || 360,
@@ -7585,6 +8003,7 @@
         }
         updateSelfUI();
         renderBar();
+        updateMeshUnavailableUI();
     }
 
     function hideBar() {
@@ -8656,18 +9075,31 @@
                 var uid = badge.getAttribute('data-uid');
                 if (uid !== getSelfId()) return;
                 if (kind === 'audio') {
+                    if (meshUnavailable() && resolveAudioMode(uid) === 'relay') {
+                        showToast('P2P mesh is unavailable on this device. Audio stays on Server relay.');
+                        return;
+                    }
                     var cur = S._audioModeOverrides[uid] || 'mesh';
                     setSelfAudioMode(cur === 'relay' ? 'mesh' : 'relay');
                 } else if (kind === 'camera') {
+                    if (meshUnavailable() && resolveCameraMode(uid) === 'relay') {
+                        showToast('P2P mesh is unavailable on this device. Camera stays on Server relay.');
+                        return;
+                    }
                     var cur = S._cameraModeOverrides[uid] || 'mesh';
                     setSelfCameraMode(cur === 'relay' ? 'mesh' : 'relay');
                 } else if (kind === 'screen') {
+                    if (meshUnavailable() && resolveScreenMode(uid) === 'relay') {
+                        showToast('P2P mesh is unavailable on this device. Screen stays on Server relay.');
+                        return;
+                    }
                     var cur = S._screenModeOverrides[uid] || 'mesh';
                     setSelfScreenMode(cur === 'relay' ? 'mesh' : 'relay');
                 }
             });
         }
         wireVoiceMedia(list);
+        updateMeshUnavailableUI();
     }
 
     function clearRemoteTiles() {
@@ -9084,6 +9516,8 @@
         bindClick(p, 'dm-call-end', function () { endDmCall(); });
         bindClick(p, 'dm-call-expand', function () { toggleDmExpand(); });
         bindClick(p, 'dm-call-close', function () { hideDmPanel(); });
+        var dmRelay = el('dm-call-use-relay');
+        if (dmRelay) dmRelay.addEventListener('click', function (e) { e.stopPropagation(); useRelayForAll(); });
         initDmResize();
     }
 
@@ -10900,9 +11334,11 @@
     var RELAY_VIDEO_MAX_BUFFERED = 256 * 1024;
 
     // Determine whether to use relay mode for video in the current room.
-    // Server voice channels use relay; DM calls use WebRTC mesh.
+    // Server voice channels use relay when resolved to it; DM calls use WebRTC
+    // mesh when the engine can build a peer, and the same relay when the room
+    // needs it (either side has no usable WebRTC).
     function useVideoRelay(kind) {
-        if (S.roomType !== 'server' || !S.connected) return false;
+        if (!S.connected) return false;
         var selfId = getSelfId();
         // Check kind-specific override first (camera/screen have independent modes)
         if (kind === 'camera') return resolveCameraMode(selfId) === 'relay';
@@ -10923,20 +11359,38 @@
         var _workerClockAvailable = (typeof Worker !== 'undefined');
         var _canWorkerEncode = _workerClockAvailable && typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined';
 
-        var video = document.createElement('video');
-        video.srcObject = stream;
-        video.muted = true;
-        video.playsInline = true;
-        // Keep the element in the document (hidden) — Chrome is inconsistent
-        // about decoding frames for a fully detached media element, and a
-        // stalled decode is what makes drawImage() re-draw a stale frame.
-        video.style.cssText = 'position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;';
-        document.body.appendChild(video);
-        video.play().catch(function () {});
+        // Native screen capture (Android/Linux) already paints into a canvas
+        // and tags its stream with it. WebKitGTK's canvas captureStream() never
+        // feeds a <video> (videoWidth/readyState stay 0), so when the source
+        // canvas is known, relay draws straight from it.
+        var srcCanvas = (stream && stream._voiceCaptureCanvas) || null;
+        var video = null;
+        if (!srcCanvas) {
+            video = document.createElement('video');
+            video.srcObject = stream;
+            video.muted = true;
+            video.playsInline = true;
+            // Keep the element in the document (hidden) — Chrome is inconsistent
+            // about decoding frames for a fully detached media element, and a
+            // stalled decode is what makes drawImage() re-draw a stale frame.
+            video.style.cssText = 'position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;';
+            document.body.appendChild(video);
+            video.play().catch(function () {});
+        }
 
-        // Wait for the video to have dimensions before starting the loop
+        // Wait for the stream to produce a real frame before building the
+        // capture canvas. Starting before videoWidth/videoHeight exist drew
+        // into a blank canvas and sent black frames to every viewer. After 1 s
+        // the loop still starts (with the default size and frame capture
+        // skipped) so a stream that never delivers a frame does not leave the
+        // relay timer unset.
+        var waitStart = Date.now();
         var startLoop = function () {
             if (S._relayTimers[kind]) return;
+            if (!S.connected || !S.roomKeyB64) {
+                delete _relayCanvases[kind];
+                return;
+            }
             // Size the capture canvas from the SOURCE's real aspect ratio —
             // NOT a forced 16:9. The old code always built a resW(maxH)×maxH
             // canvas, so a portrait phone camera (e.g. 720×1280) was drawn
@@ -10946,11 +11400,23 @@
             // being resized". Cap the HEIGHT at the configured resolution;
             // width follows the ratio (a 16:9 source at maxH keeps its exact
             // old dimensions, so only non-16:9 sources change).
-            var srcW = video.videoWidth || 0;
-            var srcH = video.videoHeight || 0;
+            var srcW = srcCanvas ? (srcCanvas.width || 0) : (video.videoWidth || 0);
+            var srcH = srcCanvas ? (srcCanvas.height || 0) : (video.videoHeight || 0);
+            if (!srcW || !srcH) {
+                if (Date.now() - waitStart < 1000) {
+                    var retry = setTimeout(startLoop, 100);
+                    var holder = _relayCanvases[kind];
+                    if (holder && holder._waiting) {
+                        holder._fallbackTimer = retry;
+                    } else {
+                        _relayCanvases[kind] = { _fallbackTimer: retry, _waiting: true };
+                    }
+                    return;
+                }
+            }
             var w = resW(maxH);
             var h = maxH;
-            if (srcW > 0 && srcH > 0) {
+            if (srcW && srcH) {
                 var sc = maxH / srcH;
                 w = Math.max(2, Math.round(srcW * sc));
                 h = Math.max(2, Math.round(srcH * sc));
@@ -11040,9 +11506,12 @@
                 sendIndex = 1 - sendIndex;
                 // Skip this canvas if its previous encode is still in flight
                 if (isA ? encodingA : encodingB) return;
+                var liveW = srcCanvas ? (srcCanvas.width || 0) : (video.videoWidth || 0);
+                var liveH = srcCanvas ? (srcCanvas.height || 0) : (video.videoHeight || 0);
+                if (!liveW || !liveH) { finishEncode(isA); return; }
                 if (isA) encodingA = true; else encodingB = true;
                 try {
-                    drawCtx.drawImage(video, 0, 0, w, h);
+                    drawCtx.drawImage(srcCanvas || video, 0, 0, w, h);
                     if (encWorker) {
                         // Hand the frame to the worker as an ImageBitmap so the
                         // JPEG encode happens off the main thread.
@@ -11145,19 +11614,11 @@
             scheduleNext();
         };
 
-        // Start when video has enough metadata
-        if (video.readyState >= 2) {
-            startLoop();
-        } else {
-            video.addEventListener('loadeddata', startLoop, { once: true });
-            var fallbackTimer = setTimeout(startLoop, 1000);
-            var existing = _relayCanvases[kind];
-            if (existing && existing.running !== undefined) {
-                existing._fallbackTimer = fallbackTimer;
-            } else {
-                _relayCanvases[kind] = { _fallbackTimer: fallbackTimer };
-            }
-        }
+        // Start as soon as the stream has a decoded frame. startLoop() polls
+        // until videoWidth/videoHeight are non-zero; `loadeddata` only wakes it
+        // early so a ready stream does not wait for the next poll tick.
+        if (video) video.addEventListener('loadeddata', startLoop, { once: true });
+        startLoop();
     }
 
     // Stop the relay capture loop for a given kind.
@@ -11280,22 +11741,9 @@
     // ------------------------------------------------------------------
     // MESH (P2P) is the default for EVERY media kind and is NEVER switched
     // automatically: a server voice channel stays on the mesh no matter how
-    // many members are present. Server relay is strictly opt-in per kind
-    // (audio / camera / screen) from the camera options menu. The old
-    // threshold-based auto-switch that forced relay at > 5 active members is
-    // gone — nothing turns relay on for you.
-    //
-    // The one exception is a room that cannot use the mesh at all: this page has
-    // no WebRTC, or somebody in the room broadcast `no_rtc` because theirs does
-    // not. There the resolved mode is the relay and there is no mesh fallback —
-    // an "M" badge would only promise a peer that can never be built.
-    function _roomNeedsRelay() {
-        if (!_hasWebRtc()) return true;
-        for (var uid in S._voiceNoRtc) {
-            if (S._voiceNoRtc[uid]) return true;
-        }
-        return false;
-    }
+    // many members are present or whether a member's engine has WebRTC. Relay
+    // is strictly the user's explicit choice per kind (audio / camera / screen)
+    // and is used only when selected. Nothing turns relay on for the user.
 
     // Resolve the effective audio mode for a given user.
     // Checks the per-user override first, then falls back to mesh (default).
@@ -11310,7 +11758,7 @@
             var m = S.members[uid];
             if (m && (m.audio_mode === 'mesh' || m.audio_mode === 'relay')) return m.audio_mode;
         }
-        return _roomNeedsRelay() ? 'relay' : 'mesh';
+        return 'mesh';
     }
 
     // Resolve the effective video mode for a given user.
@@ -11324,7 +11772,7 @@
             var m = S.members[uid];
             if (m && (m.video_mode === 'mesh' || m.video_mode === 'relay')) return m.video_mode;
         }
-        return _roomNeedsRelay() ? 'relay' : 'mesh';
+        return 'mesh';
     }
 
     // Resolve camera-specific video mode (camera = video only, no audio).
@@ -11337,7 +11785,7 @@
             var m = S.members[uid];
             if (m && (m.camera_mode === 'mesh' || m.camera_mode === 'relay')) return m.camera_mode;
         }
-        return _roomNeedsRelay() ? 'relay' : 'mesh';
+        return 'mesh';
     }
 
     // Resolve screen-specific mode (screen = video + screen audio).
@@ -11350,7 +11798,7 @@
             var m = S.members[uid];
             if (m && (m.screen_mode === 'mesh' || m.screen_mode === 'relay')) return m.screen_mode;
         }
-        return _roomNeedsRelay() ? 'relay' : 'mesh';
+        return 'mesh';
     }
 
     // Last applied audio mode — diagnostics/tests only. Modes never
@@ -11617,6 +12065,28 @@
         } catch (_) {}
     }
 
+    // Frame, encrypt and send one mic PCM frame at its real capture rate.
+    function sendAudioRelayFrame(pcm, srcRate) {
+        try {
+            if (!S.connected || !S.roomKeyB64 || S.muted || S.deafened) return;
+            var w = getWs();
+            if (!w || w.readyState !== WebSocket.OPEN) return;
+            if (w.bufferedAmount > RELAY_AUDIO_MAX_BUFFERED) return;
+            var targetRate = getRelayAudioQuality();
+            var downsampled = downsampleRelayAudio(pcm, srcRate || RELAY_SAMPLE_RATE, targetRate);
+            var int16 = new Int16Array(downsampled.length);
+            for (var i = 0; i < downsampled.length; i++) {
+                var s = Math.max(-1, Math.min(1, downsampled[i]));
+                int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            }
+            var raw = new Uint8Array(int16.buffer);
+            var keyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(S.roomKeyB64));
+            var enc = E2ECrypto.aeadEncrypt(raw, keyBytes);
+            var kindStr = getRelayAudioKind(targetRate);
+            sendRelayBinary(kindStr, enc.nonce, new Uint8Array(E2ECrypto.base64ToArrayBuffer(enc.ciphertext)));
+        } catch (_) {}
+    }
+
     function startAudioRelay() {
         if (_audioRelayTimer) return;
         if (!S.localStreams.mic) return;
@@ -11625,59 +12095,91 @@
         var audioCtx = ensureAudioCtx();
         if (!audioCtx) return;
         var source = audioCtx.createMediaStreamSource(stream);
+        if (!audioCtx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+            startAudioRelayFallback(source, audioCtx);
+            return;
+        }
 
         // SharedArrayBuffer for lock-free capture → main thread communication.
         // Worklet writes samples on the audio thread; main thread polls and sends.
+        // Without it (WebKitGTK) the worklet posts each 128-sample block and
+        // the main thread frames, encrypts and sends — same path as screen
+        // audio, instead of the sample-skipping ScriptProcessor.
         var SAB_SIZE = 8 + RELAY_SAMPLE_RATE * 4; // header + 1 second of Float32
-        if (typeof SharedArrayBuffer !== 'undefined' && audioCtx.audioWorklet) {
-            _relayCaptureSab = new SharedArrayBuffer(SAB_SIZE);
-            _relayCaptureInt = new Int32Array(_relayCaptureSab);
-            _relayCaptureFloat = new Float32Array(_relayCaptureSab, 8);
-            Atomics.store(_relayCaptureInt, 0, 0); // writePos
-            Atomics.store(_relayCaptureInt, 1, 0); // readPos
-
-            var startCaptureWorklet = function () {
-                var node = new AudioWorkletNode(audioCtx, 'relay-capture-processor', {
+        var useSab = typeof SharedArrayBuffer !== 'undefined';
+        var startCaptureWorklet = function () {
+            if (_audioRelayTimer) return;
+            var node;
+            if (useSab) {
+                _relayCaptureSab = new SharedArrayBuffer(SAB_SIZE);
+                _relayCaptureInt = new Int32Array(_relayCaptureSab);
+                _relayCaptureFloat = new Float32Array(_relayCaptureSab, 8);
+                Atomics.store(_relayCaptureInt, 0, 0); // writePos
+                Atomics.store(_relayCaptureInt, 1, 0); // readPos
+                node = new AudioWorkletNode(audioCtx, 'relay-capture-processor', {
                     processorOptions: { sharedBuffer: _relayCaptureSab }
                 });
-                source.connect(node);
-                var silent = audioCtx.createGain();
-                silent.gain.value = 0;
-                node.connect(silent);
-                silent.connect(audioCtx.destination);
-                _audioRelayTimer = { source: source, node: node, silent: silent };
-
+            } else {
+                node = new AudioWorkletNode(audioCtx, 'relay-capture-processor');
+                var chunks = [];
+                var chunksLen = 0;
+                var rate = audioCtx.sampleRate || RELAY_SAMPLE_RATE;
+                node.port.onmessage = function (e) {
+                    var samples = e.data && e.data.type === 'samples' ? e.data.samples : null;
+                    if (!samples || !samples.length) return;
+                    chunks.push(samples);
+                    chunksLen += samples.length;
+                    while (chunksLen >= RELAY_FRAME_SAMPLES) {
+                        var frame = new Float32Array(RELAY_FRAME_SAMPLES);
+                        var off = 0;
+                        while (off < RELAY_FRAME_SAMPLES) {
+                            var head = chunks[0];
+                            var need = RELAY_FRAME_SAMPLES - off;
+                            if (head.length <= need) {
+                                frame.set(head, off);
+                                off += head.length;
+                                chunks.shift();
+                            } else {
+                                frame.set(head.subarray(0, need), off);
+                                chunks[0] = head.subarray(need);
+                                off += need;
+                            }
+                        }
+                        chunksLen -= RELAY_FRAME_SAMPLES;
+                        sendAudioRelayFrame(frame, rate);
+                    }
+                };
+            }
+            source.connect(node);
+            var silent = audioCtx.createGain();
+            silent.gain.value = 0;
+            node.connect(silent);
+            silent.connect(audioCtx.destination);
+            _audioRelayTimer = { source: source, node: node, silent: silent };
+            if (useSab) {
                 // Poll the SAB every 10ms and send captured audio.
                 // Uses setInterval when visible, the worker clock when hidden.
                 _relayCapturePoll = setInterval(function () {
                     pollAudioRelaySAB();
-                    // Also start MC poll if tab is hidden (setInterval is throttled)
-                    if (document.visibilityState === 'hidden') {
-                        startAudioRelayMcPoll();
-                    }
+                    if (document.visibilityState === 'hidden') startAudioRelayMcPoll();
                 }, 10);
-                // If tab is already hidden, start MC poll immediately
-                if (document.visibilityState === 'hidden') {
-                    startAudioRelayMcPoll();
-                }
-            };
+                if (document.visibilityState === 'hidden') startAudioRelayMcPoll();
+            }
+        };
 
-            // Load capture worklet module with timeout fallback
-            var fallbackTimer = setTimeout(function () {
-                console.warn('[VOICE] Capture AudioWorklet addModule timed out, using ScriptProcessor fallback');
-                startAudioRelayFallback(source, audioCtx);
-            }, 2000);
-            audioCtx.audioWorklet.addModule('relay-capture-processor.js').then(function () {
-                clearTimeout(fallbackTimer);
-                startCaptureWorklet();
-            }).catch(function (e) {
-                clearTimeout(fallbackTimer);
-                console.warn('[VOICE] Capture AudioWorklet addModule failed:', e, 'using ScriptProcessor fallback');
-                startAudioRelayFallback(source, audioCtx);
-            });
-        } else {
+        // Load capture worklet module with timeout fallback
+        var fallbackTimer = setTimeout(function () {
+            console.warn('[VOICE] Capture AudioWorklet addModule timed out, using ScriptProcessor fallback');
             startAudioRelayFallback(source, audioCtx);
-        }
+        }, 2000);
+        audioCtx.audioWorklet.addModule('relay-capture-processor.js').then(function () {
+            clearTimeout(fallbackTimer);
+            startCaptureWorklet();
+        }).catch(function (e) {
+            clearTimeout(fallbackTimer);
+            console.warn('[VOICE] Capture AudioWorklet addModule failed:', e, 'using ScriptProcessor fallback');
+            startAudioRelayFallback(source, audioCtx);
+        });
     }
 
     function startAudioRelayFallback(source, audioCtx) {

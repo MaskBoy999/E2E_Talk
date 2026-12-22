@@ -62,7 +62,24 @@
 // v31: `voice.js?v=39` — Linux screen-share system audio relays even when the
 // mic is muted or absent, and follows the actual AudioContext sample rate on
 // WebKitGTK instead of assuming 48 kHz.
-const CACHE_NAME = 'e2e-chat-v31';
+// v35: `voice.js?v=43` — suppress WebKitGTK's spurious negotiationneeded right
+// after an answer when the answer already carries all local tracks.
+// v34: `voice.js?v=42` — do not send a second offer right after answering a
+// remote offer (WebKitGTK glare/rollback corruption).
+// v33: `voice.js?v=41` — WebKitGTK uses bundlePolicy max-bundle so mesh works;
+// mode choice is always honored (no automatic relay fallback).
+// v32: `voice.js?v=40` — WebKitGTK detects itself as relay-only (no usable
+// WebRTC), screen capture uses a timed canvas stream that WebKitGTK actually
+// delivers, screen audio attaches when its worklet is ready, the relay waits
+// for a real video frame, DM calls relay too when a side has no WebRTC, and
+// mic relay uses the AudioWorklet postMessage path without SharedArrayBuffer.
+// v45: `voice.js?v=53` + `rtc-script-transform-shim.js?v=1` — E2EE works on
+// older Chrome via the createEncodedStreams polyfill; E2EE worker accepts the
+// shim's transformer messages.
+// v51: `voice.js?v=57`, `style.css?v=38` — WebKitGTK builds without working
+// encoded transforms show a persistent "P2P mesh is unavailable" notice and a
+// one-click "Use Server relay for all" button (no silent mode switch).
+const CACHE_NAME = 'e2e-chat-v53';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -70,6 +87,8 @@ const STATIC_ASSETS = [
     '/style.css',
     '/chat.js',
     '/voice.js',
+    '/rtc-script-transform-shim.js',
+    '/e2ee-worker.js',
     '/relay-encode-worker.js',
     '/relay-tick-worker.js',
     '/crypto.js',

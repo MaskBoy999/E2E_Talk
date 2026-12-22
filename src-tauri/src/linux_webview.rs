@@ -65,10 +65,13 @@
 //!
 //! `WebKitSettings:enable-webrtc` defaults to **false** since 2.38 and wry never
 //! turns it on, so the page had no `RTCPeerConnection` on any engine that can
-//! offer one — calls were mesh-only by default and simply had no peer to build.
-//! It is switched on here, which is a no-op on a build without WebRTC (upstream
-//! disabled it entirely in 2.54 and brings it back with LibWebRTC in 2.56, where
-//! the page really does get the API).
+//! offer one. It is switched on here so a build that can offer WebRTC gets the
+//! API. Arch's WebKitGTK 2.54.5 is built with the GStreamer WebRTC backend and
+//! does connect when the page creates peers with `bundlePolicy: "max-bundle"`
+//! (the default balanced policy is not implemented in webrtcbin); the page's
+//! `createPeer` does that on WebKitGTK. Distro builds without WebRTC (e.g.
+//! Ubuntu) still have no API; the page then honors the user's mode choice:
+//! mesh builds no peer, relay uses the WebSocket relay.
 //!
 //! Compiled on every platform (the body is `cfg`-gated, `install` is a no-op
 //! elsewhere) so that `host_of` keeps its unit tests on the machines the project

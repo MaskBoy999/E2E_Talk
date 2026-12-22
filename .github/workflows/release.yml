@@ -95,16 +95,14 @@ jobs:
           **Linux / Arch: window opens but stays grey or blank?** That is
           WebKitGTK's accelerated renderer, not a missing dependency — every
           shared library the binary needs is verified on a real Arch userland
-          before this release is published. The app already ships with the
-          safe renderer path enabled by default on Linux; if you still see a
-          blank window, force it explicitly:
+          before this release is published. The app uses the hardware (DMABUF)
+          renderer by default; if your driver still shows a blank window,
+          launch with the CPU-renderer workaround:
 
           ```
           WEBKIT_DISABLE_DMABUF_RENDERER=1 e2e-chat-app
           WEBKIT_DISABLE_COMPOSITING_MODE=1 e2e-chat-app   # last resort
           ```
-
-          `E2E_CHAT_WEBKIT_DMABUF=1` opts back into the fast path.
 
           On first launch, enter your server's Tailscale address
           (e.g. `https://100.x.x.x:3443`) and click **Test connection**.

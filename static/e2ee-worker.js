@@ -53,10 +53,14 @@ self.onmessage = (e) => {
                 }
             } catch (_) {}
         });
+    } else if (e.data && e.data.rtctransform) {
+        // Legacy createEncodedStreams() shim (static/rtc-script-transform-shim.js)
+        // posts the standard transformer shape over the worker's message port.
+        onRtctransform({ transformer: e.data.rtctransform });
     }
 };
 
-addEventListener('rtctransform', (event) => {
+function onRtctransform(event) {
     const transformer = event.transformer;
     const options = transformer.options || {};
     const operation = options.operation || 'encrypt';
@@ -216,4 +220,6 @@ addEventListener('rtctransform', (event) => {
         }
     };
     transformer.readable.pipeThrough(transform).pipeTo(transformer.writable).then(cleanup, cleanup);
-});
+}
+
+if (typeof addEventListener === 'function') addEventListener('rtctransform', onRtctransform);
