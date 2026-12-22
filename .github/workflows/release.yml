@@ -92,17 +92,17 @@ jobs:
 
           Verify your download against `SHA256SUMS-<platform>.txt`.
 
-          **Linux / Arch: window opens but stays grey or blank?** That is
-          WebKitGTK's accelerated renderer, not a missing dependency — every
-          shared library the binary needs is verified on a real Arch userland
-          before this release is published. The app uses the hardware (DMABUF)
-          renderer by default; if your driver still shows a blank window,
-          launch with the CPU-renderer workaround:
+          **Linux / Arch: still grey or blank?** The release now defaults to
+          WebKitGTK's CPU renderer to avoid the DMABUF grey window on many
+          drivers. If a window is still grey, launch with the last-resort
+          compositing switch:
 
           ```
-          WEBKIT_DISABLE_DMABUF_RENDERER=1 e2e-chat-app
-          WEBKIT_DISABLE_COMPOSITING_MODE=1 e2e-chat-app   # last resort
+          WEBKIT_DISABLE_COMPOSITING_MODE=1 e2e-chat-app
           ```
+
+          The hardware (DMABUF) renderer can be re-enabled with
+          `E2E_CHAT_WEBKIT_DMABUF=1 e2e-chat-app`.
 
           On first launch, enter your server's Tailscale address
           (e.g. `https://100.x.x.x:3443`) and click **Test connection**.

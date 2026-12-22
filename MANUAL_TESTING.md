@@ -676,11 +676,9 @@ sent to the other participants and nothing is saved. Turning captions off drops
 the lines at once.
 
 **Do (Arch):** install the published `pkg.tar.zst`, launch it, and open a server.
-**Expect:** the window paints the chat UI and stays responsive (the app uses
-WebKitGTK's DMA-BUF renderer by default again). If a particular driver still
-shows a grey/blank window, start the app with
-`WEBKIT_DISABLE_DMABUF_RENDERER=1 e2e-chat-app` — that forces CPU painting and
-will feel slower.
+**Expect:** the window paints the chat UI and stays responsive (the app defaults
+WebKitGTK to its CPU renderer to avoid the DMABUF grey window). The hardware
+(DMABUF) renderer can be re-enabled with `E2E_CHAT_WEBKIT_DMABUF=1`.
 
 **Do (any platform, on a phone or a narrow window):** send a file whose name is
 one long unbroken string, or with a very long mime type.
