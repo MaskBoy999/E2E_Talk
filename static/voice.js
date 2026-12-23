@@ -508,6 +508,7 @@
             refreshMeshUnavailableUI: function () { updateMeshUnavailableUI(); },
             useRelayForAll: function () { useRelayForAll(); },
             getMembers: function () { return S.members; },
+            promptRelayForLinux: function () { try { promptRelayForLinux(); } catch (e) { return String(e); } return true; },
             getRoomKey: function () { return S.roomKeyB64; },
             getSigKey: function () { return S.sigKeyB64; },
             getIceServers: function () { return JSON.parse(JSON.stringify(S.iceServers)); },
@@ -1191,16 +1192,87 @@
         if (resolveCameraMode(selfId) !== 'relay') { setSelfCameraMode('relay'); changed.push('Camera'); }
         if (resolveScreenMode(selfId) !== 'relay') { setSelfScreenMode('relay'); changed.push('Screen'); }
         updateMeshUnavailableUI();
+        try { hideLinuxRelayPromptBanner(); } catch (_) {}
         showToast(changed.length
             ? ('Server relay selected for: ' + changed.join(', '))
             : 'Audio, Camera and Screen already use Server relay.');
+    }
+
+    // LINUX_RELAY: ask (once per session) whether to switch to Server relay
+    // when a remote member is already on relay (e.g. a Linux user) and we are
+    // still on mesh, so the relay user can hear/see us.
+    function promptRelayForLinux() {
+        if (!S.connected) return;
+        if (S._linuxRelayPrompted) return;
+        var selfId = getSelfId();
+        if (!selfId) return;
+        var selfOnMesh = resolveAudioMode(selfId) === 'mesh';
+        if (!selfOnMesh) return;
+        var remoteOnRelay = Object.keys(S.members || {}).some(function (uid) {
+            if (uid === selfId) return false;
+            var m = S.members[uid];
+            if (!m) return false;
+            return m.audio_mode === 'relay' || m.video_mode === 'relay' || m.camera_mode === 'relay' || m.screen_mode === 'relay';
+        });
+        if (!remoteOnRelay) return;
+        S._linuxRelayPrompted = true;
+        // LINUX_RELAY: non-blocking in-app banner (was window.confirm) so the
+        // call is not interrupted. Offers a one-click switch to Server relay.
+        showLinuxRelayPromptBanner();
+    }
+
+    function showLinuxRelayPromptBanner() {
+        var banner = document.getElementById('linux-relay-prompt-banner');
+        if (!banner) {
+            banner = document.createElement('div');
+            banner.id = 'linux-relay-prompt-banner';
+            banner.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#323232;color:#fff;padding:12px 16px;border-radius:8px;font-size:14px;z-index:99999;box-shadow:0 4px 16px rgba(0,0,0,.4);display:flex;align-items:center;gap:10px;max-width:90vw;';
+            var text = document.createElement('span');
+            text.textContent = 'A member is using Server relay (Linux). Switch to Server relay so they can hear and see you?';
+            banner.appendChild(text);
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Switch to Server relay';
+            btn.style.cssText = 'background:#4f8cff;color:#fff;border:none;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:13px;';
+            btn.addEventListener('click', function () {
+                try { useRelayForAll(); } catch (_) {}
+                hideLinuxRelayPromptBanner();
+            });
+            banner.appendChild(btn);
+            var close = document.createElement('button');
+            close.type = 'button';
+            close.title = 'Close';
+            close.innerHTML = '&times;';
+            close.style.cssText = 'background:transparent;color:#fff;border:none;cursor:pointer;font-size:18px;line-height:1;padding:0 4px;';
+            close.addEventListener('click', function () { hideLinuxRelayPromptBanner(); });
+            banner.appendChild(close);
+            document.body.appendChild(banner);
+        }
+        banner.style.display = 'flex';
+    }
+
+    function hideLinuxRelayPromptBanner() {
+        var banner = document.getElementById('linux-relay-prompt-banner');
+        if (banner) banner.style.display = 'none';
     }
 
     // Show/hide the persistent "P2P mesh is unavailable" notices (voice bar,
     // voice channel view) and the one-click relay buttons when mesh cannot
     // run on this device.
     function updateMeshUnavailableUI() {
-        var show = meshUnavailable();
+        // LINUX_RELAY: a notice that has been dismissed (or where every mode is
+        // already on Server relay) must not keep popping back up.
+        var dismissed = false;
+        try { dismissed = localStorage.getItem('linux_relay_notice_dismissed') === '1'; } catch (_) {}
+        var selfId = getSelfId();
+        var allRelay = false;
+        try {
+            allRelay = !!selfId &&
+                resolveAudioMode(selfId) === 'relay' &&
+                resolveCameraMode(selfId) === 'relay' &&
+                resolveScreenMode(selfId) === 'relay';
+        } catch (_) { allRelay = false; }
+        var show = meshUnavailable() && !dismissed && !allRelay;
         var barNotice = el('voice-bar-mesh-notice');
         if (barNotice) setDisplay(barNotice, show ? 'flex' : 'none');
         var popupNotice = el('voice-mesh-notice');
@@ -4898,7 +4970,9 @@
                     if (ok || !S.connected || S.roomType !== 'dm') return;
                     warnMeshUnsupported();
                     showToast('The other side uses P2P mesh, which this device cannot do. Use Server relay (camera options ⋯) or switch to a Chromium build.');
-                    try { leaveVoice(); } catch (_) {}
+                    try { updateMeshUnavailableUI(); } catch (_) {}
+                    // LINUX_RELAY: do NOT leaveVoice() here — a Linux user must be
+                    // able to stay in a DM call and prompt the peer to enable relay.
                 });
                 return;
             }
@@ -5802,8 +5876,17 @@
     // waiting in the room). If they're in the room, the call connects instantly.
     async function joinWaitingCall(dmChannelId, partnerId, partnerUsername) {
         ensureAudioCtx();
-        if (S.connected && S.roomType === 'server') {
-            leaveVoice();
+        // Rejoin rebuild: tear down client state fully so stale tracks/peers
+        // never pile up. Only leave the server-side room when we are actually
+        // switching calls; rejoining the SAME DM channel rebuilds locally
+        // without dropping the live room.
+        if (S.connected) {
+            var _sameDm = (S.roomType === 'dm' && S.dmChannelId === dmChannelId);
+            if (_sameDm) {
+                teardownRoom();
+            } else {
+                leaveVoice();
+            }
         }
         S.roomType = 'dm';
         S.dmChannelId = dmChannelId;
@@ -7257,6 +7340,14 @@
         ['voice-mesh-use-relay', 'voice-bar-use-relay'].forEach(function (id) {
             var b = el(id);
             if (b) b.addEventListener('click', function (e) { e.stopPropagation(); useRelayForAll(); });
+        });
+        // LINUX_RELAY: dismiss the mesh-unavailable notice permanently.
+        document.querySelectorAll('.linux-relay-notice-close').forEach(function (btn) {
+            btn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                try { localStorage.setItem('linux_relay_notice_dismissed', '1'); } catch (_) {}
+                updateMeshUnavailableUI();
+            });
         });
         var off = el('camera-flash-off');
         if (off) off.addEventListener('click', function () { setCameraFlashOn(false); });
@@ -9024,6 +9115,10 @@
             html = '<div class="voice-member-empty">No one here yet</div>';
         }
         list.innerHTML = html;
+        // LINUX_RELAY: if a remote member is on Server relay (e.g. a Linux user)
+        // and we are still on mesh, ask (once per session) whether to switch so
+        // the relay user can actually hear/see us.
+        try { promptRelayForLinux(); } catch (_) {}
         // Re-inject relay video frames — renderPopup() rebuilds all tiles as
         // <video> elements, destroying relay <img> elements each time.
         reInjectRelayFrames();
@@ -9404,6 +9499,9 @@
         // row (renderPopup), so only the DM panel keeps a dedicated self strip.
         var dmPrev = el('dm-call-self');
         if (dmPrev) {
+            // LINUX_RELAY: clear srcObject on old videos before removing them,
+            // so a rebuilt preview does not keep (or clone) the previous frame.
+            dmPrev.querySelectorAll('video').forEach(function (v) { try { v.srcObject = null; } catch (_) {} });
             dmPrev.innerHTML = '';
             dmPrev.appendChild(selfPreviewEl());
             // A re-render wipes the reconnect chip — re-apply if it was active.

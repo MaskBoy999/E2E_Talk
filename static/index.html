@@ -2374,6 +2374,7 @@
         <div class="voice-bar-notice" id="voice-bar-mesh-notice" style="display:none">
             <span>P2P mesh unavailable on this device.</span>
             <button type="button" id="voice-bar-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay</button>
+            <button type="button" class="linux-relay-notice-close" data-target="voice-bar-mesh-notice" title="Close">&times;</button>
         </div>
     </div>
 
@@ -2389,6 +2390,7 @@
         <div class="voice-mesh-notice" id="voice-mesh-notice" style="display:none">
             <span><strong>P2P mesh is unavailable on this device.</strong> This WebKit build cannot encrypt mesh media. Nothing is sent over mesh. You can set Audio, Camera and Screen to Server relay:</span>
             <button type="button" id="voice-mesh-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay for all</button>
+            <button type="button" class="linux-relay-notice-close" data-target="voice-mesh-notice" title="Close">&times;</button>
         </div>
         <div class="voice-popup-members" id="voice-popup-members"></div>
         <div class="voice-popup-controls">
@@ -2468,6 +2470,7 @@
         <div class="voice-mesh-notice" id="dm-call-mesh-notice" style="display:none">
             <span><strong>P2P mesh is unavailable on this device.</strong> This WebKit build cannot encrypt mesh media. Use Server relay for this call:</span>
             <button type="button" id="dm-call-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay for all</button>
+            <button type="button" class="linux-relay-notice-close" data-target="dm-call-mesh-notice" title="Close">&times;</button>
         </div>
         <div class="dm-call-body" id="dm-call-body"></div>
         <div class="dm-call-self" id="dm-call-self"></div>
