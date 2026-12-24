@@ -796,6 +796,7 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         let _ = w.set_focus();
         // CEF keeps its own keyboard focus on the browser host; focusing the
         // GTK window alone does not forward keystrokes to the page.
+        #[cfg(target_os = "linux")]
         let _ = w.as_ref().set_focus();
         return Ok(());
     }
@@ -858,6 +859,7 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
     let _ = window.set_focus();
     // CEF keeps its own keyboard focus on the browser host; focusing the GTK
     // window alone does not forward keystrokes to the page.
+    #[cfg(target_os = "linux")]
     let _ = window.as_ref().set_focus();
     // Watch X11 focus and move it to the CEF browser window (tauri#16251).
     #[cfg(target_os = "linux")]

@@ -74,9 +74,14 @@ const GRANTED_PERMISSIONS: &[COREWEBVIEW2_PERMISSION_KIND] = &[
 /// `about:blank`, installs these, and only then navigates.
 pub fn install(window: &tauri::WebviewWindow) {
     let _ = window.with_webview(move |platform| {
-        // The controller is only valid on the thread that created it; Tauri hands
-        // this closure to that thread, so the raw call is safe here.
-        let core = match unsafe { platform.controller().CoreWebView2() } {
+        // In Tauri 3 the closure hands us a `PlatformWebview` that derefs to
+        // the erased runtime webview; reach the concrete wry webview first.
+        let Some(wry_webview) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            eprintln!("webview2 hooks: not running on the wry runtime");
+            return;
+        };
+        use tauri_runtime_wry::wry::WebViewExtWindows;
+        let core = match unsafe { wry_webview.controller().CoreWebView2() } {
             Ok(core) => core,
             Err(e) => {
                 eprintln!("webview2 hooks: the controller has no CoreWebView2: {e}");
