@@ -83,6 +83,34 @@ pub fn fingerprint_of_classified(url: &str) -> Result<String, ProbeFailure> {
     Ok(sha256_hex(&tls_leaf_der(&host, port)?))
 }
 
+/// SHA-256 of the leaf certificate's SubjectPublicKeyInfo, base64 — the form
+/// Chromium's `--ignore-certificate-errors-spki-list` switch takes.
+pub fn spki_sha256_base64(der: &[u8]) -> Result<String, String> {
+    use base64::Engine;
+    let (_, cert) = x509_parser::parse_x509_certificate(der)
+        .map_err(|e| format!("could not parse certificate: {e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(cert.tbs_certificate.subject_pki.raw);
+    Ok(base64::engine::general_purpose::STANDARD.encode(hasher.finalize()))
+}
+
+/// Probe `url` and return the Chromium SPKI allow-list entry for its leaf
+/// certificate **only when the full certificate fingerprint matches the pin**.
+///
+/// Fails closed: a probe error, an unparsable certificate or a different
+/// fingerprint all return `None`. Chromium is then left with no allowed SPKI,
+/// so it refuses the host instead of trusting a certificate Rust did not verify.
+pub fn pinned_spki_base64(url: &str, pinned_sha256_hex: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port().unwrap_or(443);
+    let der = tls_leaf_der(&host, port).ok()?;
+    if !sha256_hex(&der).eq_ignore_ascii_case(pinned_sha256_hex) {
+        return None;
+    }
+    spki_sha256_base64(&der).ok()
+}
+
 /// First and last few characters of a fingerprint, for log lines: enough to
 /// compare against what the setup screen shows, without printing 64 hex digits.
 pub fn short_fingerprint(hex: &str) -> String {
@@ -263,12 +291,34 @@ mod tests {
         ));
     }
 
-    /// The setup screen and the log lines show this verbatim, so the refused case
+    /// The setup screen and the log lines show this verbatim, so so the refused case
     /// must say what a user can act on.
     #[test]
     fn the_refused_message_names_the_problem() {
         let msg = ProbeFailure::Refused.to_string();
         assert!(msg.contains("refused"), "{msg}");
+    }
+
+    /// The SPKI hash Chromium's allow-list takes must be the SHA-256 of the
+    /// certificate's SubjectPublicKeyInfo — the same value `openssl x509
+    /// -pubkey | openssl pkey -pubin -outform der | sha256 | base64` prints.
+    #[test]
+    fn the_spki_hash_matches_the_certificate_key() {
+        use base64::Engine;
+        let pem = include_str!("../../certs/cert.pem");
+        let b64: String = pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .expect("the bundled certificate must be valid PEM");
+        assert_eq!(
+            spki_sha256_base64(&der).unwrap(),
+            "v3WGqSBTSxSo0J6JTrLXx+XhUcAMKMjvCJpoYr7FqgA="
+        );
+        // Anything that is not a certificate is refused, not guessed at.
+        assert!(spki_sha256_base64(b"not a certificate").is_err());
     }
 }
 

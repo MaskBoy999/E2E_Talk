@@ -20,7 +20,7 @@ container — the standard pattern for Arch packaging in CI — from the same
    the identical fetch an Arch user performs, so the step doubles as proof the
    published asset exists — verifies the hash, and repacks it
    (`bsdtar` unwraps the `ar` container; Arch has no dpkg). It runs with
-   `--nodeps`: the container has `base-devel`, not the GTK/webkit2gtk runtime
+   `--nodeps`: the container has `base-devel`, not the GTK 4 / Chromium runtime
    stack, whose `depends` belong to the machine that installs the package.
 4. CI reads the artifact back with **pacman itself**: `pacman -Qp` must report
    `e2e-chat-bin <tag>-1`, and `pacman -Qlp` prints the file list into the job
@@ -70,7 +70,7 @@ With Docker (mirrors CI exactly):
       archlinux:base-devel bash /build.sh
 
 The script is the same one CI runs, so it also installs the package and runs
-`ldd` on it (a few hundred MB of webkit2gtk, a few minutes).
+`ldd` on it (Chromium's system libraries, a few minutes).
 
 Without Docker, the extraction half still checks out on any OS — Windows' built-in
 `tar.exe` (bsdtar) reads the `.deb` exactly like `package()` does:

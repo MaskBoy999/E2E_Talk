@@ -4,12 +4,12 @@ version = "0.1.0"
 description = "Android foreground service that keeps a voice call alive with the screen off"
 authors = ["E2E Chat"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.95"
 # Required by tauri-plugin's build script (it keys permission generation off it).
 links = "tauri-plugin-call-service"
 
 [build-dependencies]
-tauri-plugin = { version = "2", features = ["build"] }
+tauri-plugin = { version = "3.0.0-alpha.5", features = ["build"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "3.0.0-alpha.7", features = [] }

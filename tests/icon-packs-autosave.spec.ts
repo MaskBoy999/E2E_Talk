@@ -37,7 +37,13 @@ test.describe('icon packs autosave', () => {
                 headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
                 body: JSON.stringify({ encrypted_icons: enc.ciphertext, nonce: enc.nonce }),
             });
-            return r.status;
+            if (r.status !== 200) return r.status;
+            const a = await fetch('/api/user-icons/active', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+                body: JSON.stringify({ active_slot: 1 }),
+            });
+            return a.status;
         });
         expect(status).toBe(200);
 

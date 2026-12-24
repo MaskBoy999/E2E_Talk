@@ -1,23 +1,23 @@
 [package]
 name = "e2e-chat-app"
-version = "0.2.68"
+version = "0.2.69"
 description = "E2E Chat — native desktop shell for the encrypted chat app"
 authors = ["E2E Chat"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.95"
 
 [lib]
 name = "e2e_chat_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "3.0.0-alpha.5", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "dynamic-acl"] }
-tauri-plugin-notification = "2"
-tauri-plugin-autostart = "2"
-tauri-plugin-opener = "2"
+tauri = { version = "3.0.0-alpha.7", features = ["tray-icon", "dynamic-acl"] }
+tauri-plugin-notification = "3.0.0-alpha.3"
+tauri-plugin-autostart = "3.0.0-alpha.3"
+tauri-plugin-opener = "3.0.0-alpha.3"
 # Android foreground-service keepalive for voice calls (inert on desktop).
 tauri-plugin-call-service = { path = "plugins/call-service" }
 # Native screen capture and sharing for the desktop app.
@@ -34,17 +34,19 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 sha2 = "0.10"
 url = "2"
+base64 = "0.22"
+x509-parser = "0.16"
 # Desktop-only: a second launch focuses the first instance's window instead of
 # spawning a duplicate app (two tray icons, racing config writers).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-single-instance = "2"
+tauri-plugin-single-instance = "3.0.0-alpha.3"
 # Desktop-only: the global push-to-talk hotkey (feature 4.1). Used from Rust
 # only, so no capability/ACL entry is involved — see PTT_EVENT in src/lib.rs.
-tauri-plugin-global-shortcut = "2"
+tauri-plugin-global-shortcut = "3.0.0-alpha.3"
 # Desktop-only: e2e-chat:// deep links (4.4), paired with single-instance —
 # the documented combo: a second launch forwards its argv to the first, so a
 # cold-start link lands in the already-running app.
-tauri-plugin-deep-link = "2"
+tauri-plugin-deep-link = "3.0.0-alpha.3"
 # Windows-only: the WebView2 certificate and permission hooks (src/win_webview.rs).
 # Both versions are the ones tauri/wry already build, so this adds no compilation
 # — it only makes the interfaces nameable from this crate.
@@ -57,20 +59,25 @@ windows-core = "0.61"
 # this adds no compilation beyond naming the interfaces (windows 0.61 is
 # already in the tree via wry/tauri).
 windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
-# Linux-only: the WebKitGTK certificate hook (src/linux_webview.rs). wry already
-# builds webkit2gtk 2.0 with v2_40 for the same target, so naming it here adds no
-# compilation — it only makes `WebView`/`WebContext` reachable, which is the whole
-# point (wry exposes no TLS API and Tauri hands us the raw view).
+# Linux-only system integrations: toast replacement + expiry (src/toast.rs),
+# and Wayland push-to-talk through the XDG Desktop Portal (src/linux_ptt.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = { version = "2.0", features = ["v2_6"] }
-# Linux toast replacement + expiry (src/toast.rs). Already in the tree via
-# tauri-plugin-notification, so this only makes the API nameable.
 notify-rust = "4"
 # Wayland push-to-talk through the XDG Desktop Portal GlobalShortcuts API
 # (src/linux_ptt.rs). The X11 path keeps tauri-plugin-global-shortcut.
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
+# Linux desktop runs Chromium (CEF); every other target keeps the system
+# webview (wry). A binary links one runtime; the CLI and tauri-build read this
+# manifest to learn which one.
+tauri-runtime-cef = "3.0.0-alpha.8"
+# Linux/CEF keyboard-focus workaround (tauri-apps/tauri#16251).
+raw-window-handle = { version = "0.6", features = ["std"] }
+x11rb = "0.13"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri-runtime-wry = "3.0.0-alpha.7"
 
 [profile.release]
 codegen-units = 1

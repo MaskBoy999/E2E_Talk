@@ -17,7 +17,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
     <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png">
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=38">
+    <link rel="stylesheet" href="style.css?v=39">
     <!-- Deferred module script: it must finish before DOMContentLoaded, so the
          post-quantum layer is ready before any app code wraps a key. See
          pq-preload.js for the race this closes. -->
@@ -629,8 +629,7 @@
                 <button class="settings-tab" data-tab="voice-settings">Voice</button>
                 <button class="settings-tab" data-tab="shortcut-settings">Shortcuts</button>
                 <button class="settings-tab" data-tab="custom-css-settings">CSS</button>
-                <!-- Box app only; shown by chat.js when running in the native shell. -->
-                <button class="settings-tab u-cb458930" data-tab="icon-packs-settings" id="icon-settings-tab" >Icons</button>
+                <button class="settings-tab" data-tab="icon-packs-settings" id="icon-settings-tab">Icons</button>
                 <button class="settings-tab u-cb458930" data-tab="connection-settings" id="connection-settings-tab" >Connection</button>
             </div>
 
@@ -1196,8 +1195,8 @@
 
             <!-- Voice Settings -->
 
-            <!-- Custom icons (box app only; chat.js reveals the tab in the native shell) -->
-            <div class="settings-panel u-cb458930" id="icon-packs-settings" >
+            <!-- Custom icons (server-stored encrypted slots; available in browser and app) -->
+            <div class="settings-panel" id="icon-packs-settings">
                 <div class="settings-group">
                     <h3 class="u-90a6f8ec" >Custom icons</h3>
                     <div id="icon-settings-container"></div>
@@ -1449,9 +1448,12 @@
                 </div>
                 <div class="settings-group">
                     <h4>Video Transmission</h4>
-                    <p class="settings-hint">Everything (audio, camera and screen) uses <strong>P2P mesh</strong> by default — it is sent directly to each peer and never switches automatically, no matter how many people are in the channel.</p>
-                    <p class="settings-hint">To use the server relay instead, open the <strong>camera options</strong> menu (⋯) in a call and toggle Audio / Camera / Screen to <strong>Server relay</strong>. Relay is per-kind and always opt-in.</p>
-                    <p class="settings-hint">If this device cannot encrypt P2P mesh (some WebKitGTK builds), the call shows a notice that mesh is unavailable and a one-click <strong>Use Server relay for all</strong> button. The app never changes your mode without your click.</p>
+                    <p class="settings-hint"><strong>DM calls</strong> use <strong>Server relay</strong> automatically (default). If either person is on relay, both sides switch to relay so the call always connects.</p>
+                    <label class="settings-check">
+                        <input type="checkbox" id="voice-dm-auto-relay" checked>
+                        Automatically use Server relay for DM calls
+                    </label>
+                    <p class="settings-hint">Turn this off to keep DM calls on <strong>P2P mesh</strong>. Voice channels never switch automatically: open the <strong>camera options</strong> menu (⋯) in a call and toggle Audio / Camera / Screen to <strong>Server relay</strong> by hand. Relay is per-kind and opt-in.</p>
                 </div>
                 <div class="settings-group">
                     <h4>Video Quality</h4>
@@ -2371,11 +2373,6 @@
             <button class="voice-bar-btn" id="voice-bar-mini" title="Mini call window (always on top)"><svg class="ui-icon" width="16" height="16"><use href="#icon-minimize"/></svg></button>
             <button class="voice-bar-btn voice-bar-leave" id="voice-bar-leave" title="Leave"><svg class="ui-icon" width="16" height="16"><use href="#icon-phone"/></svg></button>
         </div>
-        <div class="voice-bar-notice" id="voice-bar-mesh-notice" style="display:none">
-            <span>P2P mesh unavailable on this device.</span>
-            <button type="button" id="voice-bar-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay</button>
-            <button type="button" class="linux-relay-notice-close" data-target="voice-bar-mesh-notice" title="Close">&times;</button>
-        </div>
     </div>
 
     <!-- Server voice channel view (top panel in the text area; member list + controls) -->
@@ -2386,11 +2383,6 @@
                 <button class="voice-popup-fullscreen" id="voice-popup-fullscreen" title="Full screen"><svg class="ui-icon" width="16" height="16"><use href="#icon-expand"/></svg></button>
                 <button class="voice-popup-close" id="voice-popup-close" title="Close">&times;</button>
             </div>
-        </div>
-        <div class="voice-mesh-notice" id="voice-mesh-notice" style="display:none">
-            <span><strong>P2P mesh is unavailable on this device.</strong> This WebKit build cannot encrypt mesh media. Nothing is sent over mesh. You can set Audio, Camera and Screen to Server relay:</span>
-            <button type="button" id="voice-mesh-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay for all</button>
-            <button type="button" class="linux-relay-notice-close" data-target="voice-mesh-notice" title="Close">&times;</button>
         </div>
         <div class="voice-popup-members" id="voice-popup-members"></div>
         <div class="voice-popup-controls">
@@ -2467,11 +2459,6 @@
                 <button class="dm-call-close" id="dm-call-close" title="Close panel">&times;</button>
             </div>
         </div>
-        <div class="voice-mesh-notice" id="dm-call-mesh-notice" style="display:none">
-            <span><strong>P2P mesh is unavailable on this device.</strong> This WebKit build cannot encrypt mesh media. Use Server relay for this call:</span>
-            <button type="button" id="dm-call-use-relay" title="Set Audio, Camera and Screen to Server relay">Use Server relay for all</button>
-            <button type="button" class="linux-relay-notice-close" data-target="dm-call-mesh-notice" title="Close">&times;</button>
-        </div>
         <div class="dm-call-body" id="dm-call-body"></div>
         <div class="dm-call-self" id="dm-call-self"></div>
         <div class="dm-call-controls">
@@ -2492,14 +2479,12 @@
          Mirror moved to the right-click menu on any camera/screen tile
          (including your own). -->
     <div class="voice-cam-opt-menu u-cb458930" id="voice-cam-opt-menu" >
-        <div class="voice-cam-opt-notice" id="cam-opt-mesh-notice" style="display:none">P2P mesh is unavailable on this device: this WebKit build cannot encrypt it. Choose Server relay below.</div>
         <button type="button" id="cam-opt-flip" title="Flip camera"><svg class="ui-icon" width="14" height="14"><use href="#icon-flip"/></svg> Flip camera</button>
         <button type="button" id="cam-opt-flash" title="Flash"><svg class="ui-icon" width="14" height="14"><use href="#icon-flash"/></svg> Flash</button>
         <div class="voice-cam-opt-divider"></div>
         <button type="button" id="cam-opt-audio-mode" title="Toggle audio between P2P mesh and server relay"><svg class="ui-icon" width="14" height="14"><use href="#icon-volume-on"/></svg> <span id="cam-opt-audio-mode-label">Audio: P2P mesh</span></button>
         <button type="button" id="cam-opt-camera-mode" title="Toggle camera video between P2P mesh and server relay"><svg class="ui-icon" width="14" height="14"><use href="#icon-camera"/></svg> <span id="cam-opt-camera-mode-label">Camera: P2P mesh</span></button>
         <button type="button" id="cam-opt-screen-mode" title="Toggle screen share between P2P mesh and server relay"><svg class="ui-icon" width="14" height="14"><use href="#icon-monitor"/></svg> <span id="cam-opt-screen-mode-label">Screen: P2P mesh</span></button>
-        <button type="button" id="cam-opt-use-relay" class="voice-cam-opt-relay-all" style="display:none" title="Set Audio, Camera and Screen to Server relay">Use Server relay for all</button>
     </div>
 
     <!-- Picture-in-Picture picker — the PiP button opens this list of every
@@ -2697,7 +2682,7 @@
 <script src="keyvault.js?v=2"></script>
 <script src="secure-storage.js?v=6"></script>
     <script src="rtc-script-transform-shim.js?v=1"></script>
-    <script src="voice.js?v=59"></script>
+    <script src="voice.js?v=68"></script>
     <script src="soundboard-pairing.js?v=14"></script>
     <script src="thread_categories_shortcuts.js?v=15"></script>
     <script src="roles.js?v=7"></script>

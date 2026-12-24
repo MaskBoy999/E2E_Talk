@@ -3,6 +3,9 @@ const COMMANDS: &[&str] = &[
     "exitImmersive",
     "setBackHandler",
     "exit",
+    // Device duties the WebView cannot do: real vibrator, clear the shade.
+    "vibrate",
+    "clearNotifications",
     // Call comfort (FEATURE_PLAN.md 6.1/6.2): keep the screen on during a
     // call, and ask the system for the battery-optimization exemption.
     "keepScreenOn",

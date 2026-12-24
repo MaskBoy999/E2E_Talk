@@ -1,115 +1,99 @@
-# Linux Chromium (CEF) migration plan
+# Linux Chromium (CEF) migration
 
-Status: **planned, not implemented.** The Linux desktop build still uses
-WebKitGTK. This document records what the migration would take, what it would
-fix, and what it would break, so it can be executed as a dedicated milestone.
+Status: **implemented on Linux only.** Windows desktop keeps WebView2 (wry) and
+Android keeps the Android WebView (wry); both are unchanged in behaviour. The
+app is built with Tauri 3 alpha because that is the release that offers a CEF
+runtime (`tauri-runtime-cef`). Linux links `tauri-runtime-cef`; every other
+target links `tauri-runtime-wry`.
 
 ## Why
 
-WebKitGTK on a normal Linux desktop has no working WebRTC and no working
+WebKitGTK on a normal Linux desktop had no working WebRTC and no working
 app-level media-frame encryption:
 
-- `RTCPeerConnection` is effectively absent in distro builds (WebKitGTK 2.54
-  disables WebRTC entirely while it moves to a new backend).
+- `RTCPeerConnection` is absent in some distro builds (WebKitGTK 2.54 disables
+  WebRTC while it moves to a new backend).
 - `RTCRtpScriptTransform` exists but its GStreamer backend stubs are
-  `notImplemented()`, so encoded frames bypass transforms. Mesh E2EE cannot
-  work on this engine.
+  `notImplemented()`, so encoded frames bypass transforms. Mesh E2EE could not
+  work on that engine, and relay audio playback had engine-specific gaps.
 
-As a result, on Linux today: voice channels work only through Server relay, DM
-calls are unavailable, and P2P mesh is unavailable. The app says so on screen
-and never silently switches modes.
+Chromium (CEF) restores WebRTC and working transforms, so calls, P2P mesh and
+relay now work on Linux like they do on Windows and in Chrome.
 
-Chromium (CEF) restores WebRTC and working transforms, so calls and mesh would
-work on Linux exactly as they do on Windows (WebView2) and in Chrome.
+## What changed
 
-## The only viable path
+1. **Tauri 2 → 3 alpha.** `tauri` 3.0.0-alpha.7, `tauri-build`
+   3.0.0-alpha.5, official plugins 3.0.0-alpha.3, local plugins updated to the
+   same `tauri`/`tauri-plugin` majors. `src-tauri/tauri.conf.json` is still
+   read as a v2-schema config by the alpha.
+2. **Runtime selection per platform.** `src-tauri/Cargo.toml` depends on
+   `tauri-runtime-cef` only for `target_os = "linux"` and on
+   `tauri-runtime-wry` everywhere else. `lib.rs` selects the runtime with
+   `Builder::runtime`; `main.rs` puts `#[tauri_runtime_cef::cef_entry_point]`
+   on the entry point under Linux only, so the same binary can act as its CEF
+   helper processes.
+3. **TLS / TOFU pinning (security-critical).** WebKitGTK's
+   `load-failed-with-tls-errors` hook (`linux_webview.rs`) is deleted.
+   `tauri-runtime-cef` alpha.8 has no custom `OnCertificateError` callback (its
+   `CertificateErrorPolicy` is only Chromium's interstitial or Cancel), so the
+   pinned certificate is passed through Chromium's standard
+   `--ignore-certificate-errors-spki-list=<SPKI hash>` switch, with
+   `CertificateErrorPolicy::Cancel` as the fallback for everything else.
+   The SPKI hash comes from `cert_probe::pinned_spki_base64`, which probes the
+   live server and returns a value **only after the full certificate SHA-256
+   matches the saved pin**. `check_pinned_cert` still refuses to open the app
+   window when the live certificate no longer matches. A certificate that does
+   not match the pin is never allowed.
+   Because Chromium's command line is fixed at process start, `save_config`
+   restarts the app on Linux after an address or certificate change, and a
+   server that is offline at launch has no allowed certificate until the app
+   is restarted when it comes back.
+4. **WebKitGTK code removed.** `linux_webview.rs` (TLS hook, media permissions,
+   WebRTC setting), the `WEBKIT_DISABLE_DMABUF_RENDERER` workaround, the
+   `webkit2gtk` dependency and all WebKitGTK branches in `static/` are gone:
+   - `voice.js`: WebKitGTK detection, mesh-unavailable notice and one-click
+     relay button, `max-bundle`/VP8 ordering, peer reset/negotiation
+     workarounds, ScriptProcessor fallbacks, and the AudioBufferSourceNode
+     playback queue.
+   - `relay-capture-processor.js` / `relay-audio-processor.js`: AudioWorklet
+     SharedArrayBuffer ring only (no postMessage fallback).
+   - `index.html` / `style.css`: the Linux mesh notices and their buttons.
+   - `sw.js`: cache bumped to `e2e-chat-v59`.
+   DM auto-relay stays as a general setting (default on, opt-out in Settings;
+   voice channels stay manual). Native screen capture on Linux stays (it gives
+   the app its own source picker).
+5. **Packaging and CI.** Linux build dependencies no longer include
+   WebKitGTK/libappindicator; AUR depends list and the `.deb` bundle now carry
+   Chromium's system libraries. The Linux tray uses ksni (D-Bus) instead of
+   libappindicator.
 
-Tauri 3's `tauri-runtime-cef`, or a community backend like wrymium. wrymium
-is **not** viable: its own docs say Linux support is still in development
-("macOS only"). So this is a **Tauri 2 → Tauri 3 migration**, not a small
-swap.
+## Known limits of the alpha runtime
 
-## Scope (what has to change)
+- Wayland runs through XWayland; text is softer on non-integer scale factors.
+- `requestFullscreen()` fills the webview but does not fullscreen the native
+  window.
+- Some Chromium shortcuts (e.g. Ctrl+Shift+T) are swallowed before JavaScript.
+- Stock CEF has no H.264/AAC; those shared videos need a codec-enabled Chromium
+  build.
+- Transparent windows are not supported.
+- Idle CPU spin is a reported alpha bug.
+- Bundles are ~200 MB larger.
+- **TLS pinning:** every certificate is refused (no click-through) except the
+  pinned one; a new/re-trusted certificate or changed server address needs the
+  app restart (handled automatically by `save_config`).
 
-1. **Framework migration.** `tauri` 2 → 3, `tauri-build` 2 → 3, all
-   `tauri-plugin-*` to their v3 versions, `tauri.conf.json` schema v3, and
-   the runtime selection (`tauri-runtime-wry` vs `tauri-runtime-cef`).
-2. **Runtime selection per platform.** Linux must use CEF, Windows and macOS
-   keep wry. This needs conditional dependencies and a cfg-gated runtime
-   choice; Tauri 3 selects one runtime per build, so the app has to be
-   structured to allow that, or all platforms move to CEF (bigger trade-off).
-3. **TLS / TOFU pinning hook (security-critical).** `src-tauri/src/linux_webview.rs`
-   relies on WebKitGTK's `load-failed-with-tls-errors` +
-   `allow_tls_certificate_for_host`. Under CEF this must be reimplemented via
-   CEF's `OnCertificateError` callback, keeping every rule:
-   - only the pinned certificate is allowed,
-   - the pin is read live from `AppState` per failure (not captured at window
-     creation),
-   - port included in the host key,
-   - a changed certificate still fails closed.
-   Getting this wrong is either "Linux users cannot connect at all" or "accept
-   the wrong certificate" — the second is a security downgrade and is forbidden.
-   The unit tests in `linux_webview.rs` must be rewritten for the new path.
-4. **Windowing API.** Tauri 3 CEF uses `winit`, not `tao`. Any
-   `tao`-specific window code must move to `winit` equivalents.
-5. **Custom plugins.** `call-service`, `desktop-control`, `box-shell` must be
-   checked for Tauri 3 compatibility; their Android halves are unaffected.
-6. **Build scripts.** `tauri dev` builds wry by default; dev scripts must be
-   changed so developers exercise the CEF path on Linux, otherwise CEF-only
-   bugs reach users (this is how such bugs shipped before).
-7. **Packaging.** AppImage bundling is broken on CEF (quick-sharun 404);
-   only `.deb` works. Product name must contain no spaces (zygote path
-   restriction). Sandbox helper must be root-owned on Ubuntu 24.04.
-8. **Codec build (optional but likely wanted).** Stock CEF has no H.264/AAC,
-   so shared videos in those formats will not play unless Chromium is compiled
-   with proprietary codecs. That is an ongoing build burden on every Chromium
-   update.
+## Verification
 
-## What it fixes
-
-- WebRTC works on Linux: camera, mic, peer connections, screen share.
-- `RTCRtpScriptTransform` works, so mesh with app-level E2EE works on Linux.
-- Linux behaviour matches Windows (WebView2/Chromium) for calling code.
-- Calls (DM calls) become available on Linux.
-
-## What it breaks / changes (user-visible)
-
-- **Wayland:** Linux CEF runs through XWayland. Native Wayland is not
-  supported; text is softer on non-integer scale factors.
-- **Fullscreen:** `requestFullscreen()` fills the webview but does not
-  fullscreen the native window.
-- **Keyboard shortcuts:** some combos (e.g. Ctrl+Shift+T) are swallowed by
-  Chromium before JavaScript sees them.
-- **Video playback:** no H.264/AAC unless Chromium is compiled with them.
-- **Transparent windows:** crash the GPU process (and every window loses its
-  WebGL context).
-- **Single instance:** launching while helpers are alive aborts; no handoff
-  to the running app.
-- **File dialogs:** the GTK dialog crashes CEF; must use the xdg-portal
-  backend.
-- **Idle CPU:** an idle app can pin one core at 100% (known alpha bug).
-- **GPU:** WebGPU only gets a software fallback (SwiftShader).
-- **Bundle size:** ~200 MB larger, heavier memory use.
-- **Dev/release mismatch:** developers must be forced onto the CEF path.
-
-## Security impact
-
-No security downgrade is required if the TLS pinning hook is ported
-correctly. Mesh E2EE on Linux is a security upgrade. The only risk is the
-TOFU hook (item 3 above); it must be ported with its tests, not dropped or
-weakened.
-
-## In-app notices (only when the CEF build ships)
-
-When the Chromium build ships, show Linux-only notices (gated so they never
-appear on Windows/macOS or on the WebKitGTK build) for:
-
-- transparent windows crash the GPU process,
-- some keyboard shortcuts are swallowed,
-- (and, until then, the existing "mesh unavailable on this device" notice).
-
-## Recommendation
-
-Do this as its own milestone, not as a side task. Until then, keep the
-current fail-closed behaviour: mesh and calls unavailable on WebKitGTK Linux,
-Server relay for voice channels, and Chrome for full features.
+- Rust unit tests pass (14 tests), including the SPKI hash
+  (`cert_probe.rs`, checked against `openssl x509 -pubkey`), pin/navigation
+  helpers and tray tests.
+- `cargo build --release` builds the Linux app with CEF.
+- The Linux app was launched against a live server with a saved pin: the
+  window opened directly on `https://<host>:3443/login.html` (title
+  `E2E Chat - Login`, service worker registered), so the SPKI allow-list and
+  Chromium window work. `E2E_BOX_DEBUG_PORT` works on Linux too (set it to a
+  port before launch to attach DevTools/CDP).
+- Not verified: a signed-in session, a two-party call/relay call and screen
+  share inside the real Linux app window. The `.deb`/AppImage bundle was not
+  built, and a new login is needed because the WebKitGTK cookie store is not
+  carried over (`~/.cache/com.e2echat.app/cef` is a new Chromium profile).

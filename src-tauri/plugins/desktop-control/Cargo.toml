@@ -4,15 +4,15 @@ version = "0.1.0"
 description = "Native screen capture for the desktop app"
 authors = ["E2E Chat"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.95"
 # Required by tauri-plugin's build script (it keys permission generation off it).
 links = "tauri-plugin-desktop-control"
 
 [build-dependencies]
-tauri-plugin = { version = "2", features = ["build"] }
+tauri-plugin = { version = "3.0.0-alpha.5", features = ["build"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "3.0.0-alpha.7", features = [] }
 serde = { version = "1", features = ["derive"] }
 # The capture channel carries untyped JSON messages ({type, mime, jpeg, …}), so
 # the page and the Android half agree on one shape without a second struct.

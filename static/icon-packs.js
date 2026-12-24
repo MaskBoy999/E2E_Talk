@@ -23,8 +23,8 @@
  * artwork. Applying a pack mutates the sprite in place, so everything already on
  * screen — old and new messages alike — redraws with the pack.
  *
- * Settings tab is box-app only (like the Connection tab): a browser has no
- * business storing an icon set that only the desktop/mobile shell can apply.
+ * The slot lives on the server, so the Settings tab works in a plain browser
+ * as well as in the desktop/mobile app.
  */
 (function () {
     'use strict';
@@ -340,13 +340,12 @@
 
     // ── picture icons: moveable 1:1 crop ─────────────────────────────────
     //
-    // A picture used as an icon is expressed as an SVG <image> over the ORIGINAL
-    // bytes, with the symbol's viewBox set to the chosen square of the picture.
-    // That is deliberate: rasterising the crop through a canvas would flatten an
-    // animated GIF to its first frame, so the crop is geometry (viewBox), not
-    // pixels, and the icon keeps whatever the file does — animation included.
-    // Nothing is resampled to a fixed size either; the square IS the icon's
-    // coordinate space, so the picture is never squashed to fit.
+    // A picture used as an icon is expressed as an SVG <image>, with the
+    // symbol's viewBox set to the chosen square of the picture. Animated GIFs
+    // (and APNGs) keep their ORIGINAL bytes — rasterising an animation through
+    // a canvas would flatten it to its first frame. A large static picture is
+    // resampled to a small square (at most 256 px) so one ordinary photo does
+    // not blow past the encrypted slot size limit.
 
     /** Turn a picture + a square crop (natural pixels) into a pack entry. */
     function imageEntry(href, natW, natH, x, y, size) {
@@ -358,6 +357,27 @@
                 'preserveAspectRatio="none"/>',
             viewBox: x + ' ' + y + ' ' + size + ' ' + size,
         };
+    }
+
+    /**
+     * Re-encode a static crop as a small square so it fits the encrypted slot.
+     * Returns null when the browser cannot draw it (the caller keeps the original).
+     */
+    function shrinkSquareEntry(imgEl, x, y, size, cb) {
+        try {
+            var out = Math.max(1, Math.min(256, Math.round(size)));
+            var c = document.createElement('canvas');
+            c.width = out;
+            c.height = out;
+            var ctx = c.getContext('2d');
+            if (!ctx) { cb(null); return; }
+            ctx.drawImage(imgEl, x, y, size, size, 0, 0, out, out);
+            var webp = c.toDataURL('image/webp', 0.9);
+            var outHref = /^data:image\/webp/i.test(webp) ? webp : c.toDataURL('image/png');
+            cb(imageEntry(outHref, out, out, 0, 0, out));
+        } catch (_) {
+            cb(null);
+        }
     }
 
     /** Read a picture and open the crop step; cb receives an entry or null. */
@@ -403,8 +423,8 @@
         panel.appendChild(el('h4', 'margin:0 0 6px;color:var(--text-primary,#e6e6f0);font-size:15px',
             'Crop this icon to a square'));
         panel.appendChild(el('p', 'margin:0 0 12px;font-size:12px;line-height:1.45;color:var(--text-muted,#8a8aa0)',
-            'Drag the square to choose the part to keep, and drag its corner to resize. The icon keeps exactly this ' +
-            'square and the picture is never squashed or re-encoded — so an animated GIF stays animated.'));
+            'Drag the square to choose the part to keep, and drag its corner to resize. An animated GIF keeps ' +
+            'its original file and stays animated; a large static picture is resized to a small square to fit the slot.'));
 
         var frame = el('div', 'position:relative;display:inline-block;overflow:hidden;border-radius:8px;background:#111;line-height:0;' +
             'touch-action:none');
@@ -489,8 +509,17 @@
         apply.addEventListener('click', function () {
             // Display pixels -> natural pixels (the inverse of the fit scale).
             var s = natW / dispW;
+            var nx = left * s, ny = top * s, ns = size * s;
             close();
-            cb(imageEntry(href, natW, natH, left * s, top * s, size * s));
+            var animated = /^data:image\/(gif|apng);/i.test(href);
+            var budget = Math.floor(maxSlotCiphertext() * 0.1);
+            if (!animated && href.length > budget) {
+                shrinkSquareEntry(imgEl, nx, ny, ns, function (shrunk) {
+                    cb(shrunk || imageEntry(href, natW, natH, nx, ny, ns));
+                });
+                return;
+            }
+            cb(imageEntry(href, natW, natH, nx, ny, ns));
         });
         cancel.addEventListener('click', function () { close(); cb(null); });
     }
@@ -560,7 +589,10 @@
 
     function fetchSlots(force) {
         if (_slots && !force) return Promise.resolve(_slots);
-        return authFetch('/api/user-icons/slots').then(function (r) { return r.json(); }).then(function (data) {
+        return authFetch('/api/user-icons/slots').then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        }).then(function (data) {
             _slots = data;
             return data;
         });
@@ -568,6 +600,7 @@
 
     function slotMap(slot) {
         if (!_slots) return {};
+        if (slot !== 1 && slot !== 2) return {};
         var s = slot === 1 ? _slots.slot1 : _slots.slot2;
         if (!s || !s.encrypted_icons) return {};
         try {
@@ -575,6 +608,19 @@
         } catch (_) {
             return {};
         }
+    }
+
+    /**
+     * The slot the next edit goes into. While the built-in icons are active no
+     * slot is being edited, so the first edit starts Slot 1 from what the server
+     * already holds for it (never from an empty map, which would wipe it).
+     */
+    function ensureEditSlot() {
+        if (_draftSlot === 1 || _draftSlot === 2) return _draftSlot;
+        _draftSlot = 1;
+        _draft = slotMap(1);
+        localStorage.setItem('iconEditingSlot', '1');
+        return 1;
     }
 
     /** Human-readable size, for the messages a user has to act on. */
@@ -650,16 +696,40 @@
     /**
      * Load the account's active pack and apply it. Called after sign-in; a
      * failure here is never fatal to the app — the built-in icons stay on screen.
+     *
+     * Retries like the custom-CSS loader: on startup the session token and the
+     * password-derived storage key can still be restoring, so a first fetch can
+     * fail or decrypt before the identity key is readable. Giving up there left
+     * the built-in icons on screen for the whole session after every logout and
+     * re-login, even though the encrypted slot was safely on the server.
      */
-    function init() {
+    function init(attempt) {
+        attempt = attempt || 0;
         if (!window.authFetch || !window.E2ECrypto) return Promise.resolve(0);
-        return fetchSlots().then(function (data) {
+        return fetchSlots(true).then(function (data) {
             var active = data && data.active_slot ? data.active_slot : 0;
             if (!active) { resetToBuiltIn(); return 0; }
+            var slot = active === 1 ? data.slot1 : data.slot2;
+            var hasCipher = !!(slot && slot.encrypted_icons);
             var map = slotMap(active);
-            if (!Object.keys(map).length) { resetToBuiltIn(); return 0; }
+            if (!Object.keys(map).length) {
+                if (hasCipher && attempt < 20) {
+                    return new Promise(function (resolve) {
+                        setTimeout(function () { resolve(init(attempt + 1)); }, 750);
+                    });
+                }
+                resetToBuiltIn();
+                return 0;
+            }
             return applyMap(map);
-        }).catch(function () { return 0; });
+        }).catch(function () {
+            if (attempt < 20) {
+                return new Promise(function (resolve) {
+                    setTimeout(function () { resolve(init(attempt + 1)); }, 750);
+                });
+            }
+            return 0;
+        });
     }
 
     // ── settings tab ─────────────────────────────────────────────────────
@@ -688,7 +758,10 @@
         var count1 = Object.keys(slotMap(1)).length;
         var count2 = Object.keys(slotMap(2)).length;
         var editing = parseInt(localStorage.getItem('iconEditingSlot') || '0', 10);
-        if (editing !== 1 && editing !== 2) editing = active === 1 || active === 2 ? active : 1;
+        // 0 = the built-in icons are active and no slot is being edited, so the
+        // grid shows the built-in artwork with no icon marked as custom (the same
+        // way switching to the other slot shows that slot's icons).
+        if (editing !== 1 && editing !== 2) editing = active === 1 || active === 2 ? active : 0;
         // The draft is the in-memory working map. It is re-read from the server
         // only when the slot being edited actually changes — not on every
         // re-render — so an in-flight autosave can never be rolled back by a
@@ -756,16 +829,18 @@
         var actions = el('div', 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px');
         var upload = el('button', BTN + 'border:none;background:linear-gradient(135deg,#4fc3f7,#29b6f6);color:#fff',
             icon('upload') + ' Upload icon pack (.svg)');
-        var download = el('button', BTN + 'border:2px solid #7c4dff;background:rgba(124,77,255,0.1);color:#b388ff',
-            icon('download') + ' Download pack');
-        var clear = el('button', BTN + 'border:2px solid #f44336;background:rgba(244,67,54,0.1);color:#f44336',
-            icon('trash') + ' Clear Slot ' + editing);
-        var reset = el('button', BTN + 'border:2px solid #888;background:rgba(255,255,255,0.05);color:#ccc',
-            icon('reverse') + ' Revert to saved');
         actions.appendChild(upload);
-        actions.appendChild(download);
-        actions.appendChild(clear);
-        actions.appendChild(reset);
+        if (editing > 0) {
+            var download = el('button', BTN + 'border:2px solid #7c4dff;background:rgba(124,77,255,0.1);color:#b388ff',
+                icon('download') + ' Download pack');
+            var clear = el('button', BTN + 'border:2px solid #f44336;background:rgba(244,67,54,0.1);color:#f44336',
+                icon('trash') + ' Clear Slot ' + editing);
+            var reset = el('button', BTN + 'border:2px solid #888;background:rgba(255,255,255,0.05);color:#ccc',
+                icon('reverse') + ' Revert to saved');
+            actions.appendChild(download);
+            actions.appendChild(clear);
+            actions.appendChild(reset);
+        }
         container.appendChild(actions);
 
         var packInput = document.createElement('input');
@@ -791,10 +866,14 @@
             'square first; an animated GIF keeps animating. Or pick an .svg to replace just that icon.');
         container.appendChild(hint);
 
-        var customCount = Object.keys(_draft).length;
-        status.textContent = 'Slot ' + editing + ': ' + customCount + ' of ' + names.length +
-            ' icons customised' + (active === editing ? ' (live)' : '') +
-            '. Every change saves to your server automatically — nothing is kept on this device.';
+        if (editing === 0) {
+            status.textContent = 'Built-in icons are active. Upload a pack or click an icon to start one in Slot 1.';
+        } else {
+            var customCount = Object.keys(_draft).length;
+            status.textContent = 'Slot ' + editing + ': ' + customCount + ' of ' + names.length +
+                ' icons customised' + (active === editing ? ' (live)' : '') +
+                '. Every change saves to your server automatically — nothing is kept on this device.';
+        }
         if (_flash) {
             status.style.color = _flash.error ? 'var(--danger,#ed4245)' : 'var(--accent,#4fc3f7)';
             status.textContent = _flash.msg;
@@ -859,6 +938,7 @@
             reader.onload = function () {
                 var parsed = parsePack(reader.result);
                 if (parsed.error) { status.style.color = '', status.classList.add('u-68b8dbec'); status.textContent = parsed.error; return; }
+                ensureEditSlot();
                 var known = iconNames();
                 var added = 0, unknown = [];
                 Object.keys(parsed.icons).forEach(function (name) {
@@ -888,6 +968,7 @@
                 // (an SVG is already a shape and needs none).
                 openIconImageCrop(file, name, function (entry) {
                     if (!entry) { status.textContent = 'Could not read that image.'; return; }
+                    ensureEditSlot();
                     _draft[name] = entry;
                     applyMap(_draft);
                     scheduleAutosave();
@@ -903,6 +984,7 @@
                 // icon the user clicked wins, which is what they meant.
                 var entry = parsed.icons[name] || parsed.icons[Object.keys(parsed.icons)[0]];
                 if (!entry) { status.style.color = '', status.classList.add('u-68b8dbec'); status.textContent = 'That SVG has no drawable content.'; return; }
+                ensureEditSlot();
                 _draft[name] = entry;
                 applyMap(_draft);
                 scheduleAutosave();
@@ -911,7 +993,7 @@
             reader.readAsText(file);
         });
 
-        clear.addEventListener('click', function () {
+        if (clear) clear.addEventListener('click', function () {
             clearSlot(editing).then(function () {
                 if ((_slots && _slots.active_slot) === editing || active === editing) {
                     setActive(0).catch(function () {});
@@ -922,7 +1004,7 @@
             });
         });
 
-        reset.addEventListener('click', function () {
+        if (reset) reset.addEventListener('click', function () {
             // Back to what the server holds for this slot (there is no device
             // cache to fall back to any more).
             localStorage.setItem('iconEditingSlot', String(editing));
@@ -932,7 +1014,7 @@
             renderTab(container);
         });
 
-        download.addEventListener('click', function () {
+        if (download) download.addEventListener('click', function () {
             var parts = ['<svg xmlns="http://www.w3.org/2000/svg">'];
             Object.keys(_draft).forEach(function (n) {
                 var e = _draft[n];
@@ -979,16 +1061,23 @@
      * a pack that is too big is now named while you are editing it.
      */
     var _autosaveTimer = null;
+    // Saves run one after another, never side by side: changing an icon again
+    // while a PUT is still in flight queues the newer map behind it, so the
+    // older request can never land last and overwrite the re-change.
+    var _saveChain = Promise.resolve();
     function scheduleAutosave() {
         if (_autosaveTimer) clearTimeout(_autosaveTimer);
         noteAutosave('Saving to your server…', false);
         _autosaveTimer = setTimeout(function () {
             _autosaveTimer = null;
             var slot = _draftSlot;
-            saveSlot(slot, _draft).then(function (bytes) {
-                noteAutosave('Saved to slot ' + slot + ' (' + kb(bytes) + ' encrypted).', false);
-            }).catch(function (e) {
-                noteAutosave('Auto-save failed: ' + (e && e.message ? e.message : 'unknown error'), true);
+            var map = _draft;
+            _saveChain = _saveChain.then(function () {
+                return saveSlot(slot, map).then(function (bytes) {
+                    noteAutosave('Saved to slot ' + slot + ' (' + kb(bytes) + ' encrypted).', false);
+                }).catch(function (e) {
+                    noteAutosave('Auto-save failed: ' + (e && e.message ? e.message : 'unknown error'), true);
+                });
             });
         }, 400);
     }

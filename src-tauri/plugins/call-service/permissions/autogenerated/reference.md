@@ -11,8 +11,8 @@ not in the foreground.
 - `allow-updateMedia`
 - `allow-updateCallState`
 - `allow-stop`
-- `allow-incoming-call`
-- `allow-cancel-incoming`
+- `allow-incomingCall`
+- `allow-cancelIncoming`
 - `allow-startScreenCapture`
 - `allow-stopScreenCapture`
 - `allow-enterPip`
@@ -32,7 +32,7 @@ not in the foreground.
 <tr>
 <td>
 
-`call-service:allow-cancel-incoming`
+`call-service:allow-cancelIncoming`
 
 </td>
 <td>
@@ -45,7 +45,7 @@ Enables the cancelIncoming command without any pre-configured scope.
 <tr>
 <td>
 
-`call-service:deny-cancel-incoming`
+`call-service:deny-cancelIncoming`
 
 </td>
 <td>
@@ -136,7 +136,7 @@ Denies the getAudioProfile command without any pre-configured scope.
 <tr>
 <td>
 
-`call-service:allow-incoming-call`
+`call-service:allow-incomingCall`
 
 </td>
 <td>
@@ -149,7 +149,7 @@ Enables the incomingCall command without any pre-configured scope.
 <tr>
 <td>
 
-`call-service:deny-incoming-call`
+`call-service:deny-incomingCall`
 
 </td>
 <td>

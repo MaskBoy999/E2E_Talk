@@ -43,10 +43,9 @@
 
         var done = [];
 
-        // Every IndexedDB database, by name where the browser can list them and
-        // by name explicitly where it cannot (older WebKitGTK has no
-        // `indexedDB.databases()`), so the audio, the wallpaper and the offline
-        // queue all go.
+        // Every IndexedDB database, by name where the browser can list them
+        // and by name explicitly where it cannot, so the audio, the wallpaper
+        // and the offline queue all go.
         var known = ['e2e_notif_sound', 'e2e_app_bg', 'e2e-chat-queue'];
         try {
             if (typeof indexedDB.databases === 'function') {

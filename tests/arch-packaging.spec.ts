@@ -52,8 +52,8 @@ test.describe('Arch packaging', () => {
       expect(pkg).not.toContain('@PKGVER@');
       expect(pkg).not.toContain('@SHA256@');
       // Runtime deps that the app cannot do without.
-      expect(pkg).toContain('webkit2gtk-4.1'); // the Tauri webview
-      expect(pkg).toContain('libayatana-appindicator'); // the tray icon
+      expect(pkg).toContain("'gtk4'"); // the Chromium (CEF) runtime on Linux
+      expect(pkg).not.toContain('webkit2gtk-4.1'); // WebKitGTK is gone on Linux
       // The .install scriptlet referenced by install= must travel with it.
       expect(existsSync(join(out, `${PKGNAME}.install`))).toBe(true);
     } finally {
@@ -74,7 +74,7 @@ test.describe('Arch packaging', () => {
       expect(src).toContain(
         `\tsource_x86_64 = https://github.com/MaskBoy999/E2E_Talk/releases/download/v${FAKE_VER}/E2E.Chat_${FAKE_VER}_amd64.deb`,
       );
-      expect(src).toContain('\tdepends = webkit2gtk-4.1');
+      expect(src).toContain('\tdepends = alsa-lib');
       expect(src).toContain(`\tinstall = ${PKGNAME}.install`);
       // Fully expanded: no bash variables, no placeholders — the AUR parses
       // .SRCINFO as data, not as bash.

@@ -4796,14 +4796,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // and reopens the setup screen to change it. The Android box has no tray
     // menu, so without this the address could only be changed by wiping app data
     // (a plain browser simply never reveals the tab).
-    // Box app only: the Icons tab (F15). A pack is applied to this app's sprite
-    // and stored encrypted for the account; the same gate as Connection applies,
-    // so the tab exists only where the app runs (desktop box / Android).
+    // The Icons tab is available everywhere: the slot is stored encrypted on the
+    // server for the account, so a browser can manage it too.
     (function initIconSettingsTab() {
         const iconTab = document.getElementById('icon-settings-tab');
-        const tauri = window.__TAURI__;
-        if (!iconTab || !tauri || !tauri.core || !tauri.core.invoke) return;
-        setDisplay(iconTab, ''); iconTab.classList.remove('u-cb458930');;
+        if (!iconTab) return;
+        setDisplay(iconTab, ''); iconTab.classList.remove('u-cb458930');
     })();
 
     (function initConnectionSettings() {
@@ -6057,8 +6055,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // to slow it down or speed it up. So when a rate other than 1× is asked for
     // on a picture animation, its frames are decoded here (WebCodecs'
     // ImageDecoder) and drawn onto a canvas on a timer this code owns. On a
-    // webview with no ImageDecoder — WebKitGTK, which is what the Linux box runs
-    // — the control says so and video wallpapers are the ones that take a rate;
+    // webview with no ImageDecoder — the control says so and video wallpapers
+    // are the ones that take a rate;
     // the picture keeps animating at its own rate rather than freezing on frame
     // one. Either way the FILE is untouched: at 1× the picture animates natively,
     // through the <img>.
@@ -12288,6 +12286,76 @@ document.addEventListener('DOMContentLoaded', () => {
             video.srcObject = stream;
             video.play().catch(function () { closeQrScanner(); alert('Camera could not start. Please try again.'); });
 
+            // Continuous autofocus on open, and tap-to-focus on the preview. Without
+            // this some phones focus at the wrong distance and a QR code only reads
+            // when held far away.
+            function setQrFocus(x, y) {
+                if (!qrScannerStream) return;
+                var track = qrScannerStream.getVideoTracks()[0];
+                if (!track || !track.getCapabilities) return;
+                var caps = track.getCapabilities();
+                var constraints = {};
+                if (x != null && y != null) {
+                    if (caps.focusMode && caps.focusMode.indexOf('single') !== -1) constraints.focusMode = 'single';
+                    if (caps.pointsOfInterest) constraints.pointsOfInterest = [{ x: x, y: y }];
+                } else if (caps.focusMode) {
+                    if (caps.focusMode.indexOf('continuous') !== -1) constraints.focusMode = 'continuous';
+                    else if (caps.focusMode.indexOf('single') !== -1) constraints.focusMode = 'single';
+                }
+                if (Object.keys(constraints).length > 0) {
+                    track.applyConstraints({ advanced: [constraints] }).catch(function () {});
+                }
+            }
+            setQrFocus();
+            // If the camera only supports single-shot focus, nudge it again shortly
+            // after start so it settles on the QR code instead of staying at infinity.
+            setTimeout(function () {
+                if (!qrScannerStream) return;
+                var track = qrScannerStream.getVideoTracks()[0];
+                if (!track || !track.getCapabilities) return;
+                var caps = track.getCapabilities();
+                if (caps.focusMode && caps.focusMode.indexOf('continuous') === -1) setQrFocus(0.5, 0.5);
+            }, 1200);
+            video.onclick = function (ev) {
+                if (!qrScannerStream) return;
+                var track = qrScannerStream.getVideoTracks()[0];
+                if (!track || !track.getCapabilities) return;
+                var caps = track.getCapabilities();
+                var rect = video.getBoundingClientRect();
+                var x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+                var y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+                setQrFocus(x, y);
+                var viewport = video.parentElement;
+                if (viewport) {
+                    var ring = document.getElementById('qr-focus-indicator');
+                    if (!ring) {
+                        ring = document.createElement('div');
+                        ring.id = 'qr-focus-indicator';
+                        ring.style.cssText = 'position:absolute;width:60px;height:60px;border:2px solid #4fc3f7;' +
+                            'border-radius:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:7;' +
+                            'transition:opacity 0.3s;';
+                        viewport.appendChild(ring);
+                    }
+                    ring.style.left = (ev.clientX - viewport.getBoundingClientRect().left) + 'px';
+                    ring.style.top = (ev.clientY - viewport.getBoundingClientRect().top) + 'px';
+                    ring.style.opacity = '1';
+                    setTimeout(function () { ring.style.opacity = '0'; }, 800);
+                }
+                // Return to continuous focus shortly after a tap when the camera supports it.
+                if (caps.focusMode && caps.focusMode.indexOf('continuous') !== -1) {
+                    setTimeout(function () {
+                        if (!qrScannerStream) return;
+                        var t = qrScannerStream.getVideoTracks()[0];
+                        if (t && t.getCapabilities) {
+                            var c = t.getCapabilities();
+                            if (c.focusMode && c.focusMode.indexOf('continuous') !== -1) {
+                                t.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+                            }
+                        }
+                    }, 1200);
+                }
+            };
+
             var canvas = document.createElement('canvas');
             var ctx = canvas.getContext('2d');
             var scanned = false;
@@ -12344,7 +12412,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (qrScannerStream) { qrScannerStream.getTracks().forEach(function (t) { t.stop(); }); qrScannerStream = null; }
         var modal = document.getElementById('qr-scanner-modal');
         var video = document.getElementById('qr-scanner-video');
-        if (video) video.srcObject = null;
+        if (video) { video.srcObject = null; video.onclick = null; }
+        var ring = document.getElementById('qr-focus-indicator');
+        if (ring && ring.parentNode) ring.parentNode.removeChild(ring);
         if (modal) setDisplay(modal, 'none');
     }
 

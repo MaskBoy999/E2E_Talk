@@ -47,7 +47,7 @@ pacman -Syu --noconfirm --needed curl
 # /home/builder. This is what failed the first v0.2.22 tag run.
 cd /home/builder
 
-# --nodeps: this image carries base-devel, not the GTK / webkit2gtk runtime
+# --nodeps: this image carries base-devel, not the GTK 4 / Chromium runtime
 # stack the package depends on. Installing that whole desktop tree just to
 # repack a prebuilt .deb is pointless, and the makepkg dependency check
 # otherwise fails the build with "Could not resolve all dependencies" — which
@@ -70,7 +70,7 @@ pacman -Qlp /dist/*.pkg.tar.zst | sed -n "1,40p"
 # package we just built (pacman resolves and installs its depends from the
 # official repos) and then ask the dynamic linker to resolve the installed
 # binary. A "not found" line here IS the broken-on-Arch report — the app
-# starts and paints nothing. Heavy (the webkit/gtk stack is ~400 MB) but this
+# starts and paints nothing. Heavy (the gtk4/Chromium stack) but this
 # runs on tag pushes only, and it is the one check no other job can make.
 if pacman -U --noconfirm --needed --noprogressbar /dist/*.pkg.tar.zst; then
   missing="$(ldd /usr/bin/e2e-chat-app | grep 'not found' || true)"

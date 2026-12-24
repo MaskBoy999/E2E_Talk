@@ -680,9 +680,8 @@
         if (langSel) langSel.value = language();
         if (gpuToggle) {
             gpuToggle.checked = useGpu();
-            // A webview without WebGPU (WebKitGTK, or a machine with no driver)
-            // gets a disabled switch and a sentence saying why, rather than a
-            // control that silently does nothing.
+            // A machine with no WebGPU gets a disabled switch and a sentence
+            // saying why, rather than a control that silently does nothing.
             gpuToggle.disabled = !gpuSupported();
             var gpuHint = document.getElementById('captions-gpu-hint');
             if (gpuHint) gpuHint.textContent = gpuSupported()

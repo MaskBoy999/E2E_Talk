@@ -111,8 +111,10 @@ if (fields.pkgver[0] !== pkgver) fail('pkgver field does not match --pkgver');
 if (fields.sha256sums_x86_64[0] !== sha256) fail('sha256sums_x86_64 does not match --sha256');
 const sourceUrl = fields.source_x86_64.join(' ');
 if (!sourceUrl.includes(`/v${pkgver}/`)) fail(`source is not pinned to v${pkgver}: ${sourceUrl}`);
-if (!fields.depends.includes('webkit2gtk-4.1')) {
-  fail('webkit2gtk-4.1 must stay in depends — the app cannot run without the Tauri webview');
+for (const lib of ['gtk4', 'nss']) {
+  if (!fields.depends.includes(lib)) {
+    fail(`${lib} must stay in depends — the app cannot run without the Linux Chromium (CEF) runtime libraries`);
+  }
 }
 const install = fields.install[0];
 if (install !== `${fields.pkgname[0]}.install`) {

@@ -4,15 +4,15 @@ version = "0.1.0"
 description = "Android shell behaviour: immersive system bars and a Back button that closes the current layer"
 authors = ["E2E Chat"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.95"
 # Required by tauri-plugin's build script (it keys permission generation off it).
 links = "tauri-plugin-box-shell"
 
 [build-dependencies]
-tauri-plugin = { version = "2", features = ["build"] }
+tauri-plugin = { version = "3.0.0-alpha.5", features = ["build"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "3.0.0-alpha.7", features = [] }
 # The file-carrying commands take their bytes as base64 inside a JSON argument
 # (see `file_payload` in `src/lib.rs` for why the raw-body IPC cannot be relied
 # on under a server-supplied CSP). Already in the tree — tauri itself depends on

@@ -605,29 +605,19 @@ isn't published yet, **Actions** → *Build Desktop Box* / *Build Android APK* �
 - **Debian/Ubuntu** — `sudo apt install ./E2E.Chat_*_amd64.deb`.
 - **Fedora/RHEL** — `sudo rpm -i E2E.Chat-*.x86_64.rpm`.
 - **Arch** — `pacman -U e2e-chat-bin-*.pkg.tar.zst`.
-- The `.deb` installs `libwebkit2gtk-4.1` automatically; other formats need it present.
+**Linux build note.** The Linux desktop app runs on Chromium (CEF, through
+Tauri 3's `tauri-runtime-cef`), so WebRTC, P2P mesh with app-level E2EE, DM
+calls and screen share work the same way as in Chrome/Chromium. Windows uses
+WebView2 and Android uses the Android WebView, unchanged.
 
-**Linux build note (current release).** The Linux desktop app runs on WebKitGTK.
-WebKitGTK's default build has **no working P2P mesh encryption of media
-frames** (its `RTCRtpScriptTransform` hooks are stubs), so on Linux the desktop
-app **cannot do voice/video calls or screen share over P2P mesh**. Voice channels and DM calls still work through **Server relay** (AES-256-GCM
-encrypted to your server), which is the default path there, and the app says so
-on screen instead of silently sending clear media. A DM call over relay is
-bidirectional only when both sides use relay (Linux-to-Linux); a Linux peer
-calling a Chrome peer still needs Chrome/Chromium (or the planned Chromium
-build) for a two-way call. Mesh stays unavailable on that engine; it works in
-Chrome/Chromium and on the other platforms. For full calls, screen share and mesh on Linux today, open your server's
-address in **Chrome/Chromium** (the browser build) — it has everything.
-
-A Chromium-based Linux build (Tauri's CEF runtime) that restores calls and
-mesh is planned; it is **not** in this release. It will trade the current
-WebKitGTK limits for: ~200 MB larger bundles, XWayland instead of native
-Wayland (softer text on non-integer scale), no H.264/AAC unless Chromium is
-compiled with those codecs, fullscreen via `requestFullscreen()` not fullscreening
-the native window, some keyboard shortcuts being swallowed before JavaScript
-sees them, a transparent-window crash of the GPU process, and an idle CPU spin
-in the alpha runtime. See `LINUX_CHROMIUM_MIGRATION.md` for the full plan and
-risks.
+Linux trade-offs: bundles are ~200 MB larger; the app runs through XWayland
+(no native Wayland, text is softer on non-integer scale); H.264/AAC video needs
+a Chromium build with those codecs; `requestFullscreen()` fills the webview
+but not the native window; some keyboard shortcuts are swallowed by Chromium;
+transparent windows are not supported. The server's self-signed certificate is
+accepted only when its fingerprint matches the saved pin (Chromium's SPKI
+allow-list); a changed server address or re-trusted certificate relaunches the
+app. See `LINUX_CHROMIUM_MIGRATION.md`.
 
 ### Android
 1. Download `E2E-Chat-v<version>-android.apk` from the release.

@@ -5,6 +5,9 @@ const COMMANDS: &[&str] = &[
     // the page's real state (CallForegroundService re-posts with them).
     "updateCallState",
     "stop",
+    // Full-screen incoming-call notification while the app is backgrounded.
+    "incomingCall",
+    "cancelIncoming",
     // Native screen capture (Android WebView has no getDisplayMedia) — see
     // android/src/main/java/com/e2echat/callservice/ScreenCapture.kt.
     "startScreenCapture",

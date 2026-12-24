@@ -227,6 +227,19 @@ test.describe('icons: an edit reaches the slot on its own', () => {
         });
         expect(inner, 'the slot must still be the animated GIF, not a re-encode').toContain('data:image/gif;base64,');
 
+        // Switching to the built-in icons unchecks the custom icon in the grid,
+        // the same way switching to the other slot does.
+        await page.getByText('Built-in', { exact: true }).click();
+        await expect(page.locator('#icon-pack-status')).toContainText('Built-in icons are active', { timeout: 20000 });
+        await expect.poll(() => page.evaluate(() => (window as any).IconPacks.applied()), { timeout: 15000 })
+            .not.toContain('dm');
+        await expect(page.locator('#icon-settings-container [data-icon-reset="dm"]')).toBeDisabled();
+
+        // Back on slot 1 for the reload check.
+        await page.getByText('Slot 1', { exact: true }).click();
+        await expect.poll(() => page.evaluate(() => (window as any).IconPacks.applied()), { timeout: 20000 })
+            .toContain('dm');
+
         // A reload reads it back from the server.
         await page.reload();
         await page.waitForSelector('#dm-strip-btn', { timeout: 60000 });

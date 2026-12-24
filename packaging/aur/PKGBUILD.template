@@ -22,12 +22,13 @@ license=('ISC')
 # its e2e-chat:// deep-link handler (desktop-file-utils is already needed for
 # the same path), and it calls parec from libpulse to record the default
 # output's monitor for screen-share audio (PipeWire or PulseAudio).
-# by tools/check-arch-deps.mjs: gtk3/webkit2gtk-4.1/libsoup3/libayatana-appindicator
-# are the binary's own shared libraries, cairo/glib2/pango/gdk-pixbuf2 are what
-# GTK and WebKit link against, dbus is the session bus libwebkit's network process
-# needs, and librsvg is GTK's SVG loader (without it GTK silently drops every SVG
-# icon it is asked to render). Keep this on ONE line.
-depends=('cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libayatana-appindicator' 'libpulse' 'librsvg' 'libsoup3' 'pango' 'pipewire' 'webkit2gtk-4.1' 'xdg-utils')
+# The Linux desktop binary is Chromium (CEF): libcef ships inside the .deb, and
+# the remaining entries are the system libraries Chromium links against
+# (gtk4/nss/alsa-lib/libcups/mesa/libglvnd/libxkbcommon/wayland) plus the app's
+# own needs (dbus, libpulse + pipewire for screen-share audio, desktop-file-utils
+# + xdg-utils for the e2e-chat:// handler, hicolor-icon-theme for the icon).
+# Keep this on ONE line.
+depends=('alsa-lib' 'cairo' 'dbus' 'desktop-file-utils' 'gdk-pixbuf2' 'glib2' 'gtk4' 'hicolor-icon-theme' 'libcups' 'libglvnd' 'libpulse' 'librsvg' 'libxkbcommon' 'mesa' 'nss' 'pango' 'pipewire' 'wayland' 'xdg-utils')
 optdepends=('wl-clipboard: copy files to the clipboard on Wayland' 'xclip: copy files to the clipboard on X11' 'pipewire-audio: system audio capture with pw-record when parec is unavailable')
 # optdepends: the clipboard file copy runs wl-copy (Wayland) or xclip (X11);
 # screen-share audio uses parec from libpulse, with pw-record as fallback.
@@ -45,8 +46,8 @@ noextract=("E2E.Chat_${pkgver}_amd64.deb")
 # A .deb is an `ar` archive: bsdtar reads those natively (Arch has no dpkg),
 # then data.tar.* unpacks straight into $pkgdir so pacman owns every file.
 # Shared-library deps are declared by hand above because there is no
-# dpkg-shlibdeps step on this side of the fence — that list follows Tauri's
-# own AUR guide, plus libayatana-appindicator for the tray icon.
+# dpkg-shlibdeps step on this side of the fence — Chromium (CEF) needs GTK 4,
+# NSS, ALSA, CUPS and the X11/GL libraries listed there.
 package() {
   bsdtar -C "$srcdir" -xf "$srcdir"/E2E.Chat_"${pkgver}"_amd64.deb
   tar -xf "$srcdir"/data.tar.* -C "$pkgdir"

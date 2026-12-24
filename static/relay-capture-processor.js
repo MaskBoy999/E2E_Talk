@@ -44,17 +44,9 @@ class RelayCaptureProcessor extends AudioWorkletProcessor {
         if (!this._alive) return false;
 
         const input = inputs[0];
-        if (!input || !input[0]) return true;
+        if (!input || !input[0] || !this._sharedBuf) return true;
         const inputData = input[0]; // mono channel
         const len = inputData.length;
-
-        if (!this._sharedBuf) {
-            // No SharedArrayBuffer (e.g. WebKitGTK): move each block to the
-            // main thread and let it frame, encrypt and send.
-            const copy = new Float32Array(inputData);
-            this.port.postMessage({ type: 'samples', samples: copy }, [copy.buffer]);
-            return true;
-        }
 
         const writePos = Atomics.load(this._sharedInt, 0);
         const readPos = Atomics.load(this._sharedInt, 1);

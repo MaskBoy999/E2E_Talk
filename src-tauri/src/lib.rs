@@ -11,12 +11,12 @@
 //! the same crate builds for Android via `cargo tauri android build`.
 
 mod cert_probe;
-// WebKitGTK certificate hook (Linux) — compiled everywhere so its pure helpers
-// stay unit-testable; `install` is a no-op outside Linux. See the file header.
-mod linux_webview;
 // Wayland push-to-talk through the XDG Desktop Portal GlobalShortcuts API.
 #[cfg(target_os = "linux")]
 mod linux_ptt;
+// Linux/CEF keyboard-focus workaround (tauri-apps/tauri#16251).
+#[cfg(target_os = "linux")]
+mod linux_keyboard_focus;
 mod config;
 #[cfg(windows)]
 mod win_webview;
@@ -115,7 +115,7 @@ struct PttPayload {
 #[cfg(desktop)]
 #[derive(Default)]
 pub struct TrayUi {
-    status: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
+    status: std::sync::Mutex<Option<MenuItem<tauri::DynRuntime>>>,
 }
 
 /// Tooltip and status line for the tray: `(tooltip, status_line)`.
@@ -544,9 +544,6 @@ fn grant_remote_ipc(app: &tauri::AppHandle, server_url: &str) {
 }
 
 /// The certificate fingerprint the user trusted, if any.
-///
-/// `pub(crate)` because the Linux certificate hook (`linux_webview.rs`) reads it
-/// live, per TLS failure, rather than capturing it when the window is built.
 pub(crate) fn pinned_cert(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AppState>()
         .cfg
@@ -797,20 +794,35 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        // CEF keeps its own keyboard focus on the browser host; focusing the
+        // GTK window alone does not forward keystrokes to the page.
+        let _ = w.as_ref().set_focus();
         return Ok(());
     }
 
-    // The window starts on a blank page and is pointed at the server afterwards.
-    // On Windows the WebView2 hooks below (the pinned certificate, auto-granted
-    // permissions) are raised *per navigation*, so they have to be installed
-    // before the first request to a remote URL — creating the window straight on
-    // that URL would let the first load race them, which is exactly how the
-    // "Your connection isn't private" page kept appearing. The window is hidden
-    // until the navigation has been requested, so the blank page is never seen.
-    let blank: tauri::Url = "about:blank"
-        .parse()
-        .map_err(|e| format!("could not build the initial page: {e}"))?;
-    let mut builder = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(blank))
+    // On Windows/mobile the window starts on a blank page and is pointed at the
+    // server afterwards. On Windows the WebView2 hooks below (the pinned
+    // certificate, auto-granted permissions) are raised *per navigation*, so
+    // they have to be installed before the first request to a remote URL —
+    // creating the window straight on that URL would let the first load race
+    // them, which is exactly how the "Your connection isn't private" page kept
+    // appearing. The window is hidden until the navigation has been requested,
+    // so the blank page is never seen.
+    //
+    // On Linux (CEF) the pinned certificate is passed at process start instead
+    // (see `cef_runtime`), and a fresh CEF webview does not load a `navigate()`
+    // issued right after build — it stays on about:blank. So Linux opens the
+    // window straight on the server URL.
+    #[cfg(target_os = "linux")]
+    let initial = WebviewUrl::External(parsed.clone());
+    #[cfg(not(target_os = "linux"))]
+    let initial = {
+        let blank: tauri::Url = "about:blank"
+            .parse()
+            .map_err(|e| format!("could not build the initial page: {e}"))?;
+        WebviewUrl::External(blank)
+    };
+    let mut builder = WebviewWindowBuilder::new(app, MAIN_LABEL, initial)
         .title("E2E Chat")
         .inner_size(1200.0, 780.0)
         .min_inner_size(720.0, 480.0)
@@ -833,14 +845,9 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
     #[cfg(windows)]
     win_webview::install(&window);
 
-    // Linux: same decision, different WebView. WebKitGTK has no
-    // `ServerCertificateErrorDetected` equivalent that wry exposes, so the hook
-    // goes through `load-failed-with-tls-errors` on the raw WebKit view — see
-    // `linux_webview.rs`. Installed here, before the first remote navigation.
-    linux_webview::install(&window, app.clone());
-
     // Never leave an invisible window behind: whatever happens, the user sees a
     // window (the error path shows the blank one rather than nothing at all).
+    #[cfg(not(target_os = "linux"))]
     if let Err(e) = window.navigate(parsed) {
         let _ = window.show();
         return Err(e.to_string());
@@ -849,6 +856,12 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    // CEF keeps its own keyboard focus on the browser host; focusing the GTK
+    // window alone does not forward keystrokes to the page.
+    let _ = window.as_ref().set_focus();
+    // Watch X11 focus and move it to the CEF browser window (tauri#16251).
+    #[cfg(target_os = "linux")]
+    linux_keyboard_focus::start(window.as_ref().window());
     Ok(())
 }
 
@@ -862,7 +875,9 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
 /// `navigate()` needs a real `Url`, so the base is reproduced here to put an
 /// existing window back on a bundled page.
 fn app_page_url(page: &str) -> Result<tauri::Url, String> {
-    let base = if cfg!(windows) || cfg!(target_os = "android") {
+    // Windows and Android (wry) and Linux (CEF) serve bundled pages from
+    // `http://tauri.localhost`; macOS/iOS (wry) use `tauri://localhost`.
+    let base = if cfg!(windows) || cfg!(target_os = "android") || cfg!(target_os = "linux") {
         "http://tauri.localhost"
     } else {
         "tauri://localhost"
@@ -877,7 +892,7 @@ fn app_page_url(page: &str) -> Result<tauri::Url, String> {
 /// non-special scheme, so the `url` crate reports an **opaque** origin (`null`)
 /// for it — and `null == null` would then accept any non-special scheme at all.
 fn is_app_page(url: &tauri::Url) -> bool {
-    if cfg!(windows) || cfg!(target_os = "android") {
+    if cfg!(windows) || cfg!(target_os = "android") || cfg!(target_os = "linux") {
         matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")
     } else {
         url.scheme() == "tauri" && url.host_str() == Some("localhost")
@@ -1132,7 +1147,7 @@ async fn save_config(
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
-        let autolaunch = app.autolaunch();
+        let autolaunch = app.autostart();
         let _ = if auto_start {
             autolaunch.enable()
         } else {
@@ -1165,6 +1180,12 @@ async fn save_config(
     if let Some(w) = app.get_webview_window(SETUP_LABEL) {
         let _ = w.close();
     }
+    // Linux: Chromium's accepted-certificate list is fixed on its command line
+    // at process start, so a changed address or re-trusted certificate only
+    // takes effect after a relaunch. Restart now with the saved config.
+    #[cfg(target_os = "linux")]
+    app.restart();
+    #[cfg(not(target_os = "linux"))]
     Ok(())
 }
 
@@ -1330,43 +1351,98 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 // ── App ──────────────────────────────────────────────────────────────────
 
-/// Keep WebKitGTK on its non-DMABUF renderer on Linux.
+/// The saved server address and certificate pin, read without a Tauri app.
 ///
-/// v0.2.32 shipped, installed cleanly, launched — and painted a grey window on
-/// Arch. Nothing was missing: the packaged binary's shared libraries all resolve
-/// (checked in CI against a real Arch userland) and the .deb/AppImage have the
-/// same problem class. It is WebKitGTK's DMABUF renderer asking the driver for a
-/// buffer format it does not provide, which fails silently. The accelerated path
-/// buys nothing in a chat window and the failure mode is an app that looks
-/// broken, so Linux defaults to it OFF here, in the binary rather than in a
-/// launcher script, so the AppImage, the .deb, the .rpm and the pacman package
-/// all get it identically.
-///
-/// Anyone who wants the fast path back sets `E2E_CHAT_WEBKIT_DMABUF=1` (or sets
-/// `WEBKIT_DISABLE_DMABUF_RENDERER=0` themselves); an explicit value from the
-/// environment always wins over this default.
+/// CEF starts before the Tauri app exists, and its command line (which decides
+/// which certificate Chromium accepts) is fixed at that point. Mirrors
+/// `config::config_path` on Linux: `$XDG_CONFIG_HOME/com.e2echat.app/config.json`.
 #[cfg(target_os = "linux")]
-fn apply_linux_webkit_workarounds() {
-    let opted_in = std::env::var_os("E2E_CHAT_WEBKIT_DMABUF").is_some();
-    let already_set = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
-    if !opted_in && !already_set {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+fn saved_connection_before_app() -> (Option<String>, Option<String>) {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        });
+    let Some(dir) = dir else {
+        return (None, None);
+    };
+    let path = dir.join("com.e2echat.app").join("config.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    match serde_json::from_str::<Config>(&text) {
+        Ok(cfg) => (cfg.server_url, cfg.pinned_cert_sha256),
+        Err(_) => (None, None),
     }
+}
+
+/// Chromium (CEF) runtime attributes for Linux.
+///
+/// Chromium verifies TLS itself, so the TOFU pin has to reach it or the app
+/// window shows Chromium's certificate error instead of the server. The runtime
+/// exposes no `OnCertificateError` callback (only Chromium's interstitial or a
+/// hard cancel), so the pinned certificate is passed the standard Chromium way:
+/// `--ignore-certificate-errors-spki-list=<SPKI hash>`. The SPKI hash is derived
+/// from the live certificate **only after its full SHA-256 matches the saved
+/// pin** (see `cert_probe::pinned_spki_base64`), and `check_pinned_cert` still
+/// refuses to open the window when the live certificate no longer matches. A
+/// different certificate is never allowed; with no pin, nothing is allowed and
+/// the error policy cancels the request instead of showing a click-through
+/// interstitial.
+#[cfg(target_os = "linux")]
+fn cef_runtime() -> tauri_runtime_cef::Cef {
+    use tauri_runtime_cef::{Cef, CertificateErrorPolicy, RemoteDebugging};
+    let mut cef = Cef::default().certificate_errors(CertificateErrorPolicy::Cancel);
+    // Same opt-in debug port as Windows (`webview_browser_args`): set
+    // E2E_BOX_DEBUG_PORT=9333 before launch to attach DevTools/CDP. Release
+    // builds otherwise refuse remote debugging and Chromium switches.
+    if let Ok(raw) = std::env::var("E2E_BOX_DEBUG_PORT") {
+        let port = raw.trim();
+        if let Ok(port) = port.parse::<u16>() {
+            if port >= 1024 {
+                cef = cef.remote_debugging(RemoteDebugging::Port {
+                    port,
+                    allowed_origins: vec!["*".to_string()],
+                });
+            } else {
+                eprintln!("E2E_BOX_DEBUG_PORT={raw:?} is not a usable port (need 1024-65535); ignoring it");
+            }
+        } else if !port.is_empty() {
+            eprintln!("E2E_BOX_DEBUG_PORT={raw:?} is not a port number; ignoring it");
+        }
+    }
+    match saved_connection_before_app() {
+        (Some(url), Some(pin)) => match cert_probe::pinned_spki_base64(&url, &pin) {
+            Some(spki) => {
+                cef = cef.command_line_arg("ignore-certificate-errors-spki-list", Some(spki));
+            }
+            None => eprintln!(
+                "linux chromium: the saved server's certificate did not match the pinned \
+                 fingerprint (or could not be probed), so Chromium trusts no certificate"
+            ),
+        },
+        _ => eprintln!(
+            "linux chromium: no pinned server certificate yet, so Chromium trusts no \
+             remote certificate"
+        ),
+    }
+    cef
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Must run before the first webview is created — WebKit reads these when it
-    // initialises its rendering backend.
+    // Linux desktop uses Chromium (CEF); every other target keeps wry.
     #[cfg(target_os = "linux")]
-    apply_linux_webkit_workarounds();
+    let builder = tauri::Builder::default().runtime(cef_runtime());
+    #[cfg(not(target_os = "linux"))]
+    let builder = tauri::Builder::default().runtime(tauri_runtime_wry::Wry::default());
 
     // Desktop: enforce one app instance. It must be the FIRST plugin: plugins'
     // setup hooks run in registration order, and this one claims the OS-wide
     // lock and forwards latecomers to the already-running instance before any
     // other plugin touches the app.
     #[cfg(desktop)]
-    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
         |app, _args, _cwd| {
             // 4.4 (FEATURE_PLAN.md): a cold-start deep link arrives on THIS
             // (second) launch's argv. Hand the raw argv to the deep-link

@@ -59,27 +59,26 @@
 // password recovery) and a login both delete keys this build dropped
 // (`e2e_invite_*`), and a restore only writes the bundle's current key set, so
 // an old blob cannot put an invite code back on the device.
-// v31: `voice.js?v=39` — Linux screen-share system audio relays even when the
-// mic is muted or absent, and follows the actual AudioContext sample rate on
-// WebKitGTK instead of assuming 48 kHz.
-// v35: `voice.js?v=43` — suppress WebKitGTK's spurious negotiationneeded right
-// after an answer when the answer already carries all local tracks.
-// v34: `voice.js?v=42` — do not send a second offer right after answering a
-// remote offer (WebKitGTK glare/rollback corruption).
-// v33: `voice.js?v=41` — WebKitGTK uses bundlePolicy max-bundle so mesh works;
-// mode choice is always honored (no automatic relay fallback).
-// v32: `voice.js?v=40` — WebKitGTK detects itself as relay-only (no usable
-// WebRTC), screen capture uses a timed canvas stream that WebKitGTK actually
-// delivers, screen audio attaches when its worklet is ready, the relay waits
-// for a real video frame, DM calls relay too when a side has no WebRTC, and
-// mic relay uses the AudioWorklet postMessage path without SharedArrayBuffer.
 // v45: `voice.js?v=53` + `rtc-script-transform-shim.js?v=1` — E2EE works on
 // older Chrome via the createEncodedStreams polyfill; E2EE worker accepts the
 // shim's transformer messages.
-// v51: `voice.js?v=57`, `style.css?v=38` — WebKitGTK builds without working
-// encoded transforms show a persistent "P2P mesh is unavailable" notice and a
-// one-click "Use Server relay for all" button (no silent mode switch).
-const CACHE_NAME = 'e2e-chat-v53';
+// v54: `voice.js?v=60` — DM calls auto-select Server relay (opt-out in
+// Settings → Voice), and mute/unmute reconnects the relay capture.
+// v57: `voice.js?v=63` — the ringtone stops reliably when a DM call connects.
+// v59: Linux desktop app moved to Chromium (CEF): all WebKitGTK workarounds
+// are removed, relay audio capture/playback uses the AudioWorklet
+// SharedArrayBuffer ring only, and `voice.js?v=65`, `style.css?v=39`,
+// `relay-audio-processor.js?v=3`, `relay-capture-processor.js?v=1`.
+// v60: `voice.js?v=66`, `relay-audio-processor.js?v=4` — relay audio playback
+// keeps its buffer near 100 ms by resampling up to ±3 %, so the delay no
+// longer grows over a long call when the sender's clock drifts.
+// v61: `voice.js?v=67`, `relay-audio-processor.js?v=5` — the relay playback
+// speed-up now grows with the buffer delay (up to 35 % faster), so a large
+// delay is removed quickly instead of at a fixed 3 %.
+// v62: `voice.js?v=68` — both ScriptProcessor playback fallbacks use the same
+// delay-proportional speed-up with linear interpolation (no dropped bits);
+// relay mic and screen audio for every member and both room types use it.
+const CACHE_NAME = 'e2e-chat-v62';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
