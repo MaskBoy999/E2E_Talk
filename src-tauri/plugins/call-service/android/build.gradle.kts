@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.e2echat.callservice"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 29
