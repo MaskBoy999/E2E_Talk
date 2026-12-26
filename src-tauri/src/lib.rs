@@ -18,8 +18,6 @@ mod linux_ptt;
 #[cfg(target_os = "linux")]
 mod linux_keyboard_focus;
 mod config;
-#[cfg(windows)]
-mod win_webview;
 
 // Desktop toast with an OS-enforced expiration (F3): the notification plugin
 // has no close on desktop, so `box:notify` bypasses it on Windows.
@@ -451,25 +449,17 @@ mod tests {
         }
     }
 
-    /// The window always asks the engine to use the hardware: no
-    /// `--disable-gpu`, and the blocklist that would otherwise cap the page to
-    /// software rendering is bypassed. The debug port still composes with it.
+    /// CEF always asks Chromium for the hardware. These are bare switches, so
+    /// CEF needs the `--` prefix (a bare name is a positional argument and does
+    /// nothing).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn browser_args_always_allow_hardware_acceleration() {
-        let plain = browser_args_string(None);
-        assert!(!plain.contains("--disable-gpu"), "{plain}");
-        assert!(plain.contains("--ignore-gpu-blocklist"), "{plain}");
-        assert!(plain.contains("--enable-gpu-rasterization"), "{plain}");
-        assert!(
-            plain.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
-            "{plain}"
-        );
-        assert!(!plain.contains("--remote-debugging-port"), "{plain}");
-
-        let debug = browser_args_string(Some("9333"));
-        assert!(debug.contains("--remote-debugging-port=9333"), "{debug}");
-        assert!(debug.contains("--ignore-gpu-blocklist"), "{debug}");
-        assert!(!debug.contains("--disable-gpu"), "{debug}");
+    fn cef_always_asks_for_hardware_acceleration() {
+        for arg in CEF_GPU_ARGS {
+            assert!(arg.starts_with("--"), "{arg}");
+        }
+        assert!(CEF_GPU_ARGS.contains(&"--ignore-gpu-blocklist"));
+        assert!(CEF_GPU_ARGS.contains(&"--enable-gpu-rasterization"));
     }
 }
 
@@ -647,77 +637,6 @@ fn ensure_pin_blocking(app: &tauri::AppHandle, server_url: &str) -> bool {
     }
 }
 
-/// Extra browser arguments for the app window, or `None` to keep wry's defaults.
-///
-/// Exactly one thing lives here, and it is opt-in: a **remote debugging port**,
-/// so the box's WebView can be driven and read by the same tooling as the rest of
-/// the app (`chrome://inspect`, or Playwright's `connectOverCDP` for the box
-/// tests). Set `E2E_BOX_DEBUG_PORT=9333` in the environment before launching:
-///
-/// ```text
-/// E2E_BOX_DEBUG_PORT=9333 ./e2e-chat-app.exe
-/// curl -s http://127.0.0.1:9333/json/list
-/// ```
-///
-/// It is deliberately not a build-time switch. An open debugging port lets
-/// anything that can reach the loopback interface drive the app's WebView, so a
-/// shipped build must never have one — and nothing sets this variable unless the
-/// person launching the app does.
-///
-/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` cannot be used for this instead: wry
-/// always calls `set_additional_browser_arguments` (with its own defaults when
-/// the app passes none), which overrides that environment variable. Overriding
-/// it here also means repeating wry's defaults, since setting the argument
-/// *replaces* them rather than appending — without them the Office/PDF overlay
-/// UI and SmartScreen would quietly come back and make a debug run behave
-/// differently from a normal one.
-fn webview_browser_args() -> Option<String> {
-    // Only the debug port is not a plain flag, so read it first and hand the
-    // pure builder a validated value.
-    let debug_port = match std::env::var("E2E_BOX_DEBUG_PORT") {
-        Ok(raw) => {
-            let port = raw.trim().to_string();
-            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-                eprintln!("E2E_BOX_DEBUG_PORT={port:?} is not a port number; ignoring it");
-                None
-            } else {
-                Some(port)
-            }
-        }
-        Err(_) => None,
-    };
-    Some(browser_args_string(debug_port.as_deref()))
-}
-
-/// The pure half of [`webview_browser_args`], split out so the flag composition
-/// is unit-testable without touching the process environment.
-///
-/// `--disable-features` repeats wry's defaults rather than appending to them,
-/// because setting `additional_browser_args` *replaces* wry's args — without it
-/// the Office/PDF overlay UI and SmartScreen quietly come back.
-///
-/// There is no software-rendering switch any more: the engine is always asked
-/// to use the hardware. `--ignore-gpu-blocklist` matters because the browser's
-/// own driver blocklist is what otherwise caps the page to the CPU on machines
-/// it does not recognise; `--enable-gpu-rasterization` lets compositing use it
-/// too. A window that renders wrongly is now a driver problem to fix, not a
-/// setting to hide behind.
-fn browser_args_string(debug_port: Option<&str>) -> String {
-    let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-         --ignore-gpu-blocklist --enable-gpu-rasterization",
-    );
-    if let Some(port) = debug_port {
-        // `--remote-allow-origins=*`: recent Chromium refuses a DevTools client
-        // whose Origin is not allowlisted, which is how a CDP attach presents
-        // itself.
-        args.push_str(&format!(
-            " --remote-debugging-port={port} --remote-allow-origins=*"
-        ));
-    }
-    args
-}
-
 /// The main window's navigation allowlist: the window may only ever show the
 /// configured host, the app's own bundled pages, or local `blob:`/`data:`
 /// URLs. Anything else — a link in a message, a redirect to another site — is
@@ -801,29 +720,24 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         return Ok(());
     }
 
-    // On Windows/mobile the window starts on a blank page and is pointed at the
-    // server afterwards. On Windows the WebView2 hooks below (the pinned
-    // certificate, auto-granted permissions) are raised *per navigation*, so
-    // they have to be installed before the first request to a remote URL —
-    // creating the window straight on that URL would let the first load race
-    // them, which is exactly how the "Your connection isn't private" page kept
-    // appearing. The window is hidden until the navigation has been requested,
-    // so the blank page is never seen.
+    // On mobile (wry) the window starts on a blank page and is pointed at the
+    // server afterwards; the window is hidden until then, so the blank page is
+    // never seen.
     //
-    // On Linux (CEF) the pinned certificate is passed at process start instead
-    // (see `cef_runtime`), and a fresh CEF webview does not load a `navigate()`
-    // issued right after build — it stays on about:blank. So Linux opens the
-    // window straight on the server URL.
-    #[cfg(target_os = "linux")]
+    // On Windows and Linux (CEF) the pinned certificate is passed at process
+    // start instead (see `cef_runtime`), and a fresh CEF webview does not load a
+    // `navigate()` issued right after build — it stays on about:blank. So CEF
+    // opens the window straight on the server URL.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let initial = WebviewUrl::External(parsed.clone());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let initial = {
         let blank: tauri::Url = "about:blank"
             .parse()
             .map_err(|e| format!("could not build the initial page: {e}"))?;
         WebviewUrl::External(blank)
     };
-    let mut builder = WebviewWindowBuilder::new(app, MAIN_LABEL, initial)
+    let builder = WebviewWindowBuilder::new(app, MAIN_LABEL, initial)
         .title("E2E Chat")
         .inner_size(1200.0, 780.0)
         .min_inner_size(720.0, 480.0)
@@ -837,18 +751,15 @@ fn open_main_window(app: &tauri::AppHandle, server_url: &str) -> Result<(), Stri
         .disable_drag_drop_handler()
         // Navigation allowlist — see `nav_allowlist`.
         .on_navigation(nav_allowlist(app));
-
-    if let Some(args) = webview_browser_args() {
-        builder = builder.additional_browser_args(&args);
-    }
+    // CEF: the app auto-grants the permissions the calls and notifications need
+    // instead of showing Chromium's permission prompts for the user's own host.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let builder = builder.on_permission_request(|_, kind| cef_permission_response(kind));
     let window = builder.build().map_err(|e| e.to_string())?;
-
-    #[cfg(windows)]
-    win_webview::install(&window);
 
     // Never leave an invisible window behind: whatever happens, the user sees a
     // window (the error path shows the blank one rather than nothing at all).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     if let Err(e) = window.navigate(parsed) {
         let _ = window.show();
         return Err(e.to_string());
@@ -917,15 +828,12 @@ fn open_setup_in_main(app: &tauri::AppHandle) -> Result<(), String> {
     // allowlist as `open_main_window` — a window built without it would follow
     // any external link away from the host, with no tray, no address bar and no
     // back button on a phone to recover.
-    let mut builder = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::App(SETUP_PAGE.into()))
+    WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::App(SETUP_PAGE.into()))
         .title("E2E Chat — Setup")
         .inner_size(560.0, 660.0)
-        .on_navigation(nav_allowlist(app));
-
-    if let Some(args) = webview_browser_args() {
-        builder = builder.additional_browser_args(&args);
-    }
-    builder.build().map_err(|e| e.to_string())?;
+        .on_navigation(nav_allowlist(app))
+        .build()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -946,14 +854,11 @@ fn open_setup(app: &tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(desktop)]
     {
-        let mut setup_builder =
+        let setup_builder =
             WebviewWindowBuilder::new(app, SETUP_LABEL, WebviewUrl::App(SETUP_PAGE.into()))
                 .title("E2E Chat — Setup")
                 .inner_size(560.0, 660.0)
                 .resizable(false);
-        if let Some(args) = webview_browser_args() {
-            setup_builder = setup_builder.additional_browser_args(&args);
-        }
         match setup_builder.build()
         {
             Ok(_) => return Ok(()),
@@ -1182,12 +1087,13 @@ async fn save_config(
     if let Some(w) = app.get_webview_window(SETUP_LABEL) {
         let _ = w.close();
     }
-    // Linux: Chromium's accepted-certificate list is fixed on its command line
-    // at process start, so a changed address or re-trusted certificate only
-    // takes effect after a relaunch. Restart now with the saved config.
-    #[cfg(target_os = "linux")]
+    // Windows and Linux (CEF): Chromium's accepted-certificate list is fixed on
+    // its command line at process start, so a changed address or re-trusted
+    // certificate only takes effect after a relaunch. Restart now with the saved
+    // config.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     app.restart();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Ok(())
 }
 
@@ -1357,14 +1263,18 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 ///
 /// CEF starts before the Tauri app exists, and its command line (which decides
 /// which certificate Chromium accepts) is fixed at that point. Mirrors
-/// `config::config_path` on Linux: `$XDG_CONFIG_HOME/com.e2echat.app/config.json`.
-#[cfg(target_os = "linux")]
+/// `config::config_path`: `$XDG_CONFIG_HOME/com.e2echat.app/config.json` on
+/// Linux, `%APPDATA%/com.e2echat.app/config.json` on Windows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn saved_connection_before_app() -> (Option<String>, Option<String>) {
+    #[cfg(target_os = "linux")]
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
         });
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
     let Some(dir) = dir else {
         return (None, None);
     };
@@ -1378,7 +1288,30 @@ fn saved_connection_before_app() -> (Option<String>, Option<String>) {
     }
 }
 
-/// Chromium (CEF) runtime attributes for Linux.
+/// Chromium switches that tell CEF to use the GPU even when Chromium's own
+/// driver blocklist would cap the page to software rendering.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const CEF_GPU_ARGS: [&str; 2] = ["--ignore-gpu-blocklist", "--enable-gpu-rasterization"];
+
+/// What the app window auto-grants on CEF: camera, microphone, notifications,
+/// clipboard read and autoplay — the same list the WebView2 hooks granted on
+/// Windows before the migration. Everything else keeps Chromium's default.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn cef_permission_response(
+    kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    match kind {
+        PermissionKind::Camera
+        | PermissionKind::Microphone
+        | PermissionKind::Notifications
+        | PermissionKind::ClipboardRead
+        | PermissionKind::Autoplay => PermissionResponse::Allow,
+        _ => PermissionResponse::Default,
+    }
+}
+
+/// Chromium (CEF) runtime attributes for Windows and Linux.
 ///
 /// Chromium verifies TLS itself, so the TOFU pin has to reach it or the app
 /// window shows Chromium's certificate error instead of the server. The runtime
@@ -1391,13 +1324,18 @@ fn saved_connection_before_app() -> (Option<String>, Option<String>) {
 /// different certificate is never allowed; with no pin, nothing is allowed and
 /// the error policy cancels the request instead of showing a click-through
 /// interstitial.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn cef_runtime() -> tauri_runtime_cef::Cef {
     use tauri_runtime_cef::{Cef, CertificateErrorPolicy, RemoteDebugging};
     let mut cef = Cef::default().certificate_errors(CertificateErrorPolicy::Cancel);
-    // Same opt-in debug port as Windows (`webview_browser_args`): set
-    // E2E_BOX_DEBUG_PORT=9333 before launch to attach DevTools/CDP. Release
-    // builds otherwise refuse remote debugging and Chromium switches.
+    // Always ask Chromium for the hardware. A bare switch needs its `--` prefix;
+    // without one the runtime treats it as a positional argument.
+    for arg in CEF_GPU_ARGS {
+        cef = cef.command_line_arg(arg, None::<String>);
+    }
+    // Opt-in debug port: set E2E_BOX_DEBUG_PORT=9333 before launch to attach
+    // DevTools/CDP. Release builds otherwise refuse remote debugging and
+    // Chromium switches.
     if let Ok(raw) = std::env::var("E2E_BOX_DEBUG_PORT") {
         let port = raw.trim();
         if let Ok(port) = port.parse::<u16>() {
@@ -1419,12 +1357,12 @@ fn cef_runtime() -> tauri_runtime_cef::Cef {
                 cef = cef.command_line_arg("ignore-certificate-errors-spki-list", Some(spki));
             }
             None => eprintln!(
-                "linux chromium: the saved server's certificate did not match the pinned \
+                "chromium: the saved server's certificate did not match the pinned \
                  fingerprint (or could not be probed), so Chromium trusts no certificate"
             ),
         },
         _ => eprintln!(
-            "linux chromium: no pinned server certificate yet, so Chromium trusts no \
+            "chromium: no pinned server certificate yet, so Chromium trusts no \
              remote certificate"
         ),
     }
@@ -1433,10 +1371,10 @@ fn cef_runtime() -> tauri_runtime_cef::Cef {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Linux desktop uses Chromium (CEF); every other target keeps wry.
-    #[cfg(target_os = "linux")]
+    // Windows and Linux desktop use Chromium (CEF); mobile targets keep wry.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let builder = tauri::Builder::default().runtime(cef_runtime());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let builder = tauri::Builder::default().runtime(tauri_runtime_wry::Wry::default());
 
     // Desktop: enforce one app instance. It must be the FIRST plugin: plugins'

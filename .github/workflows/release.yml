@@ -92,9 +92,11 @@ jobs:
 
           Verify your download against `SHA256SUMS-<platform>.txt`.
 
-          **Linux note:** the Linux desktop app now runs on Chromium (CEF), so
-          calls, P2P mesh, screen share and relay work the same way as in Chrome.
-          The bundle is larger (~200 MB), and the app runs through XWayland.
+          **Desktop note:** the Windows and Linux desktop apps run on Chromium
+          (CEF), so calls, P2P mesh, screen share and relay work the same way as
+          in Chrome, and Windows no longer uses WebView2. The bundles are larger
+          (~200 MB), and the Linux app runs through XWayland. Android keeps the
+          Android System WebView, which is already Chromium.
 
           On first launch, enter your server's Tailscale address
           (e.g. `https://100.x.x.x:3443`) and click **Test connection**.

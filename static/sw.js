@@ -78,7 +78,13 @@
 // v62: `voice.js?v=68` — both ScriptProcessor playback fallbacks use the same
 // delay-proportional speed-up with linear interpolation (no dropped bits);
 // relay mic and screen audio for every member and both room types use it.
-const CACHE_NAME = 'e2e-chat-v62';
+// v63: `hardware-acceleration.js?v=1`, `captions.js?v=6` — Settings → Display
+// has one Hardware Acceleration setting; Live Captions follows it through
+// WebGPU, and the Linux CEF shell always asks Chromium for the GPU.
+// v64: `hardware-acceleration.js?v=2`, `captions.js?v=7` — separate switches
+// for rendering hardware acceleration and GPU acceleration (Live Captions),
+// off by default and refused when the browser cannot really provide them.
+const CACHE_NAME = 'e2e-chat-v64';
 const STATIC_ASSETS = [
     '/',
     '/index.html',

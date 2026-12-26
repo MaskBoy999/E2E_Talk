@@ -103,38 +103,87 @@ test.describe('1.7 on-device captions', () => {
         expect(await page.evaluate(() => (window as any).__captions.lines().length)).toBe(0);
     });
 
-    test('the GPU switch is honest about what this machine can do, and remembers what you chose', async ({ page }) => {
+    test('the hardware and GPU acceleration switches are separate, off by default, and refused when the browser cannot provide them', async ({ page }) => {
         await register(page, unique('cap_gpu'));
-        await openVoiceSettings(page);
+        await page.click('#settings-btn');
+        await expect(page.locator('#settings-modal')).toBeVisible();
+        await page.click('.settings-tab[data-tab="display-settings"]');
+        await expect(page.locator('#display-settings')).toBeVisible({ timeout: 10000 });
 
-        // The row is visible; the checkbox itself is the app's toggle style
-        // (a hidden input with a slider, like every other switch here).
-        await expect(page.locator('label.settings-toggle', { hasText: 'Use the GPU for captions' }))
+        // Separate switches: rendering hardware acceleration in Display, Live
+        // Captions GPU in Voice. Both are off by default.
+        await expect(page.locator('label.settings-toggle', { hasText: 'Use hardware acceleration for rendering' }))
             .toBeVisible({ timeout: 10000 });
+        expect(await page.locator('#captions-gpu-toggle').count()).toBe(0);
 
-        // Off by default (the CPU path is the one that always works), and the
-        // switch is only usable where WebGPU actually exists — a webview without
-        // it gets a disabled control and a sentence saying so, never a control
-        // that silently does nothing.
-        const supported = await page.evaluate(() => (window as any).__captions.gpuSupported());
-        const state = () => page.evaluate(() => {
-            const t = document.getElementById('captions-gpu-toggle') as HTMLInputElement;
-            return { checked: t.checked, disabled: t.disabled };
+        const read = (id: string) => page.evaluate((toggleId) => {
+            const t = document.getElementById(toggleId) as HTMLInputElement;
+            const statusId = toggleId.replace('-toggle', '-status');
+            return {
+                checked: t.checked,
+                status: (document.getElementById(statusId)?.textContent) || '',
+            };
+        }, id);
+        const setToggle = (id: string, on: boolean) => page.evaluate(({ toggleId, value }) => {
+            const t = document.getElementById(toggleId) as HTMLInputElement;
+            t.checked = value;
+            t.dispatchEvent(new Event('change'));
+        }, { toggleId: id, value: on });
+
+        // Default off; the status line reports what the browser answered.
+        expect((await read('hardware-acceleration-toggle')).checked).toBe(false);
+        await expect.poll(async () => (await read('hardware-acceleration-toggle')).status, { timeout: 10000 })
+            .toMatch(/hardware acceleration|GPU|software|graphics/i);
+        expect(await page.evaluate(() => localStorage.getItem('hardware_acceleration'))).not.toBe('1');
+        expect(await page.evaluate(() => (window as any).__captions.useGpu())).toBe(false);
+
+        const probes = await page.evaluate(async () => {
+            const ha = (window as any).HardwareAcceleration;
+            return { hardware: await ha.probe('hardware'), gpu: await ha.probe('gpu') };
         });
-        expect((await state()).checked).toBe(false);
-        expect((await state()).disabled).toBe(!supported);
-        const hint = (await page.locator('#captions-gpu-hint').textContent()) || '';
-        if (!supported) expect(hint).toMatch(/no WebGPU support/i);
 
-        // The choice is a stored setting, and the engine that ends up running is
-        // reported back (the worker falls back to the CPU if the GPU refuses the
-        // model, so "on" is a request, not a guarantee).
-        await page.evaluate(() => (window as any).__captions.setUseGpu(true));
-        expect(await page.evaluate(() => localStorage.getItem('captions_gpu'))).toBe('1');
-        expect(await page.evaluate(() => typeof (window as any).__captions.engine())).toBe('string');
+        // Turning rendering hardware acceleration on is refused when the browser
+        // gives the page only software rendering (and stored off, not '1').
+        await setToggle('hardware-acceleration-toggle', true);
+        await expect.poll(async () => (await read('hardware-acceleration-toggle')).status, { timeout: 10000 })
+            .toMatch(probes.hardware.available ? /Hardware acceleration is on/i : /Denied|Cannot turn on/i);
+        expect((await read('hardware-acceleration-toggle')).checked).toBe(probes.hardware.available);
+        expect(await page.evaluate(() => localStorage.getItem('hardware_acceleration')))
+            .toBe(probes.hardware.available ? '1' : '0');
+        if (!probes.hardware.available) {
+            // The canvas path follows the off state: CPU drawing.
+            expect(await page.evaluate(() =>
+                (window as any).HardwareAcceleration.canvasOptions().willReadFrequently)).toBe(true);
+        }
+
+        // The GPU switch is separate, lives with Live Captions, is off by
+        // default, and is refused when there is no real WebGPU adapter.
+        await page.click('.settings-tab[data-tab="voice-settings"]');
+        await expect(page.locator('#voice-settings')).toBeVisible({ timeout: 10000 });
+        await expect(page.locator('label.settings-toggle', { hasText: 'Run Live Captions on the GPU' }))
+            .toBeVisible({ timeout: 10000 });
+        expect((await read('gpu-acceleration-toggle')).checked).toBe(false);
+        await expect.poll(async () => (await read('gpu-acceleration-toggle')).status, { timeout: 10000 })
+            .toMatch(/GPU acceleration|WebGPU|CPU|adapter/i);
+
+        await setToggle('gpu-acceleration-toggle', true);
+        await expect.poll(async () => (await read('gpu-acceleration-toggle')).status, { timeout: 10000 })
+            .toMatch(probes.gpu.available ? /GPU acceleration is on/i : /Denied|Cannot turn on/i);
+        expect((await read('gpu-acceleration-toggle')).checked).toBe(probes.gpu.available);
+        expect(await page.evaluate(() => localStorage.getItem('gpu_acceleration')))
+            .toBe(probes.gpu.available ? '1' : '0');
+        expect(await page.evaluate(() => (window as any).__captions.useGpu())).toBe(probes.gpu.available);
+
+        // The choice survives a reload.
         await page.reload();
-        await openVoiceSettings(page);
-        expect((await state()).checked, 'the switch must survive a reload').toBe(true);
+        await page.click('#settings-btn');
+        await page.click('.settings-tab[data-tab="display-settings"]');
+        expect((await read('hardware-acceleration-toggle')).checked)
+            .toBe(probes.hardware.available && await page.evaluate(() => localStorage.getItem('hardware_acceleration') === '1'));
+        await page.click('.settings-tab[data-tab="voice-settings"]');
+        await expect(page.locator('#voice-settings')).toBeVisible({ timeout: 10000 });
+        expect((await read('gpu-acceleration-toggle')).checked)
+            .toBe(probes.gpu.available && await page.evaluate(() => localStorage.getItem('gpu_acceleration') === '1'));
     });
 
     test('captions never reach disk, the console or notifications', async ({ page }) => {

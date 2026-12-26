@@ -6120,7 +6120,7 @@ document.addEventListener('DOMContentLoaded', () => {
      * stop() releases the decoder and the copies of the frames.
      */
     function createGifRetimer(canvas) {
-        var ctx = canvas.getContext('2d');
+        var ctx = canvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
         var stopped = false, timer = null, decoder = null, frameIndex = 0, frameCount = 1;
         var player = {
             stop: function () {

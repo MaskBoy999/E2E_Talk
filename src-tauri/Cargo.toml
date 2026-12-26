@@ -1,6 +1,6 @@
 [package]
 name = "e2e-chat-app"
-version = "0.2.72"
+version = "0.2.73"
 description = "E2E Chat — native desktop shell for the encrypted chat app"
 authors = ["E2E Chat"]
 edition = "2021"
@@ -47,17 +47,12 @@ tauri-plugin-global-shortcut = "3.0.0-alpha.3"
 # the documented combo: a second launch forwards its argv to the first, so a
 # cold-start link lands in the already-running app.
 tauri-plugin-deep-link = "3.0.0-alpha.3"
-# Windows-only: the WebView2 certificate and permission hooks (src/win_webview.rs).
-# Both versions are the ones tauri/wry already build, so this adds no compilation
-# — it only makes the interfaces nameable from this crate.
+# Windows-only: WinRT toast for src/toast.rs (F3): tauri-plugin-notification has
+# NO close on desktop, so toasts it posts live in the Windows Action Center
+# database until cleared. The features are the same subset
+# tauri-winrt-notification builds, so this adds no compilation beyond naming the
+# interfaces (the same windows crate version tauri-runtime-cef uses).
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.39"
-windows-core = "0.62"
-# WinRT toast for src/toast.rs (F3): tauri-plugin-notification has NO close on
-# desktop, so toasts it posts live in the Windows Action Center database until
-# cleared. The features are the same subset tauri-winrt-notification builds, so
-# this adds no compilation beyond naming the interfaces (windows 0.61 is
-# already in the tree via wry/tauri).
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
 # Linux-only system integrations: toast replacement + expiry (src/toast.rs),
 # and Wayland push-to-talk through the XDG Desktop Portal (src/linux_ptt.rs).
@@ -68,15 +63,17 @@ notify-rust = "4"
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
-# Linux desktop runs Chromium (CEF); every other target keeps the system
-# webview (wry). A binary links one runtime; the CLI and tauri-build read this
-# manifest to learn which one.
-tauri-runtime-cef = "3.0.0-alpha.8"
 # Linux/CEF keyboard-focus workaround (tauri-apps/tauri#16251).
 raw-window-handle = { version = "0.6", features = ["std"] }
 x11rb = "0.13"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+# Windows and Linux desktop run Chromium (CEF); mobile targets keep the
+# system webview (wry). A binary links one runtime; the CLI and tauri-build
+# read this manifest to learn which one.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-runtime-cef = "3.0.0-alpha.8"
+
+[target.'cfg(not(any(target_os = "windows", target_os = "linux")))'.dependencies]
 tauri-runtime-wry = "3.0.0-alpha.7"
 
 [profile.release]

@@ -6450,7 +6450,7 @@
             _pipCanvas = canvas;
             // Expose for test verification
             try { window._pipCanvas = canvas; window._pipFramesDrawn = 0; window._pipLastError = null; } catch (_) {}
-            var ctx = canvas.getContext('2d');
+            var ctx = canvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
             // Mark active BEFORE starting the draw loop so drawFrame() runs.
             _pipActive = true;
             // Draw loop: composite the source with rotation + mirror. Uses a
@@ -11070,8 +11070,8 @@
             canvasA.width = w; canvasA.height = h;
             var canvasB = document.createElement('canvas');
             canvasB.width = w; canvasB.height = h;
-            var ctxA = canvasA.getContext('2d');
-            var ctxB = canvasB.getContext('2d');
+            var ctxA = canvasA.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
+            var ctxB = canvasB.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
             var state = { running: true, video: video, _visHandler: null, encWorker: null };
             _relayCanvases[kind] = state;
             S._relayTimers[kind] = true; // mark as active

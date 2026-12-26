@@ -147,9 +147,12 @@
     }
     function modelLabel() { return modelSetting() === 'base' ? 'Base' : 'Tiny'; }
     function includeSelf() { return setting('includeSelf', '0') === '1'; }
-    // Settings → Live Captions → "Use the GPU": off by default, because it is
-    // the CPU path that always works. It buys speed, not accuracy.
-    function useGpu() { return setting('gpu', '0') === '1'; }
+    // Settings → Voice → Live Captions → GPU acceleration
+    // (hardware-acceleration.js). Off by default; the worker still falls back
+    // to the CPU if the GPU refuses the model. It buys speed, not accuracy.
+    function useGpu() {
+        return !!(window.HardwareAcceleration && window.HardwareAcceleration.enabled('gpu'));
+    }
     function gpuSupported() {
         try { return !!(navigator.gpu && navigator.gpu.requestAdapter); } catch (_) { return false; }
     }
@@ -673,22 +676,10 @@
         var t = document.getElementById('captions-toggle');
         var selfToggle = document.getElementById('captions-self-toggle');
         var langSel = document.getElementById('captions-language');
-        var gpuToggle = document.getElementById('captions-gpu-toggle');
         var line = document.getElementById('captions-status');
         if (t) t.checked = _running;
         if (selfToggle) { selfToggle.checked = includeSelf(); selfToggle.disabled = !_running; }
         if (langSel) langSel.value = language();
-        if (gpuToggle) {
-            gpuToggle.checked = useGpu();
-            // A machine with no WebGPU gets a disabled switch and a sentence
-            // saying why, rather than a control that silently does nothing.
-            gpuToggle.disabled = !gpuSupported();
-            var gpuHint = document.getElementById('captions-gpu-hint');
-            if (gpuHint) gpuHint.textContent = gpuSupported()
-                ? (useGpu() ? 'Running on the GPU.' + (_engine === 'wasm' && _modelState === 'ready' ? ' The GPU refused this model, so it fell back to the CPU.' : '')
-                            : 'Running on the CPU.') 
-                : 'This webview has no WebGPU support, so captions run on the CPU.';
-        }
         var modelSel = document.getElementById('captions-model');
         if (modelSel) modelSel.value = modelSetting();
         if (line) line.textContent = statusText();
@@ -955,12 +946,11 @@
         },
         useGpu: useGpu,
         gpuSupported: gpuSupported,
-        setUseGpu: function (on) {
-            saveSetting('gpu', on ? '1' : '0');
+        // Settings → Voice → Live Captions → GPU acceleration changed. The
+        // backend is decided when the model is built, so a running worker is
+        // rebuilt only when captions are actually on.
+        applyHardwareAcceleration: function () {
             refreshUi();
-            // The backend is decided when the model is built, so a change needs a
-            // fresh worker. Only when captions are actually running: otherwise the
-            // next start() picks it up anyway.
             if (_running) { stopWorker(); worker(); }
         },
         engine: function () { return _engine; },
@@ -1030,13 +1020,9 @@
         var t = document.getElementById('captions-toggle');
         var selfToggle = document.getElementById('captions-self-toggle');
         var langSel = document.getElementById('captions-language');
-        var gpuToggle = document.getElementById('captions-gpu-toggle');
         var modelSel = document.getElementById('captions-model');
         var benchBtn = document.getElementById('captions-bench-btn');
 
-        if (gpuToggle) {
-            gpuToggle.addEventListener('change', function () { window.__captions.setUseGpu(this.checked); });
-        }
         if (modelSel) {
             modelSel.value = modelSetting();
             modelSel.addEventListener('change', function () { window.__captions.setModel(this.value); });

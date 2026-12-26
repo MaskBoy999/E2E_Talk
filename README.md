@@ -597,7 +597,7 @@ isn't published yet, **Actions** → *Build Desktop Box* / *Build Android APK* �
 ### Windows
 1. Download `E2E.Chat_<version>_x64-setup.exe` (NSIS) or `E2E.Chat_<version>_x64_en-US.msi`.
 2. Run it. If Windows SmartScreen warns (unsigned build): **More info → Run anyway**.
-3. Launch **E2E Chat**. WebView2 is already present on Windows 10/11.
+3. Launch **E2E Chat**. The app includes its own Chromium (CEF), so no WebView2 runtime is needed.
 
 ### Linux
 - **AppImage** — `chmod +x E2E.Chat_*.AppImage && ./E2E.Chat_*.AppImage`
@@ -605,19 +605,21 @@ isn't published yet, **Actions** → *Build Desktop Box* / *Build Android APK* �
 - **Debian/Ubuntu** — `sudo apt install ./E2E.Chat_*_amd64.deb`.
 - **Fedora/RHEL** — `sudo rpm -i E2E.Chat-*.x86_64.rpm`.
 - **Arch** — `pacman -U e2e-chat-bin-*.pkg.tar.zst`.
-**Linux build note.** The Linux desktop app runs on Chromium (CEF, through
-Tauri 3's `tauri-runtime-cef`), so WebRTC, P2P mesh with app-level E2EE, DM
-calls and screen share work the same way as in Chrome/Chromium. Windows uses
-WebView2 and Android uses the Android WebView, unchanged.
+**Desktop build note.** The Windows and Linux desktop apps run on Chromium
+(CEF, through Tauri 3's `tauri-runtime-cef`), so WebRTC, P2P mesh with app-level
+E2EE, DM calls and screen share work the same way as in Chrome/Chromium, and
+Windows no longer needs the WebView2 runtime. Android uses the Android System
+WebView, which is already Chromium, unchanged.
 
-Linux trade-offs: bundles are ~200 MB larger; the app runs through XWayland
-(no native Wayland, text is softer on non-integer scale); H.264/AAC video needs
-a Chromium build with those codecs; `requestFullscreen()` fills the webview
-but not the native window; some keyboard shortcuts are swallowed by Chromium;
-transparent windows are not supported. The server's self-signed certificate is
-accepted only when its fingerprint matches the saved pin (Chromium's SPKI
-allow-list); a changed server address or re-trusted certificate relaunches the
-app. See `LINUX_CHROMIUM_MIGRATION.md`.
+Desktop trade-offs: bundles are ~200 MB larger; the Linux app runs through
+XWayland (no native Wayland, text is softer on non-integer scale); H.264/AAC
+video needs a Chromium build with those codecs; `requestFullscreen()` fills the
+webview but not the native window; some keyboard shortcuts are swallowed by
+Chromium; transparent windows are not supported. On Windows the Chromium
+process sandbox is off. The server's self-signed certificate is accepted only
+when its fingerprint matches the saved pin (Chromium's SPKI allow-list); a
+changed server address or re-trusted certificate relaunches the app. See
+`LINUX_CHROMIUM_MIGRATION.md`.
 
 ### Android
 1. Download `E2E-Chat-v<version>-android.apk` from the release.

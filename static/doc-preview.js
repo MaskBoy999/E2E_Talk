@@ -343,7 +343,7 @@ var DocPreview = (function () {
                     canvas.width = Math.max(1, Math.round(viewport.width));
                     canvas.height = Math.max(1, Math.round(viewport.height));
                     canvas.style.cssText = 'max-width:100%;height:auto;box-shadow:0 2px 8px rgba(0,0,0,0.3);border-radius:4px;margin-bottom:8px';
-                    var ctx = canvas.getContext('2d');
+                    var ctx = canvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
                     if (!ctx) return;
                     await page.render({ canvasContext: ctx, viewport: viewport }).promise;
                     if (!slot.isConnected) return;
@@ -1963,7 +1963,7 @@ var DocPreview = (function () {
                             var viewport = page.getViewport(opts);
                             job.canvas.width = Math.max(1, Math.round(viewport.width));
                             job.canvas.height = Math.max(1, Math.round(viewport.height));
-                            var ctx = job.canvas.getContext('2d');
+                            var ctx = job.canvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
                             if (!ctx) return;
                             return page.render({ canvasContext: ctx, viewport: viewport }).promise.then(function () {
                                 try { page.cleanup(); } catch (_) {}
@@ -2102,7 +2102,7 @@ var DocPreview = (function () {
             canvas.width = viewport.width;
             canvas.height = viewport.height;
             canvas.style.cssText = 'border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,0.5)';
-            var ctx = canvas.getContext('2d');
+            var ctx = canvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
             await pdfPage.render({ canvasContext: ctx, viewport: viewport }).promise;
 
             panel.innerHTML = '';
@@ -2345,7 +2345,7 @@ var DocPreview = (function () {
         drawCanvas.style.cssText = 'position:absolute;top:0;left:0;cursor:crosshair;z-index:10;border-radius:4px;pointer-events:auto;width:' + canvas.clientWidth + 'px;height:' + canvas.clientHeight + 'px';
         wrap.appendChild(drawCanvas);
 
-        var ctx = drawCanvas.getContext('2d');
+        var ctx = drawCanvas.getContext('2d', window.HardwareAcceleration ? window.HardwareAcceleration.canvasOptions() : undefined);
         ctx.strokeStyle = '#ff0000';
         ctx.lineWidth = 3;
         ctx.lineCap = 'round';

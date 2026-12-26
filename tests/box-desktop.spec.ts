@@ -154,7 +154,7 @@ test.describe('desktop box (needs a running box with E2E_BOX_DEBUG_PORT)', () =>
                 expect(
                     r.name,
                     `the box asked for ${kind} instead of granting it (${r.name}: ${r.message}). ` +
-                        'Permission grants live in src-tauri/src/win_webview.rs.',
+                        'Permission grants live in cef_permission_response in src-tauri/src/lib.rs.',
                 ).not.toBe('PromptedAndNeverAnswered');
                 expect(r.name, `the box denied ${kind} (${r.message})`).not.toMatch(/NotAllowed|Security|Permission/i);
             }

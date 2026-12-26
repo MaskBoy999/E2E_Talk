@@ -749,6 +749,16 @@
                         <button class="theme-mode-btn" id="theme-mode-light" data-mode="light"><svg class="ui-icon" width="14" height="14"><use href="#icon-sun"/></svg> Light</button>
                     </div>
                 </div>
+                <div class="settings-group">
+                    <h4>Hardware Acceleration</h4>
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="hardware-acceleration-toggle">
+                        <span class="toggle-slider"></span>
+                        <span class="toggle-label">Use hardware acceleration for rendering</span>
+                    </label>
+                    <p class="settings-hint">Lets the browser draw the app, video and document previews with the graphics card instead of the CPU. Off by default to save GPU memory and power. A web page cannot change the browser's own switch: in a browser, turn hardware acceleration on in the browser settings and reload. The desktop app always asks Chromium for the graphics card. This switch only turns on when the browser really gives this page a hardware device; if it cannot do anything, turning it on is refused.</p>
+                    <p class="settings-hint" id="hardware-acceleration-status"></p>
+                </div>
                 <div class="settings-group u-ea646701" >
                     <h4>App Background</h4>
                     <p class="settings-hint">Put a photo, a GIF or a video behind the whole app. It is stored only on this device, so each device can have its own. Use the sliders to tune how the picture looks behind each section — they apply to an animation the same way.</p>
@@ -1294,12 +1304,12 @@
                         <span class="toggle-label u-9d3f8575" >Also caption my own voice</span>
                     </label>
                     <label class="settings-toggle u-d2c171b1" >
-                        <input type="checkbox" id="captions-gpu-toggle">
+                        <input type="checkbox" id="gpu-acceleration-toggle">
                         <span class="toggle-slider"></span>
-                        <span class="toggle-label u-9d3f8575" >Use the GPU for captions (WebGPU)</span>
+                        <span class="toggle-label u-9d3f8575" >Run Live Captions on the GPU (WebGPU)</span>
                     </label>
-                    <p class="settings-hint">Off by default (CPU). On, the speech model runs on the graphics card, which decodes a window several times faster on a machine that has one — turn it on if captions lag behind the call — and measure it instead of assuming, with the benchmark below. It changes speed, not accuracy: a wrong word came from the model itself. If the GPU cannot take it (no WebGPU in this webview, no driver, an out-of-memory card) the page falls back to the CPU and the status line says which engine is actually running. Captions carry no new exposure either way — the model is still the one bundled in the app, run on this device.</p>
-                    <p class="settings-hint" id="captions-gpu-hint"></p>
+                    <p class="settings-hint">Off by default to save GPU memory and power. On, the speech model runs on the graphics card (WebGPU), which can decode a window faster; if the card cannot take it, captions fall back to the CPU. This switch only turns on when the browser really gives this page a WebGPU device; if it cannot do anything, turning it on is refused and captions stay on the CPU. It changes speed, not accuracy. Measure it instead of assuming, with the benchmark below.</p>
+                    <p class="settings-hint" id="gpu-acceleration-status"></p>
                     <div class="u-e7a5c1dd u-f7dbba7a" >
                         <button class="btn btn-secondary" id="captions-bench-btn">Benchmark this machine</button>
                         <span class="u-2d30a691" id="captions-bench-status" ></span>
@@ -2691,7 +2701,8 @@
 <!-- The always-on "clear all app data" overlay: one button, every page, whether
      or not a connection exists. Inert in the mini call-controls window. -->
 <script src="app-overlay.js?v=9"></script>
-<script src="captions.js?v=5"></script>
+<script src="hardware-acceleration.js?v=2"></script>
+<script src="captions.js?v=7"></script>
 <!-- F15: custom UI icon packs (app-only settings tab) -->
 <script src="icon-packs.js?v=3"></script>
     <!-- Android shell: immersive system bars, Back closing the top layer, the
