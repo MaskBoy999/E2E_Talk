@@ -72,25 +72,37 @@ async function vaultUpload(
   bodySize: number = 1024, // default: tiny body, quota driven by storedSize header
 ) {
   const body = Buffer.alloc(bodySize, 0);
-  const res = await request.post(`${ALT}/api/vault/upload`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/octet-stream',
-      'x-vault-file-id': fileId,
-      'x-vault-filename': 'dGVzdA==',           // base64 "test"
-      'x-vault-filename-nonce': 'dGVzdG5vbmNl',  // dummy
-      'x-vault-mime': 'dGVzdA==',
-      'x-vault-mime-nonce': 'dGVzdG5vbmNl',
-      'x-vault-original-size': String(bodySize),
-      'x-vault-stored-size': String(storedSize),
-      'x-vault-file-key': 'dGVzdA==',
-      'x-vault-file-key-nonce': 'dGVzdG5vbmNl',
-      'x-vault-hash': 'dGVzdGhhc2g=',
-      'x-vault-compression': 'none',
+  const initRes = await request.post(`${ALT}/api/vault/upload/init`, {
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    data: {
+      file_id: fileId,
+      encrypted_filename: 'dGVzdA==',
+      filename_nonce: 'dGVzdG5vbmNl',
+      encrypted_mime: 'dGVzdA==',
+      mime_nonce: 'dGVzdG5vbmNl',
+      original_size: bodySize,
+      stored_size: storedSize,
+      enc_file_key: 'dGVzdA==',
+      file_key_nonce: 'dGVzdG5vbmNl',
+      content_hash: 'dGVzdGhhc2g=',
+      compression: 'none',
     },
-    data: body,
   });
-  return res;
+  if (!initRes.ok()) return initRes;
+  const CHUNK = 512 * 1024;
+  const numChunks = Math.ceil(bodySize / CHUNK) || 1;
+  for (let i = 0; i < numChunks; i++) {
+    const slice = body.subarray(i * CHUNK, Math.min((i + 1) * CHUNK, bodySize));
+    const chunkRes = await request.post(`${ALT}/api/vault/upload/${fileId}/chunk/${i}`, {
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' },
+      data: slice.length ? slice : Buffer.alloc(1),
+    });
+    if (!chunkRes.ok()) return chunkRes;
+  }
+  const compRes = await request.post(`${ALT}/api/vault/upload/${fileId}/complete`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return compRes;
 }
 
 async function vaultList(request: any, token: string) {

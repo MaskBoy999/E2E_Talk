@@ -48,3 +48,24 @@ if (!window.setDisplay) {
 function icon(name, size) {
     return '<svg class="ui-icon" width="' + (size || 16) + '" height="' + (size || 16) + '" aria-hidden="true"><use href="#icon-' + name + '"/></svg>';
 }
+
+// Decode images off the main thread where possible (smoother scrolling).
+(function () {
+    try {
+        var OrigImage = window.Image;
+        if (OrigImage) {
+            window.Image = function () {
+                var img = new (Function.prototype.bind.apply(OrigImage, [null].concat(Array.prototype.slice.call(arguments))))();
+                try { img.decoding = 'async'; } catch (_e) {}
+                return img;
+            };
+            window.Image.prototype = OrigImage.prototype;
+        }
+        var origCreate = document.createElement.bind(document);
+        document.createElement = function (tag) {
+            var el = origCreate(tag);
+            try { if (String(tag).toLowerCase() === 'img') el.decoding = 'async'; } catch (_e) {}
+            return el;
+        };
+    } catch (_e) {}
+})();

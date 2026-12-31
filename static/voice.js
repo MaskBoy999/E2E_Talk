@@ -2412,13 +2412,13 @@
         var canvas = document.createElement('canvas');
         var ctx = canvas.getContext('2d');
         try {
-            canvas.style.position = 'fixed';
+            canvas.classList.add('u-072a0df7');
             canvas.style.left = '-100000px';
             canvas.style.top = '-100000px';
             canvas.style.width = '1px';
             canvas.style.height = '1px';
             canvas.style.opacity = '0.01';
-            canvas.style.pointerEvents = 'none';
+            canvas.classList.add('u-8b13642d');
             if (document.body) document.body.appendChild(canvas);
         } catch (_) {}
         var pending = [];

@@ -16,6 +16,7 @@ use axum::{
 };
 use axum::extract::DefaultBodyLimit;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tower_http::compression::CompressionLayer;
 
 mod auth;
 mod config;
@@ -1096,8 +1097,6 @@ async fn body_limit_mw(
         let tuning = state.runtime_tuning.read().unwrap();
         if path.starts_with("/api/admin/import-") {
             tuning.body_limit_import_bytes
-        } else if path == "/api/vault/upload" {
-            tuning.body_limit_vault_bytes
         } else {
             tuning.body_limit_default_bytes
         }
@@ -1359,6 +1358,7 @@ fn static_not_found() -> axum::response::Response {
 
 async fn serve_static(
     uri: axum::http::Uri,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
     // F9 — hard-block parent-directory traversal BEFORE touching the filesystem.
@@ -1419,6 +1419,40 @@ async fn serve_static(
 
     match tokio::fs::read(&path).await {
         Ok(contents) => {
+            // Content-based ETag so a changed file always invalidates, even
+            // when the URL has no version query string. This is a hash of the
+            // public file bytes only — no user data, no secrets.
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&contents);
+            let hash = hasher.finalize();
+            let etag = format!("\"{}\"", hash.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+
+            // Conditional GET: if the client already has this exact file,
+            // reply 304 with no body. This keeps bytes off the wire without
+            // weakening any security check.
+            let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+            let versioned = uri.query().map(|q| q.split('&').any(|p| p.trim_start_matches('?').starts_with("v="))).unwrap_or(false);
+            let is_html = path.ends_with(".html");
+
+            let cache_control = if is_html {
+                "no-store, no-cache, must-revalidate"
+            } else if versioned {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+
+            if let Some(inm) = if_none_match {
+                if inm == etag || inm.split(',').any(|t| t.trim() == etag) {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("etag", HeaderValue::from_str(&etag).unwrap());
+                    headers.insert("cache-control", HeaderValue::from_str(cache_control).unwrap());
+                    // keep security headers via middleware; return 304
+                    return (StatusCode::NOT_MODIFIED, headers).into_response();
+                }
+            }
+
             // Every type the app actually ships has to be named here, because
             // these responses carry `X-Content-Type-Options: nosniff` — the
             // browser then refuses to sniff a wrong type. Images used to fall
@@ -1461,9 +1495,13 @@ async fn serve_static(
 
             let mut headers = HeaderMap::new();
             headers.insert("content-type", HeaderValue::from_static(mime));
-            headers.insert("cache-control", HeaderValue::from_static("no-store, no-cache, must-revalidate"));
-            headers.insert("pragma", HeaderValue::from_static("no-cache"));
-            headers.insert("expires", HeaderValue::from_static("0"));
+            headers.insert("cache-control", HeaderValue::from_str(cache_control).unwrap());
+            headers.insert("etag", HeaderValue::from_str(&etag).unwrap());
+            // Keep pragma/expires only for the no-cache case (harmless otherwise).
+            if cache_control.contains("no-store") || cache_control == "no-cache" {
+                headers.insert("pragma", HeaderValue::from_static("no-cache"));
+                headers.insert("expires", HeaderValue::from_static("0"));
+            }
             headers.insert("content-security-policy", HeaderValue::from_static(
                 CSP
             ));
@@ -1902,7 +1940,10 @@ async fn main() {
     let import_routes = Router::new()
         .route("/api/admin/import-db", post(handlers::admin_import_db))
         .route("/api/admin/import-uploads", post(handlers::admin_import_uploads));
-    let vault_routes = Router::new().route("/api/vault/upload", post(handlers::vault_upload));
+    let vault_routes = Router::new()
+        .route("/api/vault/upload/init", post(handlers::vault_upload_init))
+        .route("/api/vault/upload/{file_id}/chunk/{index}", post(handlers::vault_upload_chunk))
+        .route("/api/vault/upload/{file_id}/complete", post(handlers::vault_upload_complete));
     let app = app.merge(import_routes).merge(vault_routes);
 
     // `DefaultBodyLimit` no longer fixes the real limits: every request body is
@@ -1910,6 +1951,7 @@ async fn main() {
     // caps. The layer below only raises axum's built-in 2 MB extractor ceiling
     // to "unbounded" so the middleware is the single source of truth.
     let app = app
+        .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(usize::MAX))
         .layer(middleware::from_fn_with_state(state.clone(), body_limit_mw))
         .layer(middleware::from_fn_with_state(state.clone(), mutation_rate_limit_mw))

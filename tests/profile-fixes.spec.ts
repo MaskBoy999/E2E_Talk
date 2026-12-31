@@ -103,10 +103,7 @@ test.describe('Profile Fixes', () => {
         // The old display_name field is no longer accepted; only encrypted_profile_data is used.
         const patchRes = await page.request.patch(`${BASE}/api/profile`, {
             headers: { Authorization: `Bearer ${body1.token}`, 'Content-Type': 'application/json' },
-            data: {
-                encrypted_profile_data: 'dGVzdDp0ZXN0',
-                encrypted_profile_data_key: 'dGVzdC1rZXk=',
-            },
+            data: { encrypted_profile_data: 'dGVzdDp0ZXN0', encrypted_profile_data_key: 'dGVzdC1rZXk=' },
         });
         expect(patchRes.ok()).toBeTruthy();
 
@@ -371,7 +368,7 @@ test.describe('Profile Fixes', () => {
                 const buf = new Uint8Array(await res.arrayBuffer());
                 if (buf.length < 40) return { decrypted: false, reason: 'downloaded only ' + buf.length + ' bytes' };
                 const fileKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(args.fileKey));
-                const CHUNK_PLAINTEXT = 65536;
+                const CHUNK_PLAINTEXT = E2ECrypto.FILE_CHUNK_PLAINTEXT;
                 const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
                 const totalChunks = Math.ceil(buf.length / CHUNK_ENCRYPTED_FULL);
                 const chunks: Uint8Array[] = [];
@@ -408,31 +405,36 @@ test.describe('Profile Fixes', () => {
         await registerUser(page, username);
 
         const chunkInfo = await page.evaluate(async () => {
-            const chunksSeen: number[] = [];
+            const chunkRecords: { num: number, len: number }[] = [];
             const origFetch = window.fetch;
             (window as any).__fetchCalls = [];
             window.fetch = function (url: string | Request, init?: any) {
                 if (typeof url === 'string' && url.includes('/chunk/')) {
                     const chunkNum = parseInt(url.split('/chunk/')[1]);
-                    chunksSeen.push(chunkNum);
+                    chunkRecords.push({ num: chunkNum, len: (init?.body as Uint8Array).length });
                     (window as any).__fetchCalls.push(url);
                 }
                 return origFetch.apply(this, arguments as any);
             };
 
-            const bigSize = 200000;
+            // 600000 bytes at 512 KB plaintext per chunk = two chunks.
+            const bigSize = 600000;
             const blob = new Blob([new Uint8Array(bigSize).fill(42)], { type: 'image/png' });
             const file = new File([blob], 'big.png', { type: 'image/png' });
             await (window as any).uploadBannerImage(file);
 
             window.fetch = origFetch;
+            const sorted = chunkRecords.slice().sort((a, b) => a.num - b.num);
             return {
-                chunkCount: (window as any).__fetchCalls.length,
-                chunkNums: (window as any).__fetchCalls.map((u: string) => parseInt(u.split('/chunk/')[1]))
+                chunkCount: chunkRecords.length,
+                chunkNums: sorted.map((r) => r.num),
+                chunkLens: sorted.map((r) => r.len)
             };
         });
 
-        expect(chunkInfo.chunkCount).toBe(4);
-        expect(chunkInfo.chunkNums).toEqual([0, 1, 2, 3]);
+        expect(chunkInfo.chunkCount).toBe(2);
+        expect(chunkInfo.chunkNums).toEqual([0, 1]);
+        // Each encrypted chunk is plaintext + 16-byte tag + 24-byte nonce.
+        expect(chunkInfo.chunkLens).toEqual([512 * 1024 + 40, 600000 - 512 * 1024 + 40]);
     });
 });

@@ -1143,6 +1143,9 @@ var E2ECrypto = (() => {
     // /api/files/init returns the file id, and the caller computes the chunk
     // count from the plaintext size.
     var FILE_CHUNK_AAD_LABEL = 'E2Efilev2|';
+    // Plaintext size of one file chunk. Every upload and download path uses
+    // this one size, so the chunk count in the AAD always matches.
+    const FILE_CHUNK_PLAINTEXT = 512 * 1024;
     // The AAD of a file chunk binds, in order: the file id, the file's total
     // chunk count and the chunk index. There is exactly one form — no
     // compatibility path for ciphertext written before the binding existed
@@ -1173,9 +1176,9 @@ var E2ECrypto = (() => {
 
     // Decrypt a complete file (all chunks concatenated) with the given file key.
     // Each encrypted chunk is [24-byte nonce] + [ciphertext + 16-byte tag].
-    // Plaintext chunk = 64KB. Encrypted full chunk = 65536 + 16 + 24 = 65576 bytes.
+    // Encrypted full chunk = plaintext chunk + 16-byte tag + 24-byte nonce.
     function decryptFile(fileKey, encryptedData, fileId) {
-        const CHUNK_PLAINTEXT = 65536;
+        const CHUNK_PLAINTEXT = FILE_CHUNK_PLAINTEXT;
         const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
         if (!fileId) throw new Error('decryptFile requires the file id the chunks are bound to');
         const encBytes = encryptedData instanceof Uint8Array ? encryptedData : new Uint8Array(encryptedData);
@@ -1582,6 +1585,65 @@ var E2ECrypto = (() => {
     window.getWsDeviceId = getWsDeviceId;
     window.getDeviceName = getDeviceName;
 
+    // ---- Web Worker offload (optional) ----
+    // Offload encrypt/decrypt to a worker when available, to keep the main
+    // thread responsive during large file transfers. Falls back to sync.
+    var _cryptoWorker = null;
+    var _cryptoWorkerReady = false;
+    var _workerSeq = 0;
+    var _workerPending = {};
+    function _ensureCryptoWorker() {
+        if (_cryptoWorker) return _cryptoWorker;
+        if (typeof Worker === 'undefined') return null;
+        try {
+            _cryptoWorker = new Worker('crypto-worker.js');
+            _cryptoWorker.onmessage = function (e) {
+                var msg = e.data;
+                var cb = _workerPending[msg.id];
+                if (!cb) return;
+                delete _workerPending[msg.id];
+                if (msg.ok) cb.resolve(new Uint8Array(msg.result));
+                else cb.reject(new Error(msg.error));
+            };
+            _cryptoWorker.onerror = function (e) { console.error('crypto worker error:', e.message); _cryptoWorker = null; _cryptoWorkerReady = false; };
+            _cryptoWorkerReady = true;
+        } catch (_) { _cryptoWorker = null; }
+        return _cryptoWorker;
+    }
+    function _workerCall(op, fileKey, chunk, chunkIndex, fileId, totalChunks) {
+        var w = _ensureCryptoWorker();
+        if (!w) {
+            // Fallback to sync.
+            if (op === 'encrypt') return Promise.resolve(encryptFileChunk(fileKey, chunk, chunkIndex, fileId, totalChunks));
+            return Promise.resolve(decryptFileChunk(fileKey, chunk, chunkIndex, fileId, totalChunks));
+        }
+        return new Promise(function (resolve, reject) {
+            var id = ++_workerSeq;
+            var settled = false;
+            var timer = setTimeout(function () {
+                if (settled) return;
+                settled = true;
+                delete _workerPending[id];
+                // Worker unresponsive — fall back to sync.
+                try {
+                    if (op === 'encrypt') resolve(encryptFileChunk(fileKey, chunk, chunkIndex, fileId, totalChunks));
+                    else resolve(decryptFileChunk(fileKey, chunk, chunkIndex, fileId, totalChunks));
+                } catch (e) { reject(e); }
+            }, 100);
+            _workerPending[id] = { resolve: function (v) { if (settled) return; settled = true; clearTimeout(timer); resolve(v); }, reject: function (e) { if (settled) return; settled = true; clearTimeout(timer); reject(e); } };
+            // Post a copy of the chunk (do not transfer, so the main thread
+            // keeps its data if the worker fails or times out).
+            var chunkCopy = chunk instanceof Uint8Array ? new Uint8Array(chunk) : chunk;
+            w.postMessage({ id: id, op: op, fileKey: fileKey, chunk: chunkCopy, chunkIndex: chunkIndex, fileId: fileId, totalChunks: totalChunks });
+        });
+    }
+    function encryptFileChunkAsync(fileKey, plaintextChunk, chunkIndex, fileId, totalChunks) {
+        return _workerCall('encrypt', fileKey, plaintextChunk, chunkIndex, fileId, totalChunks);
+    }
+    function decryptFileChunkAsync(fileKey, encryptedChunk, chunkIndex, fileId, totalChunks) {
+        return _workerCall('decrypt', fileKey, encryptedChunk, chunkIndex, fileId, totalChunks);
+    }
+
     // ---- Build public API ----
     return {
         // Core primitives (Step 1)
@@ -1678,10 +1740,13 @@ var E2ECrypto = (() => {
         decryptWithAnyServerKey: decryptWithAnyServerKey,
 
         // File encryption
+        FILE_CHUNK_PLAINTEXT: FILE_CHUNK_PLAINTEXT,
         generateFileKey: generateFileKey,
         encryptFileChunk: encryptFileChunk,
         decryptFileChunk: decryptFileChunk,
         decryptFile: decryptFile,
+        encryptFileChunkAsync: encryptFileChunkAsync,
+        decryptFileChunkAsync: decryptFileChunkAsync,
 
         // File Key Storage
         encodeEncryptedFileKey: encodeEncryptedFileKey,

@@ -17,7 +17,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
     <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png">
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=39">
+    <link rel="stylesheet" href="style.css?v=43">
     <!-- Deferred module script: it must finish before DOMContentLoaded, so the
          post-quantum layer is ready before any app code wraps a key. See
          pq-preload.js for the race this closes. -->
@@ -124,7 +124,7 @@
          one is ever shown, and the still path is untouched. See the
          "Animated wallpaper" block in chat.js. -->
     <div id="app-bg">
-        <img class="u-5621dda2 u-cb458930" id="app-bg-anim-img" alt="" >
+        <img decoding="async" class="u-5621dda2 u-cb458930" id="app-bg-anim-img" alt="" >
         <video class="u-5621dda2 u-cb458930" id="app-bg-anim-video" muted loop playsinline autoplay ></video>
         <!-- Nothing in this file's own header makes a browser play a GIF at a
              rate other than the one baked into it, so a speed other than 1×
@@ -462,7 +462,7 @@
                     <!-- Server picture crop modal (inside settings) -->
                     <div class="u-56f43562 u-cb458930" id="server-picture-crop-container" >
                         <div class="profile-crop-frame" id="server-picture-crop-frame">
-                            <img id="server-picture-crop-image"  alt="Crop preview" class="u-cb458930">
+                            <img decoding="async" id="server-picture-crop-image"  alt="Crop preview" class="u-cb458930">
                             <div id="server-picture-crop-overlay" class="profile-crop-dark-overlay u-e5280047" ></div>
                         </div>
                         <p class="u-9cd6ee18" id="server-picture-crop-info" >Drag or resize the square to select the area to keep. It will be resized to 420×420.</p>
@@ -582,7 +582,7 @@
         <div class="modal-content u-87ae40b4" >
             <h3 class="u-a805525b" >Download emoji?</h3>
             <div class="u-47763ac0" >
-                <img class="u-c2d190c7" id="emoji-download-preview" alt="" >
+                <img decoding="async" class="u-c2d190c7" id="emoji-download-preview" alt="" >
             </div>
             <p class="u-87c136df" ><code id="emoji-download-name"></code></p>
             <div class="modal-actions">
@@ -1641,6 +1641,7 @@
                 </div>
             </div>
             <input class="u-7d01ca10" type="text" id="vault-search" placeholder="Search files..." >
+            <div id="vault-active-uploads" class="vault-active-uploads" style="display:none"></div>
             <div id="vault-file-list" class="vault-file-list"></div>
             <div class="modal-actions">
                 <button class="btn-cancel" id="close-vault">Close</button>
@@ -1693,6 +1694,19 @@
             </div>
             <input type="file" id="add-more-file-input"  multiple class="u-cb458930">
         </div>
+    </div>
+
+    <!-- Floating upload indicator: persists after the upload modal closes -->
+    <!-- Non-blocking global loading indicator -->
+    <div id="global-loading" class="global-loading" aria-hidden="true"><div class="global-loading-spinner"></div></div>
+
+    <div id="upload-fab" class="upload-fab" aria-live="polite">
+        <button type="button" class="upload-fab-close" id="upload-fab-close" title="Dismiss" aria-label="Dismiss uploads">&times;</button>
+        <button type="button" class="upload-fab-main" id="upload-fab-main" title="Uploads">
+            <svg class="ui-icon upload-fab-icon" width="22" height="22"><use href="#icon-upload"/></svg>
+            <span class="upload-fab-count" id="upload-fab-count">0</span>
+        </button>
+        <div class="upload-fab-panel" id="upload-fab-panel"></div>
     </div>
 
     <!-- Photo Edit Modal -->
@@ -1993,7 +2007,7 @@
             <div class="u-91a87015 u-cb458930" id="sticker-upload-step-crop" >
                 <div id="sticker-crop-container" class="sticker-crop-container">
                     <div class="sticker-crop-frame" id="sticker-crop-frame">
-                        <img class="u-3f01e7c1" id="sticker-crop-image" >
+                        <img decoding="async" class="u-3f01e7c1" id="sticker-crop-image" >
                         <div class="sticker-crop-overlay" id="sticker-crop-overlay">
                             <div class="sticker-crop-box" id="sticker-crop-box">
                                 <div class="sticker-crop-handle" id="sticker-crop-handle"></div>
@@ -2273,7 +2287,7 @@
                     <!-- Crop container for banner -->
                     <div class="profile-crop-container u-cb458930" id="profile-banner-crop-container" >
                         <div class="profile-crop-frame" id="profile-banner-crop-frame">
-                            <img id="profile-banner-crop-img"  class="u-cb458930">
+                            <img decoding="async" id="profile-banner-crop-img"  class="u-cb458930">
                             <div class="profile-crop-dark-overlay" id="profile-banner-dark-overlay">
                                 <div class="profile-crop-box" id="profile-banner-crop-box">
                                     <div class="profile-crop-handle" id="profile-banner-crop-handle"></div>
@@ -2288,7 +2302,7 @@
                     <!-- Crop container for PFP -->
                     <div class="profile-crop-container u-cb458930" id="profile-pfp-crop-container" >
                         <div class="profile-crop-frame" id="profile-pfp-crop-frame">
-                            <img id="profile-pfp-crop-img"  class="u-cb458930">
+                            <img decoding="async" id="profile-pfp-crop-img"  class="u-cb458930">
                             <div class="profile-crop-dark-overlay" id="profile-pfp-dark-overlay">
                                 <div class="profile-crop-box" id="profile-pfp-crop-box">
                                     <div class="profile-crop-handle" id="profile-pfp-crop-handle"></div>
@@ -2354,8 +2368,8 @@
 
     <script src="libsodium-sumo.js"></script>
     <script src="libsodium-wrappers.js"></script>
-    <script src="crypto.js?v=17"></script>
-    <script src="qrcode.js"></script>
+    <script src="crypto.js?v=23"></script>
+    <!-- qrcode.js loaded on demand (QR code generation) -->
     <!-- The QR scanner ships with the app (tools/fetch-qr-assets.mjs). It used to
          come from cdn.jsdelivr.net; a third-party script origin in front of an
          origin that holds decrypted messages and the session token is the one
@@ -2364,7 +2378,7 @@
          enforcing (sha384 verified on the way in).
          qrcode-generator is NOT needed: qrcode.js above already is that library
          (same API, same output) — its CDN tag was removed. -->
-    <script src="vendor/jsqr/jsQR.js"></script>
+    <!-- jsQR.js loaded on demand (QR code scanning) -->
     <!-- ===== Voice UI containers (managed by voice.js) ===== -->
 
     <!-- Voice bar (bottom-left; hidden while viewing the voice channel itself) -->
@@ -2697,7 +2711,7 @@
     <script src="thread_categories_shortcuts.js?v=15"></script>
     <script src="roles.js?v=7"></script>
     <script src="doc-preview.js?v=9"></script>
-    <script src="chat.js?v=89"></script>
+    <script src="chat.js?v=99"></script>
 <!-- The always-on "clear all app data" overlay: one button, every page, whether
      or not a connection exists. Inert in the mini call-controls window. -->
 <script src="app-overlay.js?v=9"></script>

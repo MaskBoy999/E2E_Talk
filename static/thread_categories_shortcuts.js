@@ -2671,7 +2671,7 @@
             '::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 3px; }',
             '::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }',
             '.channel-item:hover, .dm-item:hover { background: rgba(255,255,255,0.05); transform: translateX(2px); }',
-            'button, .btn { transition: all 0.15s ease !important; }',
+            'button, .btn { transition: none !important; }',
             'button:hover, .btn:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,0.3); }'
         ].join('\n'),
 
@@ -3413,9 +3413,9 @@
             html += '</textarea>';
 
             // Optional debugger button
-            html += '<div style="margin:6px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
-            html += '<button class="u-5607bbc6" id="css-debug" style="font-size:12px;padding:4px 10px">Debug CSS</button>';
-            html += '<span style="font-size:11px;opacity:.6">Logs CSS issues and DOM problems to the console</span>';
+            html += '<div class="u-c12768b3" style="display:flex">';
+            html += '<button class="u-5607bbc6 u-ab5fb27a" id="css-debug" >Debug CSS</button>';
+            html += '<span class="u-11a50812" style="opacity:.6">Logs CSS issues and DOM problems to the console</span>';
             html += '</div>';
 
             // Auto-size

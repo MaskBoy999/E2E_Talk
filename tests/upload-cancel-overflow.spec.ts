@@ -1,23 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
 
-/**
- * Two attachment bugs the release fixes, pinned here against the real page:
- *
- *  1. A long file name / mime type used to widen the whole message list and give
- *     the chat a horizontal scrollbar. `word-break: break-word` alone is not
- *     enough — the card is a flex item, so it still grew to its content width and
- *     pushed the list sideways.
- *
- *  2. Cancel on the upload dialog used to be cosmetic: it flipped a flag the
- *     chunk loop checked, so the in-flight request still completed and the file
- *     record and every chunk already written stayed on the server with nothing
- *     referencing them. Cancel must abort the transfer AND delete what reached
- *     the server.
- *
- * Both drive the page's own code (buildFileCardHtml, uploadFileToServer,
- * cancelUpload) rather than a copy of it.
- */
-
 const BASE = 'https://localhost:3443';
 
 async function registerAndSetup(page: Page) {
@@ -37,21 +19,24 @@ async function registerAndSetup(page: Page) {
         const ws = (window as any).ws;
         return ws && ws.readyState === 1;
     }, { timeout: 15000 });
+    // Wait for startup initialization (incl. enterDmView) to finish so the
+    // message list is not wiped out from under a test that injects into it.
+    await page.waitForFunction(() => {
+        const o = document.getElementById('loading-overlay');
+        return !o || o.classList.contains('fade-out');
+    }, { timeout: 15000 });
+    await page.waitForTimeout(400);
 }
 
 test.describe('attachment cards and upload cancel', () => {
     test('a long file name and mime type never widen the message list', async ({ page }) => {
-        // The card is capped at min(420px, 85vw); a phone-width viewport is where
-        // an unbreakable file name or mime type actually pushes the list sideways.
         await page.setViewportSize({ width: 380, height: 720 });
         await registerAndSetup(page);
 
-        // The real card, built by the app's own renderer, inside the real
-        // message structure (avatar + content + header).
         await page.evaluate(() => {
             const longName = 'P'.repeat(300) + '.docx';
             const longMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-            const card = buildFileCardHtml({
+            const card = (window as any).buildFileCardHtml({
                 file_id: 'test-file-id',
                 file_key: 'test-key',
                 filename: longName,
@@ -71,7 +56,6 @@ test.describe('attachment cards and upload cancel', () => {
             list.appendChild(msg);
         });
 
-        // Let layout settle.
         await page.waitForTimeout(100);
 
         const metrics = await page.evaluate(() => {
@@ -99,45 +83,61 @@ test.describe('attachment cards and upload cancel', () => {
         await registerAndSetup(page);
 
         const result = await page.evaluate(async () => {
-            // Stand up the same controller startFileUpload creates, then run the
-            // real uploader and cancel it mid-transfer. These are chat.js's own
-            // top-level `let` bindings, so they are referenced bare.
-            _uploadAbortController = new AbortController();
-            _uploadCancelled = false;
-            _uploadBatchFileIds = [];
+            const batch = {
+                id: crypto.randomUUID(),
+                controller: new AbortController(),
+                cancelled: false,
+                batchFileIds: [] as string[],
+                inFlightFileId: null as string | null,
+                filesToUpload: [] as any[],
+                dest: null,
+                totalFiles: 1,
+                currentFile: 0,
+                pct: 0,
+                status: 'Uploading',
+                active: true,
+                modal: true,
+                modalVisible: true,
+            };
+            _uploadBatches.push(batch);
+            _uploadActivities = _uploadBatches;
+            _uploadActivity = batch;
+            _uploadFabPanelOpen = true;
+            _renderUploadFab();
 
             const bytes = new Uint8Array(8 * 1024 * 1024);
             crypto.getRandomValues(bytes.subarray(0, 65536));
             const file = new File([bytes], 'cancel-me.bin', { type: 'application/octet-stream' });
 
             let outcome = 'pending';
-            const uploaded = uploadFileToServer(file).then(
+            const uploaded = (window as any).uploadFileToServer(file, undefined, batch).then(
                 () => { outcome = 'resolved'; },
                 (e: any) => { outcome = 'rejected:' + (e && (e.name || e.message)); },
             );
 
-            // Wait until the server has accepted the record (this is the moment a
-            // cosmetic cancel used to leave garbage behind).
             const deadline = Date.now() + 10000;
-            while (!_uploadInFlightFileId && outcome === 'pending' && Date.now() < deadline) {
+            while (!batch.inFlightFileId && outcome === 'pending' && Date.now() < deadline) {
                 await new Promise((r) => setTimeout(r, 20));
             }
-            const fileId = _uploadInFlightFileId;
+            const fileId = batch.inFlightFileId;
 
-            cancelUpload();
+            const cancelBtn = document.querySelector('[data-upload-batch-cancel="' + batch.id + '"]') as HTMLButtonElement | null;
+            const clicked = !!cancelBtn;
+            if (cancelBtn) cancelBtn.click();
+            else (window as any).cancelUpload(batch);
             await uploaded;
 
-            // The purge is fire-and-forget: poll until the server says it is gone.
             let gone = false;
             for (let i = 0; i < 50 && fileId; i++) {
-                const res = await authFetch('/api/files/' + encodeURIComponent(fileId) + '/download');
+                const res = await (window as any).authFetch('/api/files/' + encodeURIComponent(fileId) + '/download');
                 if (res.status === 404) { gone = true; break; }
                 await new Promise((r) => setTimeout(r, 100));
             }
 
-            return { outcome, fileId, gone };
+            return { outcome, fileId, gone, clicked };
         });
 
+        expect(result.clicked, 'the popup Cancel button must exist').toBe(true);
         expect(result.fileId, 'the upload must have reached the server before the cancel').toBeTruthy();
         expect(result.outcome, 'cancel must reject the upload instead of resolving it').toContain('rejected');
         expect(result.gone, 'the partial upload must be deleted from the server').toBe(true);

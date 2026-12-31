@@ -1,4 +1,15 @@
 ﻿    console.log('chat.js v26 loaded - proportional contrast glow');
+// Lazy-load a script on demand (returns a promise that resolves when loaded).
+window.loadScript = function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+        if (document.querySelector('script[src="' + src + '"]')) { resolve(); return; }
+        var s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = function () { reject(new Error('Failed to load ' + src)); };
+        document.head.appendChild(s);
+    });
+};
 
 // Global toast notification
 window.showToast = function showToast(msg) {
@@ -212,15 +223,35 @@ function setDmChannelId(id) {
     }
 }
 let isUploading = false;
-let _uploadAbortController = null;
-// Cancel must be real: the batch the user is uploading is only ever referenced
-// by a message once EVERY file in it finished and the message went out, so
-// cancelling has to delete whatever already reached the server. These track the
-// ids needed to do that (per-batch, plus the one currently in flight so an
-// abort mid-chunk still gets purged).
-let _uploadCancelled = false;
-let _uploadBatchFileIds = [];
-let _uploadInFlightFileId = null;
+// Floating upload indicator state (see _renderUploadFab). Tracks the active
+// chat upload batch so it stays visible after the upload modal is closed.
+let _uploadBatches = []; // active chat upload batches (each is also an "activity")
+let _uploadActivities = _uploadBatches;
+let _uploadActivity = { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: false };
+let _downloadTransfers = []; // active file downloads shown in the same panel
+function _startDownloadTransfer(name) {
+    const id = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : (String(Date.now()) + Math.random());
+    const entry = { id: id, name: name || 'File', pct: 0, status: 'Downloading...' };
+    _downloadTransfers.push(entry);
+    _uploadFabDismissed = false;
+    _renderUploadFab();
+    return entry;
+}
+function _updateDownloadTransfer(entry, pct, status) {
+    if (!entry) return;
+    entry.pct = Math.max(0, Math.min(100, pct));
+    if (status) entry.status = status;
+    _renderUploadFab();
+}
+function _finishDownloadTransfer(entry) {
+    const idx = _downloadTransfers.indexOf(entry);
+    if (idx >= 0) _downloadTransfers.splice(idx, 1);
+    _renderUploadFab();
+}
+
+let _uploadFabDismissed = false;
+let _uploadFabPanelOpen = false;
+let _uploadFabSkipClick = false;
 // The sticker/GIF/emoji uploader has its own controller for the same reason.
 let _stickerUploadAbort = null;
 
@@ -4188,8 +4219,47 @@ document.addEventListener('DOMContentLoaded', () => {
     const vaultQuotaText = document.getElementById('vault-quota-text');
     var _vaultFileMetaCache = {}; // fileId -> metadata from list endpoint
     var _vaultFilesList = []; // last loaded vault file list for search filtering
+    // In-flight vault uploads that survive closing/reopening the vault modal.
+    var _vaultActiveUploads = []; // { id, fileName, controller, progress: {status,pct} }
+
+    function _renderVaultActiveUploads() {
+        var wrap = document.getElementById('vault-active-uploads');
+        if (!wrap) return;
+        if (_vaultActiveUploads.length === 0) { setDisplay(wrap, 'none'); wrap.innerHTML = ''; return; }
+        setDisplay(wrap, 'block');
+        var html = '';
+        for (var i = 0; i < _vaultActiveUploads.length; i++) {
+            var u = _vaultActiveUploads[i];
+            html += '<div class="vault-active-upload" data-vault-upload-id="' + escapeAttr(u.id) + '">' +
+                '<span class="vault-active-name">' + escapeHtml(u.fileName) + '</span>' +
+                '<div class="vault-upload-progress" style="display:block"><div class="vault-upload-bar" style="width:' + Math.min(100, Math.round(u.progress.pct)) + '%"></div></div>' +
+                '<span class="vault-active-status">' + escapeHtml(u.progress.status) + '</span>' +
+                '<button type="button" class="vault-active-cancel" data-vault-upload-cancel="' + escapeAttr(u.id) + '">Cancel</button>' +
+                '</div>';
+        }
+        wrap.innerHTML = html;
+        // wire cancel buttons
+        var btns = wrap.querySelectorAll('[data-vault-upload-cancel]');
+        for (var b = 0; b < btns.length; b++) {
+            (function(btn){
+                btn.addEventListener('click', function(){
+                    var id = btn.getAttribute('data-vault-upload-cancel');
+                    _cancelVaultUpload(id);
+                });
+            })(btns[b]);
+        }
+    }
+    function _cancelVaultUpload(id) {
+        for (var i = 0; i < _vaultActiveUploads.length; i++) {
+            if (_vaultActiveUploads[i].id === id) {
+                try { _vaultActiveUploads[i].controller.abort(); } catch (_) {}
+                break;
+            }
+        }
+    }
     vaultBtn.addEventListener('click', () => {
         setDisplay(vaultModal, 'flex');
+        _renderVaultActiveUploads();
         loadVaultFiles();
         var si = document.getElementById('vault-search');
         if (si) setTimeout(() => si.focus(), 100);
@@ -4206,11 +4276,21 @@ document.addEventListener('DOMContentLoaded', () => {
     vaultFileInput.addEventListener('change', async (e) => {
         const files = e.target.files;
         if (!files || files.length === 0) return;
+        // Run uploads in the background so the modal stays responsive and
+        // closing/reopening it keeps showing progress + a Cancel button.
         for (let i = 0; i < files.length; i++) {
-            await vaultUploadFile(files[i]);
+            vaultUploadFile(files[i]);
         }
         vaultFileInput.value = '';
-        loadVaultFiles();
+        _renderVaultActiveUploads();
+        // Refresh the file list once uploads settle.
+        (async function(){
+            // Wait for all currently active uploads to finish.
+            while (_vaultActiveUploads.length > 0) {
+                await new Promise(r => setTimeout(r, 500));
+            }
+            loadVaultFiles();
+        })();
     });
     // --- Vault compression helpers (gzip via CompressionStream API) ---
     async function compressVaultData(data) {
@@ -4278,36 +4358,89 @@ document.addEventListener('DOMContentLoaded', () => {
     async function vaultUploadFile(file) {
         const tok = localStorage.getItem('token');
         if (!tok) return;
+        const uploadId = crypto.randomUUID();
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const entry = { id: uploadId, fileName: file.name, controller: controller, progress: { status: 'Starting...', pct: 0 } };
+        _vaultActiveUploads.push(entry);
+        const fabBatch = {
+            id: uploadId,
+            active: true,
+            vault: true,
+            dest: { type: 'vault', fileName: file.name },
+            totalFiles: 1,
+            pct: 0,
+            status: 'Starting...',
+            controller: controller,
+            batchFileIds: [],
+            modal: false,
+            cancel: function() { _cancelVaultUpload(uploadId); },
+        };
+        _uploadBatches.push(fabBatch);
+        _uploadActivities = _uploadBatches;
+        _renderUploadFab();
+        function setProgress(status, pct) {
+            entry.progress.status = status;
+            entry.progress.pct = pct;
+            fabBatch.status = status;
+            fabBatch.pct = pct;
+            _renderVaultActiveUploads();
+            _showVaultProgress(status, pct);
+            _renderUploadFab();
+        }
+        function finish() {
+            var idx = _vaultActiveUploads.indexOf(entry);
+            if (idx >= 0) _vaultActiveUploads.splice(idx, 1);
+            var fidx = _uploadBatches.indexOf(fabBatch);
+            if (fidx >= 0) _uploadBatches.splice(fidx, 1);
+            _uploadActivities = _uploadBatches;
+            _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+            _renderVaultActiveUploads();
+            _hideVaultProgress();
+            _renderUploadFab();
+        }
         try {
-            _showVaultProgress('Reading file...', 5);
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            setProgress('Reading file...', 5);
             const fileKey = E2ECrypto.generateFileKey();
             const fileKeyB64 = E2ECrypto.arrayBufferToBase64(fileKey);
             // Read file as ArrayBuffer
             const arrayBuf = await file.arrayBuffer();
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
             const plaintext = new Uint8Array(arrayBuf);
             // Compress before encrypting (gzip)
-            _showVaultProgress('Compressing...', 15);
+            setProgress('Compressing...', 15);
             await new Promise(r => setTimeout(r, 0)); // yield to render
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
             const { compressed, algorithm } = await compressVaultData(plaintext);
             // Encrypt file data chunked
-            _showVaultProgress('Encrypting...', 30);
+            setProgress('Encrypting...', 30);
             await new Promise(r => setTimeout(r, 0));
-            const CHUNK = 65536;
-            // The file id is chosen here, before encrypting, so the vault binds it
-            // and the chunk count into every chunk exactly like /api/files uploads.
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            const CHUNK = E2ECrypto.FILE_CHUNK_PLAINTEXT;
             const fileId = crypto.randomUUID();
-            const totalChunks = Math.ceil(compressed.length / CHUNK);
-            const chunks = [];
-            for (let i = 0; i < compressed.length; i += CHUNK) {
-                chunks.push(E2ECrypto.encryptFileChunk(fileKey, compressed.slice(i, i + CHUNK), chunks.length, fileId, totalChunks));
+            const totalChunks = Math.ceil(compressed.length / CHUNK) || 1;
+            const chunks = new Array(totalChunks);
+            const VAULT_CONC = 3;
+            for (let b = 0; b < totalChunks; b += VAULT_CONC) {
+                if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+                const batch = [];
+                for (let j = b; j < Math.min(b + VAULT_CONC, totalChunks); j++) {
+                    const start = j * CHUNK;
+                    const end = Math.min(start + CHUNK, compressed.length);
+                    const slice = compressed.length === 0 ? new Uint8Array(0) : compressed.slice(start, end);
+                    batch.push(E2ECrypto.encryptFileChunkAsync(fileKey, slice, j, fileId, totalChunks).then((c) => { chunks[j] = c; }));
+                }
+                await Promise.all(batch);
             }
             let totalLen = 0;
             for (const c of chunks) totalLen += c.length;
             const encryptedData = new Uint8Array(totalLen);
             let off = 0;
             for (const c of chunks) { encryptedData.set(c, off); off += c.length; }
-            _showVaultProgress('Preparing upload...', 60);
+            setProgress('Preparing upload...', 60);
             await new Promise(r => setTimeout(r, 0));
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
             // Encrypt metadata with identity key
             const idKey = E2ECrypto.getIdentityKeyPair();
             const idSymBytes = idKey ? new Uint8Array(idKey.publicKey) : null;
@@ -4325,42 +4458,85 @@ document.addEventListener('DOMContentLoaded', () => {
                 encFileKey = fkEnc.ciphertext;
                 fkNonce = fkEnc.nonce;
             }
-            _showVaultProgress('Hashing...', 70);
+            setProgress('Hashing...', 70);
             const contentHash = await E2ECrypto.sha256Hex(E2ECrypto.arrayBufferToBase64(encryptedData));
-            _showVaultProgress('Uploading to vault...', 80);
+            setProgress('Uploading to vault...', 80);
             await new Promise(r => setTimeout(r, 0));
-            // Send raw binary body + metadata in headers (no base64 overhead)
-            const resp = await fetch('/api/vault/upload', {
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            // Init chunked upload.
+            const initResp = await fetch('/api/vault/upload/init', {
                 method: 'POST',
-                headers: {
-                    'Authorization': 'Bearer ' + tok,
-                    'Content-Type': 'application/octet-stream',
-                    'x-vault-file-id': fileId,
-                    'x-vault-filename': encFileName,
-                    'x-vault-filename-nonce': fnNonce,
-                    'x-vault-mime': encMime,
-                    'x-vault-mime-nonce': mimeNonce,
-                    'x-vault-original-size': String(plaintext.length),
-                    'x-vault-stored-size': String(encryptedData.length),
-                    'x-vault-file-key': encFileKey,
-                    'x-vault-file-key-nonce': fkNonce,
-                    'x-vault-hash': contentHash,
-                    'x-vault-compression': algorithm,
-                },
-                body: encryptedData,
+                headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    file_id: fileId,
+                    encrypted_filename: encFileName,
+                    filename_nonce: fnNonce,
+                    encrypted_mime: encMime,
+                    mime_nonce: mimeNonce,
+                    original_size: plaintext.length,
+                    stored_size: encryptedData.length,
+                    enc_file_key: encFileKey,
+                    file_key_nonce: fkNonce,
+                    content_hash: contentHash,
+                    compression: algorithm,
+                }),
+                signal: signal,
             });
+            if (!initResp.ok) {
+                const err = await initResp.json().catch(() => ({}));
+                throw new Error(err.error || ('init failed: ' + initResp.status));
+            }
+            // Upload the already-encrypted chunks in parallel batches of 3.
+            let uploaded = 0;
+            const CONC = 3;
+            for (let b = 0; b < chunks.length; b += CONC) {
+                if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+                const batch = chunks.slice(b, b + CONC);
+                await Promise.all(batch.map((chunk, j) => {
+                    const idx = b + j;
+                    return fetch('/api/vault/upload/' + fileId + '/chunk/' + idx, {
+                        method: 'POST',
+                        headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/octet-stream' },
+                        body: chunk,
+                        signal: signal,
+                    }).then(async (r) => {
+                        if (!r.ok) {
+                            const e = await r.json().catch(() => ({}));
+                            throw new Error(e.error || ('chunk failed: ' + r.status));
+                        }
+                        uploaded++;
+                        setProgress('Uploading to vault...', 80 + (uploaded / chunks.length) * 15);
+                    });
+                }));
+            }
+            // Complete.
+            const compResp = await fetch('/api/vault/upload/' + fileId + '/complete', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer ' + tok },
+                signal: signal,
+            });
+            if (!compResp.ok) {
+                const err = await compResp.json().catch(() => ({}));
+                throw new Error(err.error || ('complete failed: ' + compResp.status));
+            }
+            const resp = compResp;
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
             if (!resp.ok) {
                 const err = await resp.json().catch(() => ({}));
                 alert('Upload failed: ' + (err.error || resp.status));
             } else {
-                _showVaultProgress('Done!', 100);
+                setProgress('Done!', 100);
                 await new Promise(r => setTimeout(r, 600));
             }
         } catch (err) {
-            console.error('Vault upload error:', err);
-            alert('Upload failed: ' + err.message);
+            if (err && err.name === 'AbortError') {
+                console.info('Vault upload cancelled:', file.name);
+            } else {
+                console.error('Vault upload error:', err);
+                alert('Upload failed: ' + (err && err.message ? err.message : err));
+            }
         } finally {
-            _hideVaultProgress();
+            finish();
         }
     }
     async function loadVaultFiles() {
@@ -9070,6 +9246,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var qrEl = document.getElementById('twofa-qr');
                 qrEl.innerHTML = '';
                 try {
+                    await loadScript('qrcode.js');
                     var qr = qrcode(0, 'M');
                     qr.addData(data.otpauth_url);
                     qr.make();
@@ -10206,8 +10383,11 @@ document.addEventListener('DOMContentLoaded', () => {
     
     document.getElementById('file-input').addEventListener('change', handleFileSelect);
     // Cancel closes the modal when nothing is running and really cancels the
-    // upload when something is (closeUploadModal routes to cancelUpload).
-    document.getElementById('cancel-upload').addEventListener('click', closeUploadModal);
+    // upload (aborts + deletes partial files) when a transfer is in progress.
+    document.getElementById('cancel-upload').addEventListener('click', function() {
+        if (isUploading) cancelUpload();
+        else closeUploadModal();
+    });
 
     // Upload quick action buttons
     document.getElementById('upload-btn-edit').addEventListener('click', function() {
@@ -11756,7 +11936,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     let key = fkey;
                     if (!key) { try { key = await recoverAttachmentFileKey(fid, card); } catch (_) {} }
                     if (!key) return;
-                    const blob = await downloadAndDecryptFile(fid, key, fmime, fsize);
+                    const blob = await downloadAndDecryptFile(fid, key, fmime, fsize, fname);
                     DocPreview.previewDocument(blob, fname, fmime);
                 }
                 _openDocPreview().catch(function (e) { console.warn('Doc preview failed:', e); });
@@ -11884,7 +12064,11 @@ document.addEventListener('DOMContentLoaded', () => {
         var modal = document.getElementById(modalId);
         if (!modal) return;
         modal.addEventListener('click', function (e) {
-            if (e.target === modal) setDisplay(modal, 'none');
+            if (e.target !== modal) return;
+            // The upload dialog must go through closeUploadModal: a backdrop
+            // close mid-upload hides the dialog but keeps the transfer running.
+            if (modalId === 'upload-modal') closeUploadModal();
+            else setDisplay(modal, 'none');
         });
     }
     // Apply to all relevant modals
@@ -12273,6 +12457,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function openQrScanner(inputEl) {
         _qrScannerInputEl = inputEl;
+        loadScript('vendor/jsqr/jsQR.js').catch(function () {});
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { alert('Camera not supported.'); return; }
         var modal = document.getElementById('qr-scanner-modal');
         var video = document.getElementById('qr-scanner-video');
@@ -18388,6 +18573,19 @@ function markChannelRead(channelId) {
 }
 
 async function selectChannel(channelId, channelName, element) {
+    // Skip a full reload when the user clicks the conversation that is already
+    // open and its messages are already rendered — reloading rebuilds the
+    // whole message list and blocks the UI.
+    if (currentChannelId === channelId) {
+        var _list = document.getElementById('message-list');
+        if (_list && _list.querySelector('.message')) {
+            document.querySelectorAll('.channel-item').forEach(el => el.classList.remove('active'));
+            if (element) element.classList.add('active');
+            markChannelRead(channelId);
+            clearUnreadChannelMentions(channelId);
+            return;
+        }
+    }
     markChannelRead(channelId);
 
     currentChannelId = channelId;
@@ -18506,7 +18704,21 @@ function updateJumpToBottomButton(list) {
     }
 }
 
+var _globalLoadingCount = 0;
+function showGlobalLoading() {
+    _globalLoadingCount++;
+    var el = document.getElementById('global-loading');
+    if (el) el.style.display = 'block';
+}
+function hideGlobalLoading() {
+    _globalLoadingCount = Math.max(0, _globalLoadingCount - 1);
+    if (_globalLoadingCount > 0) return;
+    var el = document.getElementById('global-loading');
+    if (el) el.style.display = 'none';
+}
+
 async function loadMessages(channelId, aroundMessageId, skipBottomScroll) {
+    showGlobalLoading();
     // Clean up old blob URLs when switching channels
     revokeBlobUrls();
     const list = document.getElementById('message-list');
@@ -18574,11 +18786,18 @@ async function loadMessages(channelId, aroundMessageId, skipBottomScroll) {
         // wrongly adds .grouped, which hides the sender header (CSS: display:none),
         // so the first message's pfp + display name never appear.
         lastMessageInfo = { senderId: null, channelId: null, time: 0 };
+        // Decrypt and render messages in parallel instead of serially awaiting
+        // each one — the per-message awaits (content/profile decryption) no
+        // longer block each other, so a conversation loads without freezing UI.
+        // Sync setup (grouping, dedupe) still runs in message order because it
+        // happens before the first await inside appendMessage.
+        var _msgPromises = [];
         for (const msg of messages) {
             // Stop rendering if the user switched channels mid-loop
             if (currentChannelId !== channelId) return;
-            await appendMessage(msg);
+            _msgPromises.push(appendMessage(msg).catch(function (e) { console.warn('Failed to render message:', msg && msg.id, e); }));
         }
+        await Promise.all(_msgPromises);
         // Update all message avatars with current profile pictures from cache
         // (messages use msg.sender_profile_pic which may be stale after PFP update)
         var _loadedSenders = {};
@@ -18620,6 +18839,8 @@ async function loadMessages(channelId, aroundMessageId, skipBottomScroll) {
     } catch (err) {
         console.error('Failed to load messages:', err);
         list.innerHTML = '<div class="welcome u-3cbcede7" >Failed to load messages</div>';
+    } finally {
+        hideGlobalLoading();
     }
 }
 
@@ -22042,6 +22263,19 @@ function dmPqBadgeHtml(otherUserId) {
 }
 
 async function selectDmChannel(dmChannelId, otherUserId, otherUsername, element) {
+    // Skip a full reload when the DM that is already open is clicked again
+    // and its messages are already rendered.
+    if (currentDmChannelId === dmChannelId) {
+        var _dmList = document.getElementById('message-list');
+        if (_dmList && _dmList.querySelector('.message')) {
+            document.querySelectorAll('.dm-item').forEach(el => el.classList.remove('active'));
+            if (element) element.classList.add('active');
+            delete unreadDms[dmChannelId];
+            updateDmStripBadge();
+            updateMentionsBadge();
+            return;
+        }
+    }
     currentDmChannelId = dmChannelId;
     // Save last active DM channel so it can be restored after page refresh
     try { localStorage.setItem('last_dm_channel_id', dmChannelId); } catch (_) {}
@@ -22300,6 +22534,7 @@ function updateDmWaitingBanner() {
 }
 
 async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
+    showGlobalLoading();
     // Clean up old blob URLs when switching DM channels
     revokeBlobUrls();
     // Re-sync DM-call waiting state from the conversation list so the
@@ -22439,11 +22674,15 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
         // its sender header). Reset here, after all the awaits above, so a
         // live WS append racing the load can't get its grouping state wiped.
         lastDmMessageInfo = { senderId: null, dmChannelId: null, time: 0 };
+        // Decrypt and render DM messages in parallel instead of serially
+        // awaiting each one, so loading a conversation does not block the UI.
+        var _dmMsgPromises = [];
         for (const msg of messages) {
             // Stop rendering if the user switched DMs mid-loop
             if (currentDmChannelId !== dmChannelId) return;
-            await appendDmMessage(msg, kp, otherPublicKey);
+            _dmMsgPromises.push(appendDmMessage(msg, kp, otherPublicKey).catch(function (e) { console.warn('Failed to render DM message:', msg && msg.id, e); }));
         }
+        await Promise.all(_dmMsgPromises);
 
         // Update all message avatars with current profile pictures from cache
         // (messages use msg.sender_profile_pic which may be stale after PFP update)
@@ -22465,6 +22704,8 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
     } catch (err) {
         console.error('Failed to load DM messages:', err);
         list.innerHTML = '<div class="welcome u-3cbcede7" >Failed to load messages</div>';
+    } finally {
+        hideGlobalLoading();
     }
 }
 
@@ -24211,6 +24452,7 @@ async function loadMyFriendCode() {
                     const friendQrCanvas = document.getElementById('friend-qr-canvas');
                     friendQrCanvas.innerHTML = '';
                     try {
+                        await loadScript('qrcode.js');
                         const qr = qrcode(0, 'M');
                         qr.addData(el.dataset.value);
                         qr.make();
@@ -27083,6 +27325,7 @@ function setupModalDragAndDrop() {
 }
 
 function handleFileSelect(e) {
+    if (isUploading) { e.target.value = ''; return; }
     const files = Array.from(e.target.files);
     if (files.length === 0) return;
     const oversized = files.find(f => f.size > getMaxFileSizeBytes());
@@ -27280,11 +27523,23 @@ function renderUploadPreview() {
 }
 
 function closeUploadModal() {
-    // Closing mid-upload IS cancelling it — the X, the backdrop and the Cancel
-    // button all land here, and every one of them has to stop the transfer and
-    // throw away what it already sent.
-    if (isUploading) { cancelUpload(); return; }
+    // Closing the upload dialog is NOT cancelling. If a transfer is running it
+    // keeps going in the background and the floating indicator shows it; the
+    // explicit Cancel button (or the indicator's Cancel) stops it for real.
+    if (isUploading) {
+        var _mb = null;
+        for (var _i = 0; _i < _uploadBatches.length; _i++) { if (_uploadBatches[_i].modal) { _mb = _uploadBatches[_i]; break; } }
+        if (_mb) _mb.modalVisible = false;
+        isUploading = false;
+        _hideUploadModalOnly();
+        return;
+    }
     _closeUploadModalNow();
+}
+
+function _hideUploadModalOnly() {
+    const modal = document.getElementById('upload-modal');
+    if (modal) setDisplay(modal, 'none');
 }
 
 function _closeUploadModalNow() {
@@ -27302,8 +27557,9 @@ function _closeUploadModalNow() {
     setDisplay(modal, 'none');
     selectedFiles = [];
     currentFileIndex = 0;
-    if (_uploadAbortController) { _uploadAbortController.abort(); _uploadAbortController = null; }
     isUploading = false;
+    _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+    _renderUploadFab();
     _resetUploadEditState();
     const addMoreInput = document.getElementById('add-more-file-input');
     if (addMoreInput) addMoreInput.value = '';
@@ -27312,6 +27568,277 @@ function _closeUploadModalNow() {
     const qa = document.getElementById('upload-quick-actions');
     if (qa) setDisplay(qa, 'none');
 }
+
+// ===== Floating Upload Indicator =====
+// Snapshots where the current upload is going so the indicator can show it
+// after the upload modal is closed (server: server + channel + pfp, DM:
+// partner display name with the same color/glow as the mention list + pfp).
+function _captureUploadDestination() {
+    if (viewMode === 'dms') {
+        var other = currentDmOtherUser;
+        var uid = other ? other.id : null;
+        var c = (uid && userDisplayNameCache[uid]) ? userDisplayNameCache[uid] : {};
+        return {
+            type: 'dm',
+            userId: uid,
+            displayName: c.display_name || (other && (other.display_name || other.username)) || 'Direct message',
+            color: c.username_color || null,
+            borderColor: c.username_border_color || null,
+            pfpFileId: c.profile_picture_file_id || (other && other.profile_picture_file_id) || null,
+        };
+    }
+    var srv = null;
+    try { srv = (servers || []).find(function(s) { return s.id === currentServerId; }) || null; } catch (_) { srv = null; }
+    var activeCh = document.querySelector('.channel-item.active[data-id]');
+    var chName = activeCh ? (activeCh.dataset.name || '') : '';
+    if (!chName) {
+        var hdr = document.getElementById('channel-name');
+        chName = hdr ? (hdr.textContent || '').replace(/^#\s*/, '') : '';
+    }
+    return {
+        type: 'server',
+        serverId: currentServerId,
+        serverName: srv ? (srv.name || '') : '',
+        serverPfpFileId: srv ? srv.server_picture_file_id : null,
+        channelId: currentChannelId,
+        channelName: chName,
+    };
+}
+
+function _uploadFabDestHtml(dest) {
+    dest = dest || {};
+    var avatarHtml = '';
+    var nameHtml = '';
+    var subHtml = '';
+    if (dest.type === 'vault') {
+        var vinitial = (dest.fileName || 'V').charAt(0).toUpperCase();
+        avatarHtml = '<span class="upload-fab-avatar upload-fab-avatar-initial">' + escapeHtml(vinitial) + '</span>';
+        nameHtml = '<span class="upload-fab-name">Vault</span>';
+        subHtml = '<span class="upload-fab-sub">' + escapeHtml(dest.fileName || '') + '</span>';
+    } else if (dest.type === 'dm') {
+        var picUrl = dest.pfpFileId ? getProfilePicUrl(dest.pfpFileId, dest.userId) : null;
+        var initial = (dest.displayName || '?').charAt(0).toUpperCase();
+        avatarHtml = picUrl
+            ? '<img class="upload-fab-avatar" src="' + escapeAttr(picUrl) + '" alt="">'
+            : '<span class="upload-fab-avatar upload-fab-avatar-initial">' + escapeHtml(initial) + '</span>';
+        var col = sanitizeCssColor(dest.color);
+        var nameStyle = col ? ' style="color:' + escapeAttr(col) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(col, dest.borderColor || null)) + '"' : '';
+        nameHtml = '<span class="upload-fab-name"' + nameStyle + '>' + escapeHtml(dest.displayName || 'Direct message') + '</span>';
+        subHtml = '<span class="upload-fab-sub">Direct message</span>';
+    } else {
+        var spic = dest.serverPfpFileId ? getServerPictureUrl(dest.serverPfpFileId, dest.serverId) : null;
+        var sinitial = (dest.serverName || '?').charAt(0).toUpperCase();
+        avatarHtml = spic
+            ? '<img class="upload-fab-avatar" src="' + escapeAttr(spic) + '" alt="">'
+            : '<span class="upload-fab-avatar upload-fab-avatar-initial">' + escapeHtml(sinitial) + '</span>';
+        nameHtml = '<span class="upload-fab-name">' + escapeHtml(dest.serverName || 'Server') + '</span>';
+        subHtml = '<span class="upload-fab-sub">#' + escapeHtml(dest.channelName || '') + '</span>';
+    }
+    return { avatarHtml: avatarHtml, nameHtml: nameHtml, subHtml: subHtml };
+}
+
+function _renderUploadFab() {
+    var fab = document.getElementById('upload-fab');
+    if (!fab) return;
+    var activeBatches = (_uploadBatches || []).filter(function(b) { return b && b.active; });
+    var activeDownloads = (_downloadTransfers || []).slice();
+    if (activeBatches.length === 0 && _uploadActivity && _uploadActivity.active) {
+        activeBatches = [_uploadActivity];
+    }
+    if ((activeBatches.length === 0 && activeDownloads.length === 0) || _uploadFabDismissed) {
+        setDisplay(fab, 'none');
+        _uploadFabPanelOpen = false;
+        _uploadActivity = { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+        return;
+    }
+    if (activeBatches.length) {
+        _uploadActivity = activeBatches[0];
+        _uploadActivity.active = true;
+        _uploadActivity.dismissed = _uploadFabDismissed;
+    }
+    setDisplay(fab, 'block');
+    var totalFiles = activeDownloads.length;
+    for (var i = 0; i < activeBatches.length; i++) totalFiles += (activeBatches[i].totalFiles || 0);
+    var countEl = document.getElementById('upload-fab-count');
+    if (countEl) countEl.textContent = String(totalFiles);
+    var mainBtn = document.getElementById('upload-fab-main');
+    var closeBtn = document.getElementById('upload-fab-close');
+    if (mainBtn) mainBtn.title = totalFiles + ' active transfer(s)';
+    var panel = document.getElementById('upload-fab-panel');
+    if (!panel) return;
+    setDisplay(panel, _uploadFabPanelOpen ? 'block' : 'none');
+    if (fab) {
+        fab.classList.toggle('upload-fab-open', _uploadFabPanelOpen);
+        if (_uploadFabPanelOpen) {
+            fab.style.left = '';
+            fab.style.top = '';
+            fab.style.right = '';
+            fab.style.bottom = '';
+            fab.style.width = '';
+            fab.style.height = '';
+        }
+    }
+    if (mainBtn) mainBtn.style.display = _uploadFabPanelOpen ? 'none' : 'flex';
+    if (closeBtn) closeBtn.style.display = _uploadFabPanelOpen ? 'none' : '';
+    if (countEl) countEl.style.display = _uploadFabPanelOpen ? 'none' : '';
+    if (!_uploadFabPanelOpen) return;
+    var sections = [];
+    sections.push('<div class="upload-fab-panel-header"><span>Uploads</span><button type="button" class="upload-fab-panel-close" data-upload-fab-panel-close>&times;</button></div>');
+    if (activeDownloads.length > 0 && activeBatches.length > 0) {
+        sections.push('<div class="upload-fab-section-title">Uploading</div>');
+    }
+    for (var bi = 0; bi < activeBatches.length; bi++) {
+        var b = activeBatches[bi];
+        var dest = b.dest || {};
+        var dh = _uploadFabDestHtml(dest);
+        var pct = Math.max(0, Math.min(100, Math.round(b.pct || 0)));
+        var bid = b.id || ('batch-' + bi);
+        b.id = bid;
+        sections.push(
+            '<div class="upload-fab-batch" data-upload-batch-id="' + escapeAttr(bid) + '">' +
+                '<div class="upload-fab-row" data-upload-fab-row="' + escapeAttr(dest.type || '') + '">' +
+                    dh.avatarHtml +
+                    '<span class="upload-fab-info">' + dh.nameHtml + dh.subHtml +
+                        '<span class="upload-fab-status">' + escapeHtml(b.status || (pct + '%')) + '</span>' +
+                    '</span>' +
+                '</div>' +
+                '<div class="upload-fab-bar-wrap"><div class="upload-fab-bar" style="width:' + pct + '%"></div></div>' +
+                '<div class="upload-fab-foot">' +
+                    '<span class="upload-fab-files">' + escapeHtml(String(b.totalFiles || 0)) + ' file(s)</span>' +
+                    '<button type="button" class="upload-fab-cancel" data-upload-batch-cancel="' + escapeAttr(bid) + '">Cancel</button>' +
+                '</div>' +
+            '</div>'
+        );
+    }
+    if (activeDownloads.length > 0) {
+        sections.push('<div class="upload-fab-section-title">Downloading</div>');
+        for (var di = 0; di < activeDownloads.length; di++) {
+            var d = activeDownloads[di];
+            var dpct = Math.max(0, Math.min(100, Math.round(d.pct || 0)));
+            sections.push(
+                '<div class="upload-fab-batch upload-fab-download" data-download-id="' + escapeAttr(d.id || ('download-' + di)) + '">' +
+                    '<div class="upload-fab-row" data-upload-fab-row="download">' +
+                        '<span class="upload-fab-avatar upload-fab-avatar-initial">&#8595;</span>' +
+                        '<span class="upload-fab-info">' +
+                            '<span class="upload-fab-name">' + escapeHtml(d.name || 'File') + '</span>' +
+                            '<span class="upload-fab-sub">Downloading</span>' +
+                            '<span class="upload-fab-status">' + escapeHtml(d.status || (dpct + '%')) + '</span>' +
+                        '</span>' +
+                    '</div>' +
+                    '<div class="upload-fab-bar-wrap"><div class="upload-fab-bar" style="width:' + dpct + '%"></div></div>' +
+                '</div>'
+            );
+        }
+    }
+    panel.innerHTML = sections.join('');
+    var panelCloseBtns = panel.querySelectorAll('[data-upload-fab-panel-close]');
+    for (var pc = 0; pc < panelCloseBtns.length; pc++) {
+        panelCloseBtns[pc].addEventListener('click', function(e) {
+            e.stopPropagation();
+            _uploadFabPanelOpen = false;
+            _renderUploadFab();
+        });
+    }
+    var cancelBtns = panel.querySelectorAll('[data-upload-batch-cancel]');
+    for (var c = 0; c < cancelBtns.length; c++) {
+        (function(btn) {
+            btn.addEventListener('click', function(e) {
+                e.stopPropagation();
+                var id = btn.getAttribute('data-upload-batch-cancel');
+                var target = null;
+                for (var j = 0; j < _uploadBatches.length; j++) {
+                    if (_uploadBatches[j].id === id) { target = _uploadBatches[j]; break; }
+                }
+                if (target && typeof target.cancel === 'function') target.cancel();
+                else cancelUpload(target || id);
+            });
+        })(cancelBtns[c]);
+    }
+}
+
+function _initUploadFab() {
+    var fab = document.getElementById('upload-fab');
+    if (!fab) return;
+    var closeBtn = document.getElementById('upload-fab-close');
+    if (closeBtn) closeBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        _uploadFabDismissed = true;
+        if (_uploadActivity) _uploadActivity.dismissed = true;
+        for (var _db = 0; _db < _uploadBatches.length; _db++) _uploadBatches[_db].dismissed = true;
+        _renderUploadFab();
+    });
+    var mainBtn = document.getElementById('upload-fab-main');
+    if (mainBtn) mainBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (_uploadFabSkipClick) { _uploadFabSkipClick = false; return; }
+        _uploadFabPanelOpen = !_uploadFabPanelOpen;
+        _renderUploadFab();
+    });
+    // Drag to move the indicator anywhere on screen. Move/up listeners live on
+    // window so the drag keeps tracking after the pointer leaves the circle,
+    // and no pointer capture is used so simple clicks still hit the buttons.
+    var drag = null;
+    function _onFabMove(e) {
+        if (!drag || (drag.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
+        var dx = e.clientX - drag.x;
+        var dy = e.clientY - drag.y;
+        if (!drag.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+        drag.moved = true;
+        var maxLeft = Math.max(0, window.innerWidth - fab.offsetWidth);
+        var maxTop = Math.max(0, window.innerHeight - fab.offsetHeight);
+        var left = Math.min(maxLeft, Math.max(0, drag.left + dx));
+        var top = Math.min(maxTop, Math.max(0, drag.top + dy));
+        // Use transform (GPU) instead of top/left to avoid layout lag.
+        fab.style.transform = 'translate3d(' + (left - drag.left) + 'px,' + (top - drag.top) + 'px,0)';
+        fab.classList.add('u-1a03796f');
+        fab.classList.add('u-2c82370c');
+    }
+    function _onFabUp() {
+        if (!drag) return;
+        var moved = drag.moved;
+        var startLeft = drag.left;
+        var startTop = drag.top;
+        // Commit the transform to left/top so position persists.
+        if (moved) {
+            var m = (fab.style.transform || '').match(/translate3d\(([^,]+)px,\s*([^,]+)px/);
+            if (m) {
+                fab.style.left = (startLeft + parseFloat(m[1])) + 'px';
+                fab.style.top = (startTop + parseFloat(m[2])) + 'px';
+            }
+            fab.style.transform = 'none';
+        }
+        drag = null;
+        window.removeEventListener('pointermove', _onFabMove);
+        window.removeEventListener('pointerup', _onFabUp);
+        window.removeEventListener('pointercancel', _onFabUp);
+        if (moved) {
+            _uploadFabSkipClick = true;
+            setTimeout(function() { _uploadFabSkipClick = false; }, 60);
+        }
+    }
+    if (mainBtn) mainBtn.addEventListener('pointerdown', function(e) {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.target.closest && e.target.closest('.upload-fab-close, .upload-fab-cancel')) return;
+        var rect = fab.getBoundingClientRect();
+        // Switch to left/top positioning so transform offsets work.
+        fab.style.left = rect.left + 'px';
+        fab.style.top = rect.top + 'px';
+        fab.style.right = 'auto';
+        fab.style.bottom = 'auto';
+        fab.style.transform = 'none';
+        drag = { x: e.clientX, y: e.clientY, left: rect.left, top: rect.top, moved: false, pointerId: e.pointerId };
+        window.addEventListener('pointermove', _onFabMove);
+        window.addEventListener('pointerup', _onFabUp);
+        window.addEventListener('pointercancel', _onFabUp);
+    });
+    document.addEventListener('click', function(e) {
+        if (!_uploadFabPanelOpen) return;
+        if (fab && fab.contains(e.target)) return;
+        _uploadFabPanelOpen = false;
+        _renderUploadFab();
+    });
+}
+_initUploadFab();
 
 // ===== Upload Quick Actions (Edit / Mirror / Rotate) =====
 const _uploadEdits = {};
@@ -29327,7 +29854,8 @@ async function checkUploadMagic(file) {
     return null;
 }
 
-async function uploadFileToServer(file) {
+async function uploadFileToServer(file, onChunkProgress, ctx) {
+    if (!ctx) throw new Error('Upload batch is required');
     // G5: refuse to encrypt a file whose declared type contradicts its content.
     var magicErr = await checkUploadMagic(file);
     if (magicErr) {
@@ -29337,7 +29865,7 @@ async function uploadFileToServer(file) {
     // One signal for the whole batch: an aborted request rejects immediately, so
     // Cancel stops the transfer instead of only flipping a flag the next loop
     // iteration would have noticed.
-    var signal = _uploadAbortController ? _uploadAbortController.signal : undefined;
+    var signal = ctx.controller ? ctx.controller.signal : undefined;
     var file_id = null;
 
     const fileKey = E2ECrypto.generateFileKey();
@@ -29363,17 +29891,18 @@ async function uploadFileToServer(file) {
             throw new Error(err.error || 'Failed to initialize upload');
         }
         file_id = (await initRes.json()).file_id;
-        _uploadInFlightFileId = file_id;
+        ctx.inFlightFileId = file_id;
 
-        const CHUNK_SIZE = 64 * 1024;
+        const CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
         const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+        const UPLOAD_CONCURRENCY = 3;
 
-        for (let i = 0; i < totalChunks; i++) {
-            if (_uploadCancelled) throw new Error('Upload cancelled');
+        async function uploadFileChunk(i) {
+            if (ctx.cancelled) throw new Error('Upload cancelled');
             const start = i * CHUNK_SIZE;
             const end = Math.min(start + CHUNK_SIZE, file.size);
             const chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
-            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, file_id, totalChunks);
+            const encryptedChunk = await E2ECrypto.encryptFileChunkAsync(fileKey, chunkData, i, file_id, totalChunks);
             const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
@@ -29381,6 +29910,15 @@ async function uploadFileToServer(file) {
                 signal: signal
             });
             if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
+            if (typeof onChunkProgress === 'function') onChunkProgress(i, totalChunks);
+        }
+
+        for (let i = 0; i < totalChunks; i += UPLOAD_CONCURRENCY) {
+            const batch = [];
+            for (let j = i; j < Math.min(i + UPLOAD_CONCURRENCY, totalChunks); j++) {
+                batch.push(uploadFileChunk(j));
+            }
+            await Promise.all(batch);
         }
 
         const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST', signal: signal });
@@ -29398,7 +29936,7 @@ async function uploadFileToServer(file) {
         if (file_id) _purgeUploadFiles([file_id]);
         throw err;
     } finally {
-        if (_uploadInFlightFileId === file_id) _uploadInFlightFileId = null;
+        if (ctx.inFlightFileId === file_id) ctx.inFlightFileId = null;
     }
 }
 
@@ -29410,9 +29948,31 @@ async function startFileUpload() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
     isUploading = true;
-    _uploadCancelled = false;
-    _uploadBatchFileIds = [];
-    _uploadAbortController = new AbortController();
+    _uploadFabDismissed = false;
+    // Snapshot the selection + destination so the transfer keeps its own list
+    // even if the dialog is closed and the user picks other files later.
+    const batch = {
+        id: (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : (String(Date.now()) + Math.random()),
+        controller: new AbortController(),
+        cancelled: false,
+        batchFileIds: [],
+        inFlightFileId: null,
+        filesToUpload: selectedFiles.slice(),
+        dest: _captureUploadDestination(),
+        totalFiles: selectedFiles.length,
+        currentFile: 0,
+        pct: 0,
+        status: 'Preparing...',
+        active: true,
+        modal: true,
+        modalVisible: true,
+    };
+    _uploadBatches.push(batch);
+    _uploadActivities = _uploadBatches;
+    _uploadActivity = batch;
+    const filesToUpload = batch.filesToUpload;
+    _uploadFabPanelOpen = false;
+    _renderUploadFab();
     const confirmBtn = document.getElementById('confirm-upload');
     const progressContainer = document.getElementById('upload-progress-container');
     const progressFill = document.getElementById('upload-progress-fill');
@@ -29426,22 +29986,32 @@ async function startFileUpload() {
     const addMoreBtn = document.getElementById('add-more-files');
     if (addMoreBtn) setDisplay(addMoreBtn, 'none');
 
-    const totalFiles = selectedFiles.length;
+    const totalFiles = filesToUpload.length;
     let uploadedFiles = 0;
     const filePayloads = [];
 
     try {
-        for (var fi = 0; fi < selectedFiles.length; fi++) {
-            if (!isUploading) throw new Error('Upload cancelled');
-            var file = selectedFiles[fi];
+        for (var fi = 0; fi < filesToUpload.length; fi++) {
+            if (batch.cancelled) throw new Error('Upload cancelled');
+            var file = filesToUpload[fi];
+            batch.currentFile = uploadedFiles + 1;
+            batch.status = 'File ' + (uploadedFiles + 1) + '/' + totalFiles + ': ' + file.name;
+            _renderUploadFab();
             progressText.textContent = 'File ' + (uploadedFiles + 1) + '/' + totalFiles + ': ' + file.name;
             progressFill.style.width = Math.round(((uploadedFiles) / totalFiles) * 100) + '%';
             var transformedFile = await _applyUploadTransformsToFile(file, fi);
-            const payload = await uploadFileToServer(transformedFile);
+            const payload = await uploadFileToServer(transformedFile, function (chunkIndex, totalChunks) {
+                var pct = ((uploadedFiles + (chunkIndex + 1) / totalChunks) / totalFiles) * 100;
+                progressFill.style.width = Math.round(pct) + '%';
+                progressText.textContent = 'File ' + (uploadedFiles + 1) + '/' + totalFiles + ': ' + file.name + ' (' + (chunkIndex + 1) + '/' + totalChunks + ')';
+                batch.pct = pct;
+                batch.status = 'File ' + (uploadedFiles + 1) + '/' + totalFiles + ': ' + file.name;
+                _renderUploadFab();
+            }, batch);
             // Remember it: if the user cancels later in this batch, every file
             // that already finished has to be deleted too, because no message
             // references any of them yet.
-            if (payload && payload.file_id) _uploadBatchFileIds.push(payload.file_id);
+            if (payload && payload.file_id) batch.batchFileIds.push(payload.file_id);
             filePayloads.push(payload);
             uploadedFiles++;
             progressFill.style.width = Math.round((uploadedFiles / totalFiles) * 100) + '%';
@@ -29535,20 +30105,39 @@ async function startFileUpload() {
         // The message now owns these files; they are no longer cancellable. The
         // flag must be cleared BEFORE closeUploadModal, which treats a close
         // while uploading as a cancel.
-        _uploadBatchFileIds = [];
+        batch.batchFileIds = [];
+        batch.active = false;
+        var _bidx = _uploadBatches.indexOf(batch);
+        if (_bidx >= 0) _uploadBatches.splice(_bidx, 1);
+        _uploadActivities = _uploadBatches;
         isUploading = false;
+        _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+        _renderUploadFab();
         closeUploadModal();
     } catch (err) {
-        if (_uploadCancelled || (err && err.name === 'AbortError') || !isUploading) {
+        if (batch.cancelled || (err && err.name === 'AbortError')) {
             // Cancelled by the user: the in-flight file was purged by
             // uploadFileToServer, the finished ones are purged here, and the
             // modal is already gone — so no error banner.
-            _purgeUploadFiles(_uploadBatchFileIds);
-            _uploadBatchFileIds = [];
+            _purgeUploadFiles(batch.batchFileIds);
+            batch.batchFileIds = [];
+            batch.active = false;
+            var _cidx = _uploadBatches.indexOf(batch);
+            if (_cidx >= 0) _uploadBatches.splice(_cidx, 1);
+            _uploadActivities = _uploadBatches;
             isUploading = false;
+            _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+            _renderUploadFab();
             return;
         }
         console.error('File upload failed:', err);
+        batch.active = false;
+        var _eidx = _uploadBatches.indexOf(batch);
+        if (_eidx >= 0) _uploadBatches.splice(_eidx, 1);
+        _uploadActivities = _uploadBatches;
+        isUploading = false;
+        _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+        _renderUploadFab();
         errorEl.textContent = err.message || 'Upload failed';
         setDisplay(errorEl, 'block');
         confirmBtn.disabled = false;
@@ -29561,19 +30150,39 @@ async function startFileUpload() {
  * file that already reached the server (in-flight and finished), then close the
  * modal. Nothing was sent to a channel or DM, so nothing should remain.
  */
-function cancelUpload() {
-    _uploadCancelled = true;
-    isUploading = false;   // stops the batch loop at its next check
-    const batch = _uploadBatchFileIds.slice();
-    _uploadBatchFileIds = [];
-    // The in-flight file is not in `batch` until it finishes, so it is purged by
-    // uploadFileToServer's own catch (which runs because of this abort).
-    if (_uploadAbortController) {
-        try { _uploadAbortController.abort(); } catch (_) {}
-        _uploadAbortController = null;
+function cancelUpload(target) {
+    // Resolve the batch to cancel: explicit batch/id, or the last active batch.
+    var batchObj = null;
+    if (target && typeof target === 'object' && target.controller) batchObj = target;
+    else if (typeof target === 'string') {
+        for (var i = 0; i < _uploadBatches.length; i++) {
+            if (_uploadBatches[i].id === target) { batchObj = _uploadBatches[i]; break; }
+        }
     }
-    _purgeUploadFiles(batch);
-    _closeUploadModalNow();
+    if (!batchObj && _uploadBatches.length) batchObj = _uploadBatches[_uploadBatches.length - 1];
+
+    if (batchObj) {
+        batchObj.cancelled = true;
+        batchObj.active = false;
+        var ids = (batchObj.batchFileIds || []).slice();
+        batchObj.batchFileIds = [];
+        _purgeUploadFiles(ids);
+        try { if (batchObj.controller) batchObj.controller.abort(); } catch (_) {}
+        var idx = _uploadBatches.indexOf(batchObj);
+        if (idx >= 0) _uploadBatches.splice(idx, 1);
+        _uploadActivities = _uploadBatches;
+        // Only tear down the modal when this batch owned it.
+        if (batchObj.modal) {
+            isUploading = false;
+            _closeUploadModalNow();
+        } else {
+            _uploadActivity = _uploadBatches.length ? _uploadBatches[_uploadBatches.length - 1] : { active: false, dest: null, totalFiles: 0, currentFile: 0, pct: 0, status: '', dismissed: _uploadFabDismissed };
+            _renderUploadFab();
+        }
+    } else {
+        isUploading = false;
+        _closeUploadModalNow();
+    }
     if (typeof showToast === 'function') showToast('Upload cancelled');
 }
 
@@ -29680,7 +30289,7 @@ function warmDragOut(card) {
         // Same key-recovery fallback the download button uses.
         if (!key) { try { key = await recoverAttachmentFileKey(info.id, card); } catch (_) {} }
         if (!key) return null;
-        var blob = await downloadAndDecryptFile(info.id, key, info.mime, info.size);
+        var blob = await downloadAndDecryptFile(info.id, key, info.mime, info.size, info.name);
         if (!blob) return null;
         _dragOutCache[info.id] = { url: URL.createObjectURL(blob), name: info.name, mime: info.mime };
         return _dragOutCache[info.id];
@@ -29964,12 +30573,12 @@ async function loadMediaPreview(container, fileData) {
         if (!fileKey) throw new Error('File key unavailable');
         let blob;
         try {
-            blob = await downloadAndDecryptFile(fileData.file_id, fileKey, fileData.mime_type, fileData.file_size);
+            blob = await downloadAndDecryptFile(fileData.file_id, fileKey, fileData.mime_type, fileData.file_size, fileData.filename);
         } catch (e) {
             // Stale/mismatched key: re-derive from the message content and retry once.
             const recovered = await recoverAttachmentFileKey(fileData.file_id, container);
             if (!recovered || recovered === fileKey) throw e;
-            blob = await downloadAndDecryptFile(fileData.file_id, recovered, fileData.mime_type, fileData.file_size);
+            blob = await downloadAndDecryptFile(fileData.file_id, recovered, fileData.mime_type, fileData.file_size, fileData.filename);
         }
         // Stale-container guard: if the message was removed (channel/DM switch)
         // or the preview was converted to a "Load preview" button (streamer-mode
@@ -30141,41 +30750,48 @@ async function loadMediaPreview(container, fileData) {
     }
 }
 
-async function downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize) {
+async function downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize, displayName) {
     const fileKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(fileKeyB64));
+    const entry = _startDownloadTransfer(displayName || 'File');
 
-    const res = await authFetch('/api/files/' + fileId + '/download');
-    if (!res.ok) throw new Error('Failed to download file');
+    try {
+        const res = await authFetch('/api/files/' + fileId + '/download');
+        if (!res.ok) throw new Error('Failed to download file');
 
-    const data = new Uint8Array(await res.arrayBuffer());
-    if (data.length === 0) throw new Error('Empty file data');
+        _updateDownloadTransfer(entry, 50, 'Decrypting...');
+        const data = new Uint8Array(await res.arrayBuffer());
+        if (data.length === 0) throw new Error('Empty file data');
 
-    // Each chunk: [24-byte nonce] + [ciphertext] + [16-byte Poly1305 tag]
-    // Plaintext chunk = 64KB. Encrypted = 64KB + 16 tag. With nonce prefix = 64KB + 40.
-    const CHUNK_PLAINTEXT = 65536;
-    const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
-    const totalChunks = fileSize ? Math.ceil(fileSize / CHUNK_PLAINTEXT) : Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
+        // Each chunk: [24-byte nonce] + [ciphertext] + [16-byte Poly1305 tag]
+        // Encrypted chunk = plaintext chunk + 16-byte tag, with 24-byte nonce prefix.
+        const CHUNK_PLAINTEXT = E2ECrypto.FILE_CHUNK_PLAINTEXT;
+        const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
+        const totalChunks = fileSize ? Math.ceil(fileSize / CHUNK_PLAINTEXT) : Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
-    // The whole encrypted body is already in `data` before any decryption: one
-    // request, then decrypt. Decrypting straight into one output buffer (instead
-    // of an array holding every chunk AND a second concatenated copy) keeps peak
-    // memory near "ciphertext + one plaintext" rather than double the plaintext —
-    // which is what a weak device feels on a large image or GIF.
-    const result = new Uint8Array(data.length);
-    let offset = 0;
-    for (let i = 0; i < totalChunks; i++) {
-        const start = i * CHUNK_ENCRYPTED_FULL;
-        const chunkData = (i < totalChunks - 1)
-            ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
-            : data.subarray(start);
-        if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
-        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
-        result.set(decrypted, offset);
-        offset += decrypted.length;
+        // The whole encrypted body is already in `data` before any decryption: one
+        // request, then decrypt. Decrypting straight into one output buffer (instead
+        // of an array holding every chunk AND a second concatenated copy) keeps peak
+        // memory near "ciphertext + one plaintext" rather than double the plaintext —
+        // which is what a weak device feels on a large image or GIF.
+        const result = new Uint8Array(data.length);
+        let offset = 0;
+        for (let i = 0; i < totalChunks; i++) {
+            const start = i * CHUNK_ENCRYPTED_FULL;
+            const chunkData = (i < totalChunks - 1)
+                ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
+                : data.subarray(start);
+            if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
+            const decrypted = await E2ECrypto.decryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
+            result.set(decrypted, offset);
+            offset += decrypted.length;
+            _updateDownloadTransfer(entry, 50 + Math.round(((i + 1) / totalChunks) * 50), 'Decrypting...');
+        }
+
+        const normalizedMime = mimeType && mimeType.startsWith('audio/') ? normalizeAudioMimeType(mimeType) : (mimeType || 'application/octet-stream');
+        return new Blob([result.subarray(0, offset)], { type: normalizedMime });
+    } finally {
+        _finishDownloadTransfer(entry);
     }
-
-    const normalizedMime = mimeType && mimeType.startsWith('audio/') ? normalizeAudioMimeType(mimeType) : (mimeType || 'application/octet-stream');
-    return new Blob([result.subarray(0, offset)], { type: normalizedMime });
 }
 
 // Same multi-chunk decryption as downloadAndDecryptFile, but accepts Uint8Array key directly
@@ -30186,8 +30802,8 @@ async function downloadAndDecryptStickerData(fileId, fileKey, mimeType) {
     const data = new Uint8Array(await res.arrayBuffer());
     if (data.length === 0) throw new Error('Empty file data');
 
-    const CHUNK_PLAINTEXT = 65536;
-    const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
+    const CHUNK_PLAINTEXT = E2ECrypto.FILE_CHUNK_PLAINTEXT;
+    const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
     const totalChunks = Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
     // One output buffer, as in `downloadAndDecryptFile` (see the note there).
@@ -30199,7 +30815,7 @@ async function downloadAndDecryptStickerData(fileId, fileKey, mimeType) {
             ? data.subarray(start, start + CHUNK_ENCRYPTED_FULL)
             : data.subarray(start);
         if (chunkData.length < 40) throw new Error('Encrypted chunk too short');
-        const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
+        const decrypted = await E2ECrypto.decryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
         result.set(decrypted, offset);
         offset += decrypted.length;
     }
@@ -30209,7 +30825,7 @@ async function downloadAndDecryptStickerData(fileId, fileKey, mimeType) {
 
 async function downloadFileById(fileId, fileKeyB64, filename, mimeType, fileSize) {
     try {
-        const blob = await downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize);
+        const blob = await downloadAndDecryptFile(fileId, fileKeyB64, mimeType, fileSize, filename);
         // Inside the shell an <a download> on a blob: URL is a silent no-op, so
         // this goes through triggerBlobDownload, which reaches the native save
         // bridge when there is one and falls back to a plain download otherwise.
@@ -30305,7 +30921,7 @@ async function downloadAllGalleryFiles(gallery, btn) {
             if (!key) { try { key = await recoverAttachmentFileKey(fid, card); } catch (_) {} }
             if (!key) { console.warn('Download all: skipped one attachment (no key)'); continue; }
             try {
-                const blob = await downloadAndDecryptFile(fid, key, fmime, fsize);
+                const blob = await downloadAndDecryptFile(fid, key, fmime, fsize, fname);
                 files.push({ name: uniqueZipEntryName(used, fname), blob: blob });
             } catch (err) {
                 console.warn('Download all: skipped one attachment:', (err && err.message) || err);
@@ -30619,7 +31235,7 @@ async function copyAttachmentToClipboard(card) {
         var key = card.getAttribute('data-file-key') || '';
         if (!key) { try { key = await recoverAttachmentFileKey(fileId, card); } catch (_) {} }
         if (!key) throw new Error('file key unavailable');
-        var blob = await downloadAndDecryptFile(fileId, key, mime, size);
+        var blob = await downloadAndDecryptFile(fileId, key, mime, size, filename);
         await copyBlobToClipboard(blob, (mime.indexOf('image/') === 0 ? 'Image "' + filename + '"' : 'File "' + filename + '"'), filename, mime);
     } catch (err) {
         console.warn('Copy attachment failed:', err);
@@ -32600,20 +33216,33 @@ async function sendStickerMessage(sticker) {
             if (!initRes.ok) { console.error('sendStickerMessage: init failed', await initRes.text()); hideStickerProgress(); setStickerSendingCooldown(false); return; }
             const { file_id: newFileId } = await initRes.json();
 
-            const CHUNK_SIZE = 64 * 1024;
+            const CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
             const totalChunks = Math.ceil(decrypted.length / CHUNK_SIZE);
-            for (let i = 0; i < totalChunks; i++) {
+            const STICKER_CONCURRENCY = 3;
+            async function uploadStickerChunk1(i) {
                 const start = i * CHUNK_SIZE;
                 const end = Math.min(start + CHUNK_SIZE, decrypted.length);
                 const chunkData = decrypted.slice(start, end);
-                const encryptedChunk = E2ECrypto.encryptFileChunk(freshKey, chunkData, i, newFileId, totalChunks);
+                const encryptedChunk = await E2ECrypto.encryptFileChunkAsync(freshKey, chunkData, i, newFileId, totalChunks);
                 const chunkRes = await authFetch('/api/files/' + newFileId + '/chunk/' + i, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
                     body: encryptedChunk
                 });
-                if (!chunkRes.ok) { console.error('sendStickerMessage: chunk ' + i + ' failed', await chunkRes.text()); hideStickerProgress(); setStickerSendingCooldown(false); return; }
+                if (!chunkRes.ok) { throw new Error('chunk ' + i + ' failed: ' + await chunkRes.text()); }
                 showStickerProgress('Uploading...', 20 + Math.round(70 * (i + 1) / totalChunks));
+            }
+            try {
+                for (let i = 0; i < totalChunks; i += STICKER_CONCURRENCY) {
+                    const batch = [];
+                    for (let j = i; j < Math.min(i + STICKER_CONCURRENCY, totalChunks); j++) batch.push(uploadStickerChunk1(j));
+                    await Promise.all(batch);
+                }
+            } catch (e) {
+                console.error('sendStickerMessage: chunk failed', e);
+                hideStickerProgress();
+                setStickerSendingCooldown(false);
+                return;
             }
 
             showStickerProgress('Finalizing...', 95);
@@ -33192,16 +33821,17 @@ async function processAndUploadSticker() {
         const { file_id } = await initRes.json();
         stickerFileId = file_id;
 
-        // Read blob and upload in 64KB encrypted chunks
+        // Read blob and upload in encrypted chunks
         const fileData = new Uint8Array(await blob.arrayBuffer());
-        const CHUNK_SIZE = 64 * 1024;
+        const CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
         const totalChunks = Math.ceil(fileData.length / CHUNK_SIZE);
+        const STICKER_CONCURRENCY = 3;
 
-        for (let i = 0; i < totalChunks; i++) {
+        async function uploadStickerChunk2(i) {
             const start = i * CHUNK_SIZE;
             const end = Math.min(start + CHUNK_SIZE, fileData.length);
             const chunkData = fileData.slice(start, end);
-            const encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, file_id, totalChunks);
+            const encryptedChunk = await E2ECrypto.encryptFileChunkAsync(fileKey, chunkData, i, file_id, totalChunks);
             if (progressText) progressText.textContent = 'Uploading... (' + (i + 1) + '/' + totalChunks + ')';
             if (progressFill) progressFill.style.width = (15 + Math.round(75 * (i + 1) / totalChunks)) + '%';
             const chunkRes = await authFetch('/api/files/' + file_id + '/chunk/' + i, {
@@ -33211,6 +33841,12 @@ async function processAndUploadSticker() {
                 signal: stickerSignal
             });
             if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
+        }
+
+        for (let i = 0; i < totalChunks; i += STICKER_CONCURRENCY) {
+            const batch = [];
+            for (let j = i; j < Math.min(i + STICKER_CONCURRENCY, totalChunks); j++) batch.push(uploadStickerChunk2(j));
+            await Promise.all(batch);
         }
 
         const completeRes = await authFetch('/api/files/' + file_id + '/complete', { method: 'POST', signal: stickerSignal });
@@ -33532,8 +34168,8 @@ async function executeDmForward(targetUserId, targetUsername, dmChannelId) {
 // Fetch profile image from server and cache it as a blob URL
 // Decrypt profile pic data using same pattern as downloadAndDecryptStickerData
 async function decryptProfilePicData(fileKey, data, fileId) {
-    const CHUNK_PLAINTEXT = 65536;
-    const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24; // 65576
+    const CHUNK_PLAINTEXT = E2ECrypto.FILE_CHUNK_PLAINTEXT;
+    const CHUNK_ENCRYPTED_FULL = CHUNK_PLAINTEXT + 16 + 24;
     const totalChunks = Math.ceil(data.length / CHUNK_ENCRYPTED_FULL);
 
     // One output buffer, decrypted in place as each chunk arrives, so an avatar
@@ -33550,7 +34186,7 @@ async function decryptProfilePicData(fileKey, data, fileId) {
             return null;
         }
         try {
-            const decrypted = E2ECrypto.decryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
+            const decrypted = await E2ECrypto.decryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
             result.set(decrypted, offset);
             offset += decrypted.length;
         } catch (e) {
@@ -34770,30 +35406,32 @@ async function processAndUploadProfilePic() {
         if (!fileId) throw new Error('No file ID received');
         
         // Upload encrypted chunks
-        var CHUNK_SIZE = 64 * 1024;
+        var CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
         var totalChunks = Math.ceil(blob.size / CHUNK_SIZE);
         var arrayBuffer = await blob.arrayBuffer();
         var bytes = new Uint8Array(arrayBuffer);
         
-        for (var i = 0; i < totalChunks; i++) {
+        var STICKER_CONCURRENCY = 3;
+        async function uploadStickerChunkV1(i) {
             var start = i * CHUNK_SIZE;
             var end = Math.min(start + CHUNK_SIZE, bytes.length);
             var chunkData = bytes.slice(start, end);
-            
-            // Encrypt chunk
-            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
-            
+            var encryptedChunk = await E2ECrypto.encryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
             var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
                 body: encryptedChunk
             });
             if (!chunkRes.ok) throw new Error('Chunk ' + (i + 1) + ' upload failed');
-            
             if (progressFill) {
                 var pct = 15 + ((i + 1) / totalChunks) * 70;
                 progressFill.style.width = Math.min(pct, 85) + '%';
             }
+        }
+        for (var i = 0; i < totalChunks; i += STICKER_CONCURRENCY) {
+            var batch = [];
+            for (var j = i; j < Math.min(i + STICKER_CONCURRENCY, totalChunks); j++) batch.push(uploadStickerChunkV1(j));
+            await Promise.all(batch);
         }
         
         if (progressText) progressText.textContent = 'Finalizing...';
@@ -34918,16 +35556,17 @@ async function processAndUploadServerPicture() {
         var fileId = initData.file_id;
         if (!fileId) throw new Error('No file ID received');
         
-        var CHUNK_SIZE = 64 * 1024;
+        var CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
         var totalChunks = Math.ceil(blob.size / CHUNK_SIZE);
         var arrayBuffer = await blob.arrayBuffer();
         var bytes = new Uint8Array(arrayBuffer);
         
-        for (var i = 0; i < totalChunks; i++) {
+        var STICKER_CONCURRENCY = 3;
+        async function uploadStickerChunkV2(i) {
             var start = i * CHUNK_SIZE;
             var end = Math.min(start + CHUNK_SIZE, bytes.length);
             var chunkData = bytes.slice(start, end);
-            var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
+            var encryptedChunk = await E2ECrypto.encryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
             var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/octet-stream' },
@@ -34938,6 +35577,11 @@ async function processAndUploadServerPicture() {
                 var pct = 15 + ((i + 1) / totalChunks) * 70;
                 progressFill.style.width = Math.min(pct, 85) + '%';
             }
+        }
+        for (var i = 0; i < totalChunks; i += STICKER_CONCURRENCY) {
+            var batch = [];
+            for (var j = i; j < Math.min(i + STICKER_CONCURRENCY, totalChunks); j++) batch.push(uploadStickerChunkV2(j));
+            await Promise.all(batch);
         }
         
         if (progressText) progressText.textContent = 'Finalizing...';
@@ -37245,20 +37889,27 @@ async function uploadBannerImage(file) {
     var initData = await initRes.json();
     var fileId = initData.file_id;
 
-    var CHUNK_SIZE = 64 * 1024;
+    var CHUNK_SIZE = E2ECrypto.FILE_CHUNK_PLAINTEXT;
     var totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    var BANNER_CONCURRENCY = 3;
 
-    for (var i = 0; i < totalChunks; i++) {
+    async function uploadBannerChunk(i) {
         var start = i * CHUNK_SIZE;
         var end = Math.min(start + CHUNK_SIZE, file.size);
         var chunkData = new Uint8Array(await file.slice(start, end).arrayBuffer());
-        var encryptedChunk = E2ECrypto.encryptFileChunk(fileKey, chunkData, i, fileId, totalChunks);
+        var encryptedChunk = await E2ECrypto.encryptFileChunkAsync(fileKey, chunkData, i, fileId, totalChunks);
         var chunkRes = await authFetch('/api/files/' + fileId + '/chunk/' + i, {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
             body: encryptedChunk
         });
         if (!chunkRes.ok) throw new Error('Failed to upload chunk ' + (i + 1));
+    }
+
+    for (var i = 0; i < totalChunks; i += BANNER_CONCURRENCY) {
+        var batch = [];
+        for (var j = i; j < Math.min(i + BANNER_CONCURRENCY, totalChunks); j++) batch.push(uploadBannerChunk(j));
+        await Promise.all(batch);
     }
 
     var completeRes = await authFetch('/api/files/' + fileId + '/complete', { method: 'POST' });

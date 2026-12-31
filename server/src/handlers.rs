@@ -7998,6 +7998,9 @@ pub async fn init_file_upload(
     }
 }
 
+// Plaintext size of one file chunk. Must match FILE_CHUNK_PLAINTEXT in static/crypto.js.
+const FILE_CHUNK_PLAINTEXT_BYTES: i64 = 512 * 1024;
+
 pub async fn upload_file_chunk(
     Path((file_id, index)): Path<(String, usize)>,
     headers: HeaderMap,
@@ -8037,8 +8040,8 @@ pub async fn upload_file_chunk(
     }
 
     // H1: a single chunk must stay small (the client splits plaintext into
-    // 64 KB chunks, so an encrypted chunk is ≤ 65624 bytes; the default bound
-    // is 1 MiB — admin-tunable, since a future client may use bigger chunks).
+    // 512 KB chunks, so an encrypted chunk is ≤ 524328 bytes; the default bound
+    // is 1 MiB — admin-tunable).
     let chunk_max = state.runtime_tuning.read().unwrap().upload_chunk_max_bytes as usize;
     if chunk_max > 0 && body.len() > chunk_max {
         return (
@@ -8060,7 +8063,7 @@ pub async fn upload_file_chunk(
     };
     let delta: i64 = body.len() as i64 - old_size;
     let orig: i64 = file_info.original_size.max(0);
-    let total_chunks = orig / 65536 + if orig % 65536 == 0 { 0 } else { 1 };
+    let total_chunks = (orig + FILE_CHUNK_PLAINTEXT_BYTES - 1) / FILE_CHUNK_PLAINTEXT_BYTES;
     let allowed = orig + 64 * total_chunks;
     match state.db.charge_file_chunk(&file_id, delta, allowed) {
         Ok(true) => {}
@@ -8138,7 +8141,7 @@ pub async fn complete_file_upload(
     // incremental meter (the write-time check only sees the running total).
     let chunk_bytes = state.db.get_file_chunk_bytes(&file_id).unwrap_or(0);
     let orig: i64 = file_info.original_size.max(0);
-    let total_chunks = orig / 65536 + if orig % 65536 == 0 { 0 } else { 1 };
+    let total_chunks = (orig + FILE_CHUNK_PLAINTEXT_BYTES - 1) / FILE_CHUNK_PLAINTEXT_BYTES;
     let allowed = orig + 64 * total_chunks;
     if chunk_bytes < orig || chunk_bytes > allowed {
         return (
@@ -11069,10 +11072,24 @@ fn extract_tag_text(html: &str, tag: &str) -> Option<String> {
 }
 
 // --- F3-15: Encrypted File Vault ---
-/// POST /api/vault/upload — store a file in the user's encrypted vault.
-/// The file data is already encrypted + compressed client-side; the server
-/// stores the opaque blob. Max vault size is enforced.
-pub async fn vault_upload(
+/// Vault chunked upload: init (metadata JSON), then chunks, then complete.
+/// Vault chunked upload init. Metadata is sent as JSON; chunks follow.
+#[derive(Deserialize)]
+pub struct VaultUploadInitRequest {
+    pub file_id: String,
+    pub encrypted_filename: String,
+    pub filename_nonce: String,
+    pub encrypted_mime: String,
+    pub mime_nonce: String,
+    pub original_size: i64,
+    pub stored_size: i64,
+    pub enc_file_key: String,
+    pub file_key_nonce: String,
+    pub content_hash: String,
+    pub compression: String,
+}
+
+pub async fn vault_upload_init(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     body: axum::body::Bytes,
@@ -11082,55 +11099,139 @@ pub async fn vault_upload(
         Err(e) => return e.into_response(),
     };
 
-    // Metadata comes from headers; encrypted blob is the raw body (no base64)
-    let file_id = headers.get("x-vault-file-id")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let encrypted_filename = headers.get("x-vault-filename")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let filename_nonce = headers.get("x-vault-filename-nonce")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let encrypted_mime = headers.get("x-vault-mime")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let mime_nonce = headers.get("x-vault-mime-nonce")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let original_size: i64 = headers.get("x-vault-original-size")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok()).unwrap_or(0);
-    let stored_size: i64 = headers.get("x-vault-stored-size")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok()).unwrap_or(body.len() as i64);
-    let enc_file_key = headers.get("x-vault-file-key")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let file_key_nonce = headers.get("x-vault-file-key-nonce")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let content_hash = headers.get("x-vault-hash")
-        .and_then(|v| v.to_str().ok()).unwrap_or("");
-    let compression = headers.get("x-vault-compression")
-        .and_then(|v| v.to_str().ok()).unwrap_or("none");
+    let req: VaultUploadInitRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
 
-    if file_id.is_empty() || body.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "x-vault-file-id header and body required"}))).into_response();
+    if req.file_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "file_id required"}))).into_response();
     }
 
-    // Check vault size quota
-    let tuning = state.runtime_tuning.read().unwrap();
-    let max_bytes = tuning.file_storage_quota_bytes;
-    drop(tuning);
-    
+    // Quota check (guard is a temporary so it is not held across the await).
+    let max_bytes = state.runtime_tuning.read().unwrap().file_storage_quota_bytes;
     let current_size = state.db.vault_total_size(&user_id).unwrap_or(0);
-    if max_bytes > 0 && (current_size + stored_size) > max_bytes {
+    if max_bytes > 0 && (current_size + req.stored_size) > max_bytes {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "Vault size limit reached"}))).into_response();
     }
 
+    // Prepare all data before any await.
+    let pending_dir = format!("{}/vault-pending/{}/{}", state.config.upload_dir, user_id, req.file_id);
+    let meta_str = serde_json::json!({
+        "encrypted_filename": req.encrypted_filename,
+        "filename_nonce": req.filename_nonce,
+        "encrypted_mime": req.encrypted_mime,
+        "mime_nonce": req.mime_nonce,
+        "original_size": req.original_size,
+        "stored_size": req.stored_size,
+        "enc_file_key": req.enc_file_key,
+        "file_key_nonce": req.file_key_nonce,
+        "content_hash": req.content_hash,
+        "compression": req.compression,
+    }).to_string();
+    let meta_path = format!("{}/meta.json", pending_dir);
+    let file_id = req.file_id.clone();
+    drop(req);
+
+    if let Err(e) = tokio::fs::create_dir_all(&pending_dir).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+    let _ = std::fs::write(&meta_path, &meta_str);
+
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "file_id": file_id}))).into_response()
+}
+
+pub async fn vault_upload_chunk(
+    Path((file_id, index)): Path<(String, usize)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+
+    let pending_dir = format!("{}/vault-pending/{}/{}", state.config.upload_dir, user_id, file_id);
+    if !std::path::Path::new(&pending_dir).exists() {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Upload not initialized"}))).into_response();
+    }
+
+    let chunk_path = format!("{}/{}.enc", pending_dir, index);
+    if let Err(e) = tokio::fs::write(&chunk_path, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
+pub async fn vault_upload_complete(
+    Path(file_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+
+    let pending_dir = format!("{}/vault-pending/{}/{}", state.config.upload_dir, user_id, file_id);
+    let meta_path = format!("{}/meta.json", pending_dir);
+    let meta_str = match tokio::fs::read_to_string(&meta_path).await {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Upload not initialized"}))).into_response(),
+    };
+    let meta: serde_json::Value = match serde_json::from_str(&meta_str) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
+
+    // Assemble chunks in index order.
+    let mut entries: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&pending_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".enc") {
+                if let Some(idx) = name.trim_end_matches(".enc").parse::<usize>().ok() {
+                    entries.push((idx, entry.path()));
+                }
+            }
+        }
+    }
+    entries.sort_by_key(|e| e.0);
+    if entries.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "No chunks uploaded"}))).into_response();
+    }
+    let mut assembled: Vec<u8> = Vec::new();
+    for (_, p) in &entries {
+        match tokio::fs::read(p).await {
+            Ok(b) => assembled.extend_from_slice(&b),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        }
+    }
+
+    let encrypted_filename = meta["encrypted_filename"].as_str().unwrap_or("").to_string();
+    let filename_nonce = meta["filename_nonce"].as_str().unwrap_or("").to_string();
+    let encrypted_mime = meta["encrypted_mime"].as_str().unwrap_or("").to_string();
+    let mime_nonce = meta["mime_nonce"].as_str().unwrap_or("").to_string();
+    let original_size = meta["original_size"].as_i64().unwrap_or(0);
+    let stored_size = meta["stored_size"].as_i64().unwrap_or(assembled.len() as i64);
+    let enc_file_key = meta["enc_file_key"].as_str().unwrap_or("").to_string();
+    let file_key_nonce = meta["file_key_nonce"].as_str().unwrap_or("").to_string();
+    let content_hash = meta["content_hash"].as_str().unwrap_or("").to_string();
+    let compression = meta["compression"].as_str().unwrap_or("none").to_string();
+
     match state.db.vault_store_file(
-        &user_id, file_id, &body,
-        encrypted_filename, filename_nonce,
-        encrypted_mime, mime_nonce,
+        &user_id, &file_id, &assembled,
+        &encrypted_filename, &filename_nonce,
+        &encrypted_mime, &mime_nonce,
         original_size, stored_size,
-        enc_file_key, file_key_nonce, content_hash,
-        compression,
+        &enc_file_key, &file_key_nonce, &content_hash,
+        &compression,
     ) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "file_id": file_id}))).into_response(),
+        Ok(()) => {
+            let _ = tokio::fs::remove_dir_all(&pending_dir).await;
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "file_id": file_id}))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
     }
 }

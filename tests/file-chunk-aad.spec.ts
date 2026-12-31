@@ -45,8 +45,9 @@ test.describe('F10 — chunk AAD binds file id and total chunk count', () => {
             const decryptNoId = fails(() => C.decryptFileChunk(key, v2[0], 0));
 
             // --- decryptFile: single entry point used by the file viewers. It
-            // derives totalChunks from the ciphertext, so use real 64 KiB chunks.
-            const big = [new Uint8Array(65536).fill(1), new Uint8Array(65536).fill(2), new Uint8Array(100).fill(3)];
+            // derives totalChunks from the ciphertext using the shared chunk size.
+            const P = C.FILE_CHUNK_PLAINTEXT;
+            const big = [new Uint8Array(P).fill(1), new Uint8Array(P).fill(2), new Uint8Array(100).fill(3)];
             const join = (cs: Uint8Array[]) => {
                 const n = cs.reduce((s, c) => s + c.length, 0);
                 const out = new Uint8Array(n);
