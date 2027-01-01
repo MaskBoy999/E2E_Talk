@@ -1188,6 +1188,23 @@ async fn handle_ws_message(
             if !state.db.member_has_permission(&server_id, user_id, needed, Some(channel_id)) {
                 return;
             }
+            // Text timeout (Discord-style): a timed-out member cannot send.
+            if state.db.is_timed_out(&server_id, user_id).unwrap_or(false) {
+                let until = state
+                    .db
+                    .get_timeout_until(&server_id, user_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let ev = serde_json::json!({
+                    "type": "timeout_blocked",
+                    "server_id": server_id.clone(),
+                    "channel_id": channel_id,
+                    "timed_out_until": until,
+                });
+                send_to_user(state, user_id, &ev).await;
+                return;
+            }
 
             let encrypted_content = match base64::engine::general_purpose::STANDARD.decode(encrypted_content_b64) {
                 Ok(b) => b,
@@ -1293,6 +1310,7 @@ async fn handle_ws_message(
                     .iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
                     .filter(|id| id != user_id)
+                    .filter(|id| state.db.is_member_of_server(id, &server_id).unwrap_or(false))
                     .collect();
                 if !mentioned_ids.is_empty() {
                     let ch_enc = state.db.get_channel_encrypted_name(channel_id).ok();
@@ -1322,7 +1340,9 @@ async fn handle_ws_message(
 
             // Notify replied user
             if let Some(reply_to_user_id) = parsed.get("reply_to_user_id").and_then(|r| r.as_str()) {
-                if reply_to_user_id != user_id {
+                if reply_to_user_id != user_id
+                    && state.db.is_member_of_server(reply_to_user_id, &server_id).unwrap_or(false)
+                {
                     let ch_enc = state.db.get_channel_encrypted_name(channel_id).ok();
                     let sv_enc = state.db.get_server_encrypted_name(&server_id).ok();
                     let ch_enc_name = ch_enc.as_ref().map(|(n, _)| base64::engine::general_purpose::STANDARD.encode(n));

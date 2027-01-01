@@ -31,10 +31,11 @@ honest about both sides: what is hidden, what is not, and *why*.
 | Layer | Protection | How it works |
 |---|---|---|
 | **Transport** | TLS to your server | The server serves TLS on `:3443` with a self-signed certificate. The desktop/Android box does **trust-on-first-use**: the first certificate's SHA-256 fingerprint is pinned in your config, every launch re-probes it, and a changed fingerprint **refuses to open the window** (with a re-trust path in Setup for deliberate rotations). |
-| **Your password** | Argon2id + HMAC verifier | Your raw password is never stored, and for new accounts never even sent: the client derives a key from it (Argon2id, libsodium `crypto_pwhash`, moderate ops/memory) and sends an HMAC verifier; the server keeps only an Argon2id hash of that verifier plus your key material **encrypted under your password**. Legacy accounts are upgraded to this scheme on first login. |
-| **Message content** | XChaCha20-Poly1305 AEAD | Every message is sealed under its conversation's key with a random nonce, associated data binding it to its channel, and **length padding** so ciphertext size doesn't leak message length. |
-| **Key hierarchy** | X25519 identity root | One X25519 identity keypair per account is the root of trust. **DM key** = `HKDF(ECDH(you, peer), "dm-channel:<id>")` — the server never sees the shared secret. **Server key** = random 32 bytes per server with rotation history, shared to members. **Voice room key** = `HMAC(serverKey, "voice:<channelId>")` (or from the DM key). Keys are backed up in a password-encrypted blob you control. |
-| **Files & attachments** | Per-file key, chunked AEAD | Files are (optionally compressed then) split into 64 KB chunks, each chunk encrypted under a fresh per-file key with the chunk index bound in; the key travels inside the encrypted message. Downloads use a **blind hash handle**, so the file-id↔uploader link isn't in the clear for new data. |
+| **Your password** | Argon2id + HMAC verifier | Your raw password is never stored, and for new accounts never even sent: the client derives a key from it (Argon2id, libsodium `crypto_pwhash`, moderate ops/memory) and sends an HMAC verifier; the server keeps only an Argon2id hash of that verifier plus your key material **encrypted under your password**. |
+| **Message content** | XChaCha20-Poly1305 AEAD | Every message is sealed under its conversation's key with a random nonce, **AAD binding the conversation type, channel/DM id and claimed sender**, and **length padding** so ciphertext size doesn't leak message length. Replaying a ciphertext into another channel or under another sender fails the tag. |
+| **Key hierarchy** | Hybrid X25519 + ML-KEM-768 | One X25519 + ML-KEM-768 identity bundle per account, signed by the account's login key and verified before use. **DM key** = random 32 bytes per conversation, hybrid-wrapped to both members and bound to the DM channel (rollback-protected). **Server key** = random 32 bytes per server with rotation history, hybrid-wrapped and bound to (server id, key version). **Voice room key** = `HMAC(serverKey, "voice:<channelId>")` (or from the DM key). Keys are backed up in a password-encrypted blob you control. |
+| **Post-quantum envelopes** | Envelope v3 | Every wrapped key uses hybrid X25519 + ML-KEM-768 (`E2EPQv3|`) with a **purpose label** (server-key, file-key, invite-handoff…) and optional **context binding** inside the authenticated header, so an envelope cannot be replayed into another field, server or key version. There is one envelope format: older/classical formats are refused. Logins sign with Ed25519 + ML-DSA-65; publishing an ML-KEM key needs a possession proof signed by both login keys; the server's notification escrow also uses hybrid envelopes. TLS negotiates X25519MLKEM768. |
+| **Files & attachments** | Per-file key, chunked AEAD | Files are (optionally compressed then) split into 512 KB chunks, each chunk encrypted under a fresh per-file key with the chunk index bound in; the key travels inside the encrypted message. Downloads use a **blind hash handle**, so the file-id↔uploader link isn't in the clear. |
 | **Profiles & display names** | Encrypted profile blobs | Display names, bios, avatars and banners are per-conversation encrypted blobs with profile-data keys shared through the same key exchange — the server stores `encrypted_pic_key`-style columns, never the readable value. **Channel, server and category names are stored as `encrypted_name`** — the plaintext columns were removed from the schema entirely. |
 | **Voice / video / screen** | Per-frame AES-256-GCM | Every media track runs through WebRTC insertable streams (`e2ee-worker.js`): frames on the wire are `[12-byte nonce][AES-256-GCM]` under a key that only room members hold — the server relays media it cannot read. **SDP/ICE signaling is encrypted too**, under a *different* subkey, with **downgrade protection**: once a signaling key exists, plaintext signals are dropped, so the server can't strip the envelope. If a browser lacks transform support, the app says so out loud instead of silently sending clear media. |
 | **Ringtones & notification sounds** | ECDH envelope | Uploaded sounds are sealed to your identity keys and their filenames are themselves encrypted (AES-GCM under `SHA-256(public key)`) — they sync across your devices without the server reading them. |
@@ -84,6 +85,8 @@ not a missing feature:
 
 ### Security features
 
+- **Post-quantum key wrapping and logins** — hybrid X25519 + ML-KEM-768 envelopes (v3, purpose-bound and context-bound), hybrid Ed25519 + ML-DSA-65 login and identity-bundle signatures, signed identity bundles verified before use, and ML-KEM possession proofs required before a key swap; TLS already negotiates X25519MLKEM768.
+- **Replay-resistant messages and keys** — message AAD binds the conversation id, type and sender; DM and server key envelopes are bound to their conversation/server id and key version, and a stored key cannot be rolled back to an older or conflicting version.
 - **Two-factor (TOTP)** — authenticator apps, 8 one-time recovery codes,
   enforced at login; admins can enroll 2FA too and force-disable a user's.
 - **Kill switch (decoy password)** — set a *second* password: entered instead
@@ -106,8 +109,7 @@ not a missing feature:
 - **No biometric unlock** — deliberately removed. Sealing the storage
   password under the phone's secure hardware added a credential release path
   (and a Keystore key) outside the password, so the login page and the vault
-  lock screen now take the password only. A seal left by an older build is
-  wiped rather than honoured.
+  lock screen now take the   password only.
 - **Key vault: ask after a restart, or don't** — the vault seals the storage
   key under your password (Argon2id + XChaCha20-Poly1305), so a new tab or a
   restarted app stops at **Unlock your key vault** and nothing is readable on
@@ -159,9 +161,7 @@ not a missing feature:
   WebAssembly instantiation needs and which does not permit JS eval — so an
   injection that ever slips past escaping has no inline handler to run and no
   eval to reach. The admin audit log stores client IPs as keyed HMAC
-  pseudonyms, with a full redaction toggle — and rows written by older
-  builds, which held the address verbatim, are rewritten to the mask the
-  next time the database is opened.
+  pseudonyms, with a full redaction toggle.
 - **Block users**, **disable incoming friend requests**, and **hide message
   content in notifications** (blanks the sender too, and governs the native
   Android ring in both lock states).
@@ -235,10 +235,16 @@ not a missing feature:
   owner checks are enforced **server-side**, never trusted from the client
 - **Moderation** — bans, kicks (both **purge everything the member left in the
   server** — messages, reactions, poll votes, pins, profile snapshots, voice
-  state — exactly as leaving does), channel deletion, **voice sanctions** (server
+  state — exactly as leaving does), **text timeouts** (minute presets or a
+  custom duration, stored per member, enforced on send, survive rejoin, live
+  banner + countdown + toast, removable live), channel deletion, **voice sanctions** (server
   force-mute/deafen that the relay enforces — a force-muted member's frames
   aren't forwarded), *disable new joins* server toggle, per-member soundboard
   disable (owner only)
+- **Member list & moderation menu** — members are grouped by role (highest
+  first) and sorted by name inside each group, rendered in batches; right-clicking
+  a member opens role, **Timeout… / Remove timeout**, **Kick** and **Ban**
+  actions (no always-visible per-row moderation buttons)
 - **Server settings** — icon/picture (encrypted key), join policy, member and
   role management
 
@@ -248,7 +254,8 @@ not a missing feature:
 - **Friend code** — stored **encrypted** on the server, with password-protected
   recovery and password-based regeneration (never plaintext via the API)
 - **Profile** — avatar with crop-modal upload, banner, bio, username **color
-  picker** with contrast-aware glow; display name shown per conversation
+  picker** with **always-on contrast-aware glow** (every display name shows a glow
+  by default, even without a custom color); display name shown per conversation
 - Profile modal opens from avatars anywhere (sidebar, messages, voice tiles,
   DM header), **live-refreshes** across devices, prefetches and persists
 - **Conversation-specific profiles** — per-DM/server profile overrides, stored
@@ -311,12 +318,11 @@ not a missing feature:
   on** for exactly the call's length; **battery-optimization prompt** (once, via
   Android's own dialog) so Doze can't silently kill calls
 - **Live captions** — an **offline** recogniser only (audio is never sent to an
-  online speech service); display-only by default; publishing to the call is a
-  separate opt-in riding the encrypted call channel; never written to disk,
-  console or notifications
+  online speech service); **local to the device only** — there is no publish
+  path and no caption message type, so no other participant can read your
+  captions; never written to disk, console or notifications
 - **TURN relay with time-limited HMAC credentials** (per-session, expiring —
-  not one standing shared password) plus a documented **coturn recipe**
-  (`COTURN.md`) so calls survive mobile data
+  not one standing shared password) so calls survive mobile data
 - **Incoming calls on Android** — full-screen ring over the lock screen with
   Answer/Decline, an **ongoing call card with Mute / Deafen / Hang up actions
   and a live duration**, ringer/DND-aware (no sound on silent, nothing under
@@ -375,9 +381,15 @@ not a missing feature:
 
 ### Files, media & sharing
 
-- **Chunked encrypted uploads** — compress → 64 KB AEAD chunks → resumable
+- **Chunked encrypted uploads** — compress → 512 KB AEAD chunks → resumable
   init/chunk/complete, storage quota enforced server-side, **by-hash
   download** as the public handle
+- **Floating upload bubble** — while a transfer is active, a draggable bubble
+  shows the active upload count; clicking it opens a centered list with the
+  destination, file progress and a cancel button for each upload batch. The
+  bubble hides while the list is open, and the list closes automatically when
+  all transfers finish or are cancelled, or when closed with its X/backdrop.
+  Active downloads appear in the same list.
 - **Attach** — drag-and-drop, paste, file picker, **take photo** (with camera
   flash) and **record video**
 - **Share into the app** (Android) — Gallery → Share → E2E Chat stages into
@@ -450,9 +462,11 @@ not a missing feature:
   server
 - **Custom CSS** — textarea with save / preview / reset and **6 theme
   presets**, applied live, persisted locally
-- **Streamer Mode** — hides all message content behind a *Reveal* button,
-  disables DM sidebar previews and stops media auto-loading — for screenshares
-  and streams
+- **Streamer Mode** — hides all message content behind a *Reveal* button, blurs
+  display names, channel/category/server/member names, avatars and profile
+  pictures across the app — including the **upload-bubble destination list**
+  (destination name, sublabel and avatar) and **live captions** — hides DM
+  sidebar previews and stops media auto-loading — for screenshares and streams
 - **Display settings** — media previews, a **separate profile-picture
   auto-load switch**, timestamp mode, message-status mode, message-actions mode
 - **Avatars are small files of their own** — a profile picture is uploaded with
@@ -470,11 +484,6 @@ not a missing feature:
   initial until you click it, which keeps a long member list or DM sidebar from
   fetching (and decrypting) every picture on screen. Clicking an avatar loads
   that one picture
-- **A settings panel that matches itself** — the top tabs are spaced apart and
-  scroll instead of squashing their labels into one word, and every checkbox
-  and field in a panel comes from one shared style built on the theme tokens
-  (the tokens those rows referenced used to be undefined, so they fell back to
-  hard-coded greys and ignored your accent/background/folders entirely)
 - **Keyboard shortcuts** tab — remap any action; **every mention of a shortcut
   re-renders from the live binding**, so the read-only list in Settings →
   Display and the search tooltip can never keep claiming an old key.
@@ -576,14 +585,14 @@ not a missing feature:
 - **Chunked resumable uploads** with server-side storage quota
 - **Mesh-by-default with relay fallback**, call grace/sweep lifecycle,
   black-feed watchdog, E2EE transform healing
-- **TURN** time-limited credentials + `COTURN.md` deployment recipe
+- **TURN** time-limited credentials
 - **PWA** — installable manifest, service worker offline shell, background sync
 - **Tailscale-aware** — auto-detects the CGNAT `100.64.0.0/10` range;
   self-signed TLS with TOFU pinning
 - **CI/CD** — two GitHub workflows (*Build Desktop Box*, *Build Android APK*)
   produce installers, APK/AAB, and SHA256SUMS on every tag; APK signature is
   verified before publishing
-- **339 Playwright spec files** — the feature suite is the proof: encryption,
+- **359 Playwright spec files** — the feature suite is the proof: encryption,
   notifications, voice, soundboard, vault, search, admin, box and more
 
 ---
@@ -618,8 +627,7 @@ webview but not the native window; some keyboard shortcuts are swallowed by
 Chromium; transparent windows are not supported. On Windows the Chromium
 process sandbox is off. The server's self-signed certificate is accepted only
 when its fingerprint matches the saved pin (Chromium's SPKI allow-list); a
-changed server address or re-trusted certificate relaunches the app. See
-`LINUX_CHROMIUM_MIGRATION.md`.
+changed server address or re-trusted certificate relaunches the app.
 
 ### Android
 1. Download `E2E-Chat-v<version>-android.apk` from the release.
@@ -684,7 +692,7 @@ npm run tauri -- android build        # universal release APK + AAB
 Run the end-to-end test suite (starts the server itself on :3443):
 
 ```bash
-npx playwright test                          # everything (339 spec files)
+npx playwright test                          # everything (359 spec files)
 npx playwright test tests/key-vault.spec.ts  # or a single suite
 ```
 
@@ -695,8 +703,8 @@ npx playwright test tests/key-vault.spec.ts  # or a single suite
 ```
 server/     Rust backend (Axum + SQLite): auth, sessions, relay, encrypted storage
 static/     Frontend: chat, voice, crypto, secure-storage, captions, keyvault (the app itself)
-src-tauri/  Native desktop + Android shell (Tauri 2) and the call-service/box-shell plugins
-tests/      Playwright end-to-end suite (339 specs)
+src-tauri/  Native desktop + Android shell (Tauri 3) and the call-service/box-shell plugins
+tests/      Playwright end-to-end suite (359 specs)
 tools/      Small build helpers (icon generation, etc.)
 packaging/  AUR and other packaging bits
 ```
@@ -707,13 +715,5 @@ packaging/  AUR and other packaging bits
 
 | Document | What's in it |
 |---|---|
-| [`FEATURE_PLAN.md`](FEATURE_PLAN.md) | Every candidate feature: E2EE verdict, exploit review, and the implementation-status table (what's built + which spec proves it) |
-| [`FEATURE_RESEARCH.md`](FEATURE_RESEARCH.md) | The feature menu — native things the box could do, with effort estimates |
-| [`MANUAL_TESTING.md`](MANUAL_TESTING.md) | 19-section guide to testing every feature by hand, each with a *"try to break it"* check |
-| [`WEBSITE_IN_A_BOX_MASTER_PLAN.md`](WEBSITE_IN_A_BOX_MASTER_PLAN.md) | The desktop/mobile shell design, session persistence, per-platform gap audits, Android build research |
-| [`VOICE_CALLS_SPEC.md`](VOICE_CALLS_SPEC.md) | The voice/video specification: channels, DM calls, audio, video, screen share, E2EE, notifications |
-| [`MEDIA_SCALING_RESEARCH.md`](MEDIA_SCALING_RESEARCH.md) | Per-member video, resolutions, simulcast, mesh cost model |
-| [`SECURITY_FIX_PLAN.md`](SECURITY_FIX_PLAN.md) | The Tauri integration plan and security hardening record |
-| [`COTURN.md`](COTURN.md) | Deploying coturn with time-limited HMAC credentials so calls survive mobile data |
 | [`PROGRESS.md`](PROGRESS.md) | The full session-by-session development log, including the plaintext-metadata inventory |
 | [`src-tauri/README.md`](src-tauri/README.md) | Desktop shell internals: commands, ACL, TOFU pinning, Android notes |

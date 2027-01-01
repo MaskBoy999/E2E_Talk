@@ -143,7 +143,7 @@ test.describe('post-quantum hybrid envelopes', () => {
         expect(result.keyHex).toBe(KAT.escrow_v2.key_sha256_hex);
     });
 
-    test('v2 round-trips, fails closed on the wrong key, and keeps v1 readable', async ({ page }) => {
+    test('hybrid envelopes round-trip, fail closed on the wrong key, and refuse classical fallback', async ({ page }) => {
         await page.goto(BASE + '/login.html');
         const r = await page.evaluate(async () => {
             const E = (window as any).E2ECrypto;
@@ -151,18 +151,20 @@ test.describe('post-quantum hybrid envelopes', () => {
             const alice = E.x25519GenerateKeyPair();
             const bob = E.x25519GenerateKeyPair();
             const carol = E.x25519GenerateKeyPair();
-            const bobPqPub = E.getIdentityPqKeyPair(bob.privateKey).publicKey;
+            const bobPq = E.generatePqIdentityKeyPair();
+            const carolPq = E.generatePqIdentityKeyPair();
+            const bobPqPub = bobPq.publicKey;
 
             // Cross-user hybrid envelope (the server-key distribution shape).
             const enc = E.envelopeEncrypt('hello bob', bob.publicKey, alice.privateKey, bobPqPub);
-            const dec = E.envelopeDecrypt(enc.ciphertext, bob.privateKey, alice.publicKey, enc.nonce);
+            const dec = E.envelopeDecrypt(enc.ciphertext, bob.privateKey, alice.publicKey, enc.nonce, bobPq.secretKey);
 
             // A different ML-KEM secret must not open it (fails closed)…
             let wrongKeyRejected = false;
             try {
                 E.envelopeDecrypt(
                     enc.ciphertext, bob.privateKey, alice.publicKey, enc.nonce,
-                    E.getIdentityPqSecretKey(carol.privateKey),
+                    carolPq.secretKey,
                 );
             } catch (_) { wrongKeyRejected = true; }
 
@@ -171,7 +173,7 @@ test.describe('post-quantum hybrid envelopes', () => {
             tampered[tampered.length - 5] ^= 0x01;
             let tamperRejected = false;
             try {
-                E.envelopeDecrypt(E.arrayBufferToBase64(tampered), bob.privateKey, alice.publicKey, enc.nonce);
+                E.envelopeDecrypt(E.arrayBufferToBase64(tampered), bob.privateKey, alice.publicKey, enc.nonce, bobPq.secretKey);
             } catch (_) { tamperRejected = true; }
 
             // Fail closed: a recipient that has published a PQ key is never
@@ -190,13 +192,23 @@ test.describe('post-quantum hybrid envelopes', () => {
             } catch (_) { selfDowngradeRefused = true; }
             (window as any).NoblePQ = savedPq;
 
-            // v1 fallback: no published PQ key → byte-identical legacy envelope.
-            const v1 = E.envelopeEncrypt('legacy', bob.publicKey, alice.privateKey);
-            const v1dec = E.envelopeDecrypt(v1.ciphertext, bob.privateKey, alice.publicKey, v1.nonce);
+            // No PQ key on the recipient is a hard refusal, not a v1 fallback.
+            let noPqRefused = false;
+            let noPqCode = '';
+            try {
+                E.envelopeEncrypt('no fallback', bob.publicKey, alice.privateKey);
+            } catch (e) { noPqRefused = true; noPqCode = (e as any).code || ''; }
 
-            // Self-encryption upgrades automatically (recipient == sender).
+            // Self-encryption upgrades automatically (recipient == sender) and
+            // uses the account's stored, independently generated PQ key.
+            const alicePq = E.generatePqIdentityKeyPair();
+            localStorage.setItem('user', JSON.stringify({ id: 'pq-self-test' }));
+            E.saveIdentityPqKeyPair(alicePq, 'pq-self-test');
             const self = E.envelopeEncrypt('to myself', alice.publicKey, alice.privateKey);
             const selfDec = E.envelopeDecrypt(self.ciphertext, alice.privateKey, alice.publicKey, self.nonce);
+            localStorage.removeItem('user');
+            localStorage.removeItem('e2e_identity_pq_private_pq-self-test');
+            localStorage.removeItem('e2e_identity_pq_public_pq-self-test');
 
             const magic = (b64: string) =>
                 Array.from(new Uint8Array(E.base64ToArrayBuffer(b64)).slice(0, 6))
@@ -207,8 +219,8 @@ test.describe('post-quantum hybrid envelopes', () => {
                 crossUserIsV2: !!enc.pq && magic(enc.ciphertext) === 'E2EPQv',
                 wrongKeyRejected,
                 tamperRejected,
-                v1IsNotV2: !v1.pq && magic(v1.ciphertext) !== 'E2EPQv',
-                v1dec: new TextDecoder().decode(v1dec),
+                noPqRefused,
+                noPqCode,
                 crossUserDowngradeRefused,
                 downgradeCode,
                 selfDowngradeRefused,
@@ -223,8 +235,8 @@ test.describe('post-quantum hybrid envelopes', () => {
         expect(r.crossUserIsV2).toBe(true);
         expect(r.wrongKeyRejected).toBe(true);
         expect(r.tamperRejected).toBe(true);
-        expect(r.v1IsNotV2).toBe(true);
-        expect(r.v1dec).toBe('legacy');
+        expect(r.noPqRefused).toBe(true);
+        expect(r.noPqCode).toBe('PQ_REQUIRED');
         // A peer with a published key (or ourselves) must never fall back to v1.
         expect(r.crossUserDowngradeRefused).toBe(true);
         expect(r.downgradeCode).toBe('PQ_NOT_READY');
@@ -243,7 +255,7 @@ test.describe('post-quantum hybrid envelopes', () => {
             const E = (window as any).E2ECrypto;
             await E.pqReady();
             const identity = E.getIdentityKeyPair();
-            const myPq = E.getIdentityPqPublicKeyB64(identity.privateKey);
+            const myPq = E.getIdentityPqPublicKeyB64();
             const me = JSON.parse(localStorage.getItem('user') || '{}');
             const res = await authFetch('/api/identity/' + me.id);
             const data = await res.json();
@@ -261,13 +273,33 @@ test.describe('post-quantum hybrid envelopes', () => {
         expect(cfgJson.pq_envelope).toBe(true);
         expect(cfgJson.pq_kem).toBe('ML-KEM-768');
 
-        // Idempotent republish works; a wrong-size key is rejected; the endpoint
-        // requires authentication.
-        const ok = await page.request.post(BASE + '/api/identity/pq-key', {
+        // A signed republish works; unsigned and Ed25519-only proofs are refused;
+        // a wrong-size key is rejected; the endpoint requires authentication.
+        const signed = await page.evaluate(async ({ userId, pq }) => {
+            const E = (window as any).E2ECrypto;
+            const pw = 'password123';
+            const hk = new Uint8Array(E.base64ToArrayBuffer(localStorage.getItem('e2e_auth_key')));
+            const me = JSON.parse(localStorage.getItem('user') || '{}');
+            const identity = E.getIdentityKeyPair();
+            const idSig = E.signIdentityBundle(hk, pw, me.username, E.arrayBufferToBase64(identity.publicKey), pq);
+            const res = await (window as any).authFetch('/api/identity/pq-key', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    identity_pq_public_key: pq,
+                    pq_key_signature: E.signPqKeyPossession(hk, pw, userId, pq),
+                    pq_key_pq_signature: E.signPqKeyPossessionPq(hk, pw, userId, pq),
+                    identity_signature: idSig,
+                }),
+            });
+            return { ok: res.status };
+        }, { userId: info.id, pq: info.myPq });
+        expect(signed.ok).toBe(200);
+        const unsigned = await page.request.post(BASE + '/api/identity/pq-key', {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: { identity_pq_public_key: info.myPq },
         });
-        expect(ok.status()).toBe(200);
+        expect(unsigned.status()).toBe(403);
         const bad = await page.request.post(BASE + '/api/identity/pq-key', {
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             data: { identity_pq_public_key: 'AAAA' },
@@ -319,7 +351,8 @@ test.describe('post-quantum hybrid envelopes', () => {
         expect(shortKey.status()).toBe(400);
         expect((await shortKey.json()).error).toContain('32-byte');
 
-        // …while the hybrid pair the shipped client sends is accepted.
+        // …and an unsigned hybrid pair is refused too: identity keys must
+        // arrive with a hybrid login-key signature.
         const hybrid = await request.post(BASE + '/api/register', {
             data: {
                 ...base(),
@@ -328,7 +361,8 @@ test.describe('post-quantum hybrid envelopes', () => {
                 identity_pq_public_key: Buffer.alloc(1184, 5).toString('base64'),
             },
         });
-        expect(hybrid.status(), 'hybrid X25519 + ML-KEM-768 registers').toBe(201);
+        expect(hybrid.status(), 'unsigned hybrid identity bundle is refused').toBe(400);
+        expect((await hybrid.json()).error).toContain('identity_signature');
     });
 
     test('two accounts exchange a hybrid envelope through their published keys', async ({ browser }) => {
@@ -360,7 +394,7 @@ test.describe('post-quantum hybrid envelopes', () => {
                     id: me.id,
                     priv: E.arrayBufferToBase64(identity.privateKey),
                     pub: E.arrayBufferToBase64(identity.publicKey),
-                    pqPub: E.getIdentityPqPublicKeyB64(identity.privateKey),
+                    pqPub: E.getIdentityPqPublicKeyB64(),
                 };
             });
             expect(bob.pqPub.length).toBe(Math.ceil(1184 / 3) * 4);

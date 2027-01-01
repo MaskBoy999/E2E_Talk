@@ -284,6 +284,7 @@ pub struct ServerMemberInfo {
     pub role_name_nonce: Option<Vec<u8>>,
     pub role_color: Option<String>,
     pub role_position: i32,
+    pub timed_out_until: Option<i64>,
 }
 
 // Server permission bits. The same table lives client-side in static/roles.js —
@@ -565,6 +566,19 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_dm_keys_channel_user ON dm_keys(dm_channel_id, user_id);",
             );
         }
+        // Migration 097 (PQ DM keys): each DM channel gets one random key,
+        // wrapped in hybrid envelopes to both members and stored like server
+        // keys. creator_id names the single participant allowed to create it
+        // (the user who accepted the friend request or opened the DM).
+        let _ = conn.execute_batch("ALTER TABLE dm_channels ADD COLUMN creator_id TEXT");
+        // Repair channels created before creator_id existed: pick one member as
+        // creator so the stored-key flow has an owner. (Pre-release data repair.)
+        let _ = conn.execute(
+            "UPDATE dm_channels SET creator_id = (SELECT user_id FROM dm_members WHERE dm_channel_id = dm_channels.id LIMIT 1) WHERE creator_id IS NULL",
+            [],
+        );
+        let _ = conn.execute_batch("ALTER TABLE dm_keys ADD COLUMN version INTEGER DEFAULT 1");
+        let _ = conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_keys_unique ON dm_keys(dm_channel_id, user_id, version)");
         let _ = conn.execute_batch(include_str!("../migrations/007_files.sql"));
         // Migration 008: run each ALTER TABLE separately so one failure doesn't block the other
         let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN message_nonce TEXT");
@@ -1394,6 +1408,8 @@ impl Database {
         let _ = conn.execute_batch(include_str!("../migrations/092_user_icon_slots.sql"));
         // Migration 093: separately encrypted 360x360 profile-picture thumbnail.
         let _ = conn.execute_batch(include_str!("../migrations/093_profile_picture_thumb.sql"));
+        let _ = conn.execute_batch(include_str!("../migrations/094_member_timeout.sql"));
+        let _ = conn.execute_batch("ALTER TABLE server_members ADD COLUMN timed_out_until INTEGER");
         // Repair path: re-apply each ALTER on its own, because a multi-statement
         // batch aborts at the first statement that already applied (058/059).
         for col in [
@@ -1427,6 +1443,11 @@ impl Database {
         let _ = conn.execute_batch(
             "ALTER TABLE users ADD COLUMN identity_pq_key_verified INTEGER DEFAULT 0",
         );
+        // Signed identity bundle: the login key signs
+        // `e2e-identity-v1|<username>|<x25519_b64>|<mlkem_b64>` so peers can
+        // tell that both identity halves belong together and belong to this
+        // account, not to a key swap injected by the server or a MITM.
+        let _ = conn.execute_batch("ALTER TABLE users ADD COLUMN identity_signature TEXT");
 
         // Migration 096 (B5 follow-up): scrub raw IPs from admin_audit rows
         // written by older builds, before log_admin_action switched to
@@ -1969,57 +1990,35 @@ impl Database {
         // ECDH: shared secret = ephemeral_private * user_public
         let shared_secret = ephemeral_secret.diffie_hellman(&user_pub);
 
-        // Hybrid v2 whenever the account has published an ML-KEM-768 identity
-        // key: encapsulate to it and bind both halves into the KDF. The KEM
-        // ciphertext travels inside the existing payload string, so no schema
-        // change was needed for the PQ half and v1 payloads stay readable.
-        let hybrid = identity_pq_pub_key.and_then(|pq| Self::ml_kem_encapsulate(pq).ok());
-        
+        // Hybrid v2 only: an account without a published ML-KEM key cannot
+        // receive a notification. There is no classical-only fallback.
+        let Some(pq) = identity_pq_pub_key else {
+            return Err("User has no ML-KEM identity key".to_string());
+        };
+        let (kem_ct, ss) = Self::ml_kem_encapsulate(pq)?;
+
         // v2 key: SHA-256(label || dh || ss || kem_ct || epk || recipient_pub)
         // — the exact expression the client computes in
         // E2ECrypto.decryptEscrowPayload, and the reason both halves are bound
         // together (a mixed-and-matched KEM ciphertext fails the AEAD tag).
-        if let Some((kem_ct, ss)) = hybrid.as_ref() {
-            let mut hasher = Sha256::new();
-            hasher.update(b"e2e-escrow-v2|");
-            hasher.update(shared_secret.as_bytes());
-            hasher.update(ss);
-            hasher.update(kem_ct);
-            hasher.update(ephemeral_pub.as_bytes());
-            hasher.update(&user_pub_bytes);
-            let key_bytes = hasher.finalize();
-            let cipher = XChaCha20Poly1305::new(GenericArray::<u8, U32>::from_slice(&key_bytes));
-            let nonce_bytes = XChaCha20Poly1305::generate_nonce(&mut rng);
-            let ciphertext = cipher
-                .encrypt(&nonce_bytes, payload.as_bytes())
-                .map_err(|e| format!("XChaCha20Poly1305 encrypt failed: {:?}", e))?;
-            let epk_b64 = base64::engine::general_purpose::STANDARD.encode(ephemeral_pub.as_bytes());
-            let kem_b64 = base64::engine::general_purpose::STANDARD.encode(kem_ct);
-            let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce_bytes);
-            let ct_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
-            return Ok(format!("v2:{}:{}:{}:{}", epk_b64, kem_b64, nonce_b64, ct_b64));
-        }
-
-        // v1 key: SHA-256(shared_secret) — unchanged for accounts that have not
-        // published a PQ key yet (their client would not be able to decrypt v2).
-        let chacha_key_bytes = Sha256::digest(shared_secret.as_bytes());
-        let chacha_key = GenericArray::<u8, U32>::from_slice(&chacha_key_bytes);
-        let cipher = XChaCha20Poly1305::new(chacha_key);
-        
-        // Generate random 24-byte nonce (XChaCha20 extended nonce)
+        let mut hasher = Sha256::new();
+        hasher.update(b"e2e-escrow-v2|");
+        hasher.update(shared_secret.as_bytes());
+        hasher.update(&ss);
+        hasher.update(&kem_ct);
+        hasher.update(ephemeral_pub.as_bytes());
+        hasher.update(&user_pub_bytes);
+        let key_bytes = hasher.finalize();
+        let cipher = XChaCha20Poly1305::new(GenericArray::<u8, U32>::from_slice(&key_bytes));
         let nonce_bytes = XChaCha20Poly1305::generate_nonce(&mut rng);
-        
-        // Encrypt payload
         let ciphertext = cipher
             .encrypt(&nonce_bytes, payload.as_bytes())
             .map_err(|e| format!("XChaCha20Poly1305 encrypt failed: {:?}", e))?;
-        
-        // Format: ephemeral_pubkey_b64:nonce_b64:ciphertext_b64
         let epk_b64 = base64::engine::general_purpose::STANDARD.encode(ephemeral_pub.as_bytes());
+        let kem_b64 = base64::engine::general_purpose::STANDARD.encode(&kem_ct);
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce_bytes);
         let ct_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
-        
-        Ok(format!("{}:{}:{}", epk_b64, nonce_b64, ct_b64))
+        Ok(format!("v2:{}:{}:{}:{}", epk_b64, kem_b64, nonce_b64, ct_b64))
     }
 
     // ── Push device registrations (Web Push + FCM) ──────────────────────
@@ -2781,6 +2780,55 @@ impl Database {
         Ok(())
     }
 
+    pub fn timeout_member(&self, server_id: &str, target_user_id: &str, minutes: i64) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let until = (chrono::Utc::now().timestamp()) + (minutes * 60);
+        let rows = conn.execute(
+            "UPDATE server_members SET timed_out_until = ?1 WHERE server_id = ?2 AND user_id = ?3",
+            params![until, server_id, target_user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        if rows == 0 {
+            return Err("Member not found".to_string());
+        }
+        Ok(until)
+    }
+
+    pub fn clear_timeout(&self, server_id: &str, target_user_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE server_members SET timed_out_until = NULL WHERE server_id = ?1 AND user_id = ?2",
+            params![server_id, target_user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_timed_out(&self, server_id: &str, user_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let until: Option<i64> = conn
+            .query_row(
+                "SELECT timed_out_until FROM server_members WHERE server_id = ?1 AND user_id = ?2",
+                params![server_id, user_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let now = chrono::Utc::now().timestamp();
+        Ok(until.map(|u| u > now).unwrap_or(false))
+    }
+
+    pub fn get_timeout_until(&self, server_id: &str, user_id: &str) -> Result<Option<i64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let until: Option<i64> = conn
+            .query_row(
+                "SELECT timed_out_until FROM server_members WHERE server_id = ?1 AND user_id = ?2",
+                params![server_id, user_id],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(until)
+    }
+
     pub fn unban_member(&self, server_id: &str, target_user_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
@@ -3373,6 +3421,26 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn set_identity_signature(&self, user_id: &str, signature: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET identity_signature = ?1 WHERE id = ?2",
+            params![signature, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_identity_signature(&self, user_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT identity_signature FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn update_identity_public_key(&self, user_id: &str, key: &[u8]) -> Result<(), String> {
@@ -4577,11 +4645,46 @@ impl Database {
         Ok(result)
     }
 
-    /// Create a fresh DM channel with the two given members.
-    pub fn create_dm_channel(&self, user_a: &str, user_b: &str) -> Result<String, String> {
+    /// The single participant allowed to create the DM key for a channel.
+    pub fn get_dm_channel_creator(&self, dm_channel_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Ok(conn
+            .query_row(
+                "SELECT creator_id FROM dm_channels WHERE id = ?1",
+                params![dm_channel_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten())
+    }
+
+    /// Overwrite the conversation's key creator (used on friend-request accept).
+    pub fn set_dm_channel_creator(&self, dm_channel_id: &str, creator_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE dm_channels SET creator_id = ?2 WHERE id = ?1",
+            params![dm_channel_id, creator_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Set the creator only when it is missing (repair path for old rows).
+    pub fn set_dm_channel_creator_if_null(&self, dm_channel_id: &str, creator_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE dm_channels SET creator_id = ?2 WHERE id = ?1 AND creator_id IS NULL",
+            params![dm_channel_id, creator_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Create a fresh DM channel with the two given members and a key creator.
+    pub fn create_dm_channel_with_creator(&self, user_a: &str, user_b: &str, creator_id: &str) -> Result<String, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let id = Uuid::new_v4().to_string();
-        conn.execute("INSERT INTO dm_channels (id) VALUES (?1)", params![id])
+        conn.execute("INSERT INTO dm_channels (id, creator_id) VALUES (?1, ?2)", params![id, creator_id])
             .map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO dm_members (dm_channel_id, user_id) VALUES (?1, ?2)",
@@ -4594,6 +4697,13 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    /// Create a fresh DM channel. Used by tests and callers without a specific
+    /// creator; picks the lower user id as key creator.
+    pub fn create_dm_channel(&self, user_a: &str, user_b: &str) -> Result<String, String> {
+        let creator = if user_a < user_b { user_a } else { user_b };
+        self.create_dm_channel_with_creator(user_a, user_b, creator)
     }
 
     pub fn find_or_create_dm_channel(&self, user_a: &str, user_b: &str) -> Result<String, String> {
@@ -4695,14 +4805,33 @@ impl Database {
         encrypted_key: &[u8],
         sender_public_key: &[u8],
         nonce: &[u8],
+        version: i32,
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // One sender identity per (DM, version): the two wrapped copies for the
+        // members must come from the same key generator. A second creator (or a
+        // second device with a different key) is refused instead of mixing keys.
+        let existing_sender: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT sender_public_key FROM dm_keys WHERE dm_channel_id = ?1 AND version = ?2 LIMIT 1",
+                params![dm_channel_id, version],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(spk) = existing_sender {
+            if spk != sender_public_key {
+                return Err("DM key version conflict".to_string());
+            }
+        }
         conn.execute(
-            "INSERT INTO dm_keys (dm_channel_id, user_id, encrypted_key, sender_public_key, nonce)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![dm_channel_id, user_id, encrypted_key, sender_public_key, nonce],
+            "INSERT INTO dm_keys (dm_channel_id, user_id, encrypted_key, sender_public_key, nonce, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![dm_channel_id, user_id, encrypted_key, sender_public_key, nonce, version],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let s = e.to_string();
+            if s.contains("UNIQUE") { "DM key version conflict".to_string() } else { s }
+        })?;
         Ok(())
     }
 
@@ -4710,14 +4839,14 @@ impl Database {
         &self,
         dm_channel_id: &str,
         user_id: &str,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, i32)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(
-            "SELECT encrypted_key, sender_public_key, nonce FROM dm_keys
+            "SELECT encrypted_key, sender_public_key, nonce, version FROM dm_keys
              WHERE dm_channel_id = ?1 AND user_id = ?2",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params![dm_channel_id, user_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         }).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
@@ -6428,12 +6557,13 @@ impl Database {
         encrypted_key: &[u8],
         sender_public_key: &[u8],
         nonce: &[u8],
+        version: i32,
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO server_keys (server_id, user_id, encrypted_key, sender_public_key, nonce, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, COALESCE((SELECT MAX(version) FROM server_keys WHERE server_id = ?1), 0) + 1)",
-            params![server_id, user_id, encrypted_key, sender_public_key, nonce],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![server_id, user_id, encrypted_key, sender_public_key, nonce, version],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -9571,7 +9701,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT u.id, u.username, sm.role, u.profile_picture_file_id,
-                        sm.role_id, r.encrypted_name, r.name_nonce, r.color, COALESCE(r.position, 0)
+                        sm.role_id, r.encrypted_name, r.name_nonce, r.color, COALESCE(r.position, 0), sm.timed_out_until
                  FROM server_members sm
                  INNER JOIN users u ON sm.user_id = u.id
                  LEFT JOIN server_roles r ON r.id = sm.role_id
@@ -9591,6 +9721,7 @@ impl Database {
                     role_name_nonce: row.get(6)?,
                     role_color: row.get(7)?,
                     role_position: row.get(8)?,
+                    timed_out_until: row.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?

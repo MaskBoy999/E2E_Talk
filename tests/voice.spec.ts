@@ -189,7 +189,9 @@ test.describe('Voice channels & DM calls', () => {
             });
             const pubData = await pubRes.json();
             const u2Pub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(pubData.identity_public_key));
-            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey);
+            const u2Pq = E2ECrypto.pqPublicKeyFromB64(pubData.identity_pq_public_key);
+            const ver = E2ECrypto.getServerKeyVersion(serverId) || 1;
+            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey, u2Pq, 'server-key', E2ECrypto.serverKeyBinding(serverId, ver));
             await fetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
@@ -198,6 +200,7 @@ test.describe('Voice channels & DM calls', () => {
                     encrypted_key: enc.ciphertext,
                     sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                     nonce: enc.nonce,
+                    version: ver,
                 }),
             });
         }, { serverId, user2Id: body2.user.id });
@@ -288,7 +291,9 @@ test.describe('Voice channels & DM calls', () => {
             });
             const pubData = await pubRes.json();
             const u2Pub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(pubData.identity_public_key));
-            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey);
+            const u2Pq = E2ECrypto.pqPublicKeyFromB64(pubData.identity_pq_public_key);
+            const ver = E2ECrypto.getServerKeyVersion(serverId) || 1;
+            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey, u2Pq, 'server-key', E2ECrypto.serverKeyBinding(serverId, ver));
             await fetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
@@ -297,6 +302,7 @@ test.describe('Voice channels & DM calls', () => {
                     encrypted_key: enc.ciphertext,
                     sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                     nonce: enc.nonce,
+                    version: ver,
                 }),
             });
         }, { serverId, user2Id: body2.user.id });
@@ -469,7 +475,9 @@ test.describe('Voice channels & DM calls', () => {
             });
             const pubData = await pubRes.json();
             const u2Pub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(pubData.identity_public_key));
-            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey);
+            const u2Pq = E2ECrypto.pqPublicKeyFromB64(pubData.identity_pq_public_key);
+            const ver = E2ECrypto.getServerKeyVersion(serverId) || 1;
+            const enc = E2ECrypto.envelopeEncrypt(symKey, u2Pub, identity.privateKey, u2Pq, 'server-key', E2ECrypto.serverKeyBinding(serverId, ver));
             await fetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
@@ -478,6 +486,7 @@ test.describe('Voice channels & DM calls', () => {
                     encrypted_key: enc.ciphertext,
                     sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                     nonce: enc.nonce,
+                    version: ver,
                 }),
             });
         }, { serverId, user2Id: body2.user.id });

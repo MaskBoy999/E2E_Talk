@@ -86,7 +86,8 @@
         <button id="test-btn" type="button">Test connection</button>
     </div>
     <div id="status"></div>
-    <p class="hint" id="cert-info" style="display:none"></p>
+    <p class="hint" id="cert-info" style="display:none;word-break:break-all"></p>
+    <div id="cert-qr" style="display:none;margin-top:10px;background:#fff;padding:8px;border-radius:6px;width:max-content"></div>
     <p class="hint" id="launch-error" style="display:none;color:var(--danger)"></p>
     <div class="trouble" id="trouble">
         <h2>If it won't connect</h2>
@@ -121,7 +122,8 @@
     </div>
 </div>
 
-    <script src="box-setup.js?v=1"></script>
+    <script src="qrcode.js"></script>
+    <script src="box-setup.js?v=2"></script>
 <!-- Android shell: the bars stay out of the way on the address screen too, and
      Back there has nothing to close, so it leaves the app (box-shell.js). -->
 <script src="box-shell.js?v=5"></script>

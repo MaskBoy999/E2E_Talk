@@ -712,7 +712,8 @@ input[type="password"]::-ms-clear {
 .channel-list {
     flex: 1;
     overflow-y: auto;
-    padding: 4px;
+    /* Extra right padding leaves room for the voice-chip name glow. */
+    padding: 4px 12px 4px 4px;
 }
 
 .channel-item {
@@ -747,7 +748,8 @@ input[type="password"]::-ms-clear {
 
 .sidebar-footer span {
     color: var(--accent);
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -960,7 +962,8 @@ input[type="password"]::-ms-clear {
     flex: 1;
     min-width: 0;
     white-space: nowrap;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
 }
 .dm-waiting-join {
@@ -1117,7 +1120,9 @@ input[type="password"]::-ms-clear {
 .member-list {
     flex: 1;
     overflow-y: auto;
-    padding: clamp(6px, 1vw, 10px);
+    /* Extra padding keeps the display-name glow from clipping at the panel */
+    /* edge (the scroll container clips both axes). */
+    padding: 14px 16px;
 }
 
 .member-item {
@@ -1168,55 +1173,186 @@ input[type="password"]::-ms-clear {
     color: var(--text-faint);
 }
 
-.btn-kick {
-    background: none;
-    border: 1px solid #c62828;
-    color: #c62828;
-    border-radius: 50%;
-    width: clamp(20px, 3vw, 24px);
-    height: clamp(20px, 3vw, 24px);
-    cursor: pointer;
-    font-size: clamp(10px, 1.5vw, 12px);
+/* ===== Member text timeout ===== */
+.member-timeout-tag {
+    color: #f0b232;
+    font-weight: 600;
+}
+
+.timeout-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 14px 0;
+    padding: 9px 14px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, rgba(237, 66, 69, 0.16), rgba(237, 66, 69, 0.06));
+    border: 1px solid rgba(237, 66, 69, 0.45);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.timeout-banner-icon {
+    display: flex;
+    color: #ed4245;
+    flex-shrink: 0;
+}
+
+.timeout-banner-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.timeout-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
     display: flex;
     align-items: center;
     justify-content: center;
-    margin-left: auto;
-    flex-shrink: 0;
-    padding: 0;
-    line-height: 1;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(2px);
 }
 
-.btn-kick:hover {
-    background: #c62828;
-    color: #fff;
+.timeout-modal-card {
+    width: 100%;
+    max-width: 420px;
+    padding: 22px;
+    border-radius: 16px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--bg-border);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    color: var(--text-primary);
 }
 
-.btn-ban {
-    background: none;
-    border: 1px solid #e65100;
-    color: #e65100;
-    border-radius: 50%;
-    width: clamp(20px, 3vw, 24px);
-    height: clamp(20px, 3vw, 24px);
+.timeout-modal-head h3 {
+    margin: 0 0 4px;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.timeout-modal-sub {
+    margin: 0 0 14px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-muted);
+}
+
+.timeout-status {
+    margin: 0 0 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    background: rgba(240, 178, 50, 0.12);
+    border: 1px solid rgba(240, 178, 50, 0.35);
+    color: #f0b232;
+}
+
+.timeout-presets {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.timeout-opt {
+    padding: 8px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--bg-border);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
-    font-size: clamp(10px, 1.5vw, 12px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    padding: 0;
-    line-height: 1;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.btn-ban:hover {
-    background: #e65100;
+.timeout-opt:hover {
+    background: var(--hover-bg);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.timeout-custom-row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.timeout-custom-input {
+    flex: 1;
+    min-width: 0;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--bg-border);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+}
+
+.timeout-custom-input:focus {
+    border-color: var(--accent);
+}
+
+.timeout-custom-input::placeholder {
+    color: var(--text-muted);
+}
+
+.timeout-btn {
+    padding: 9px 16px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.timeout-btn-primary {
+    background: var(--accent);
+    color: #0b1a2a;
+}
+
+.timeout-btn-primary:hover {
+    filter: brightness(1.1);
+}
+
+.timeout-btn-ghost {
+    background: transparent;
+    border-color: var(--bg-border);
+    color: var(--text-muted);
+}
+
+.timeout-btn-ghost:hover {
+    border-color: var(--text-muted);
+    color: var(--text-primary);
+}
+
+.timeout-btn-danger {
+    background: transparent;
+    border-color: rgba(237, 66, 69, 0.55);
+    color: #ed4245;
+}
+
+.timeout-btn-danger:hover {
+    background: rgba(237, 66, 69, 0.15);
     color: #fff;
 }
 
-.member-actions {
+.timeout-modal-foot {
     display: flex;
-    gap: 4px;
-    margin-left: auto;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+@media (max-width: 420px) {
+    .timeout-presets {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
 }
 
 .btn-leave-server {
@@ -2390,11 +2526,12 @@ select.settings-field:focus {
     .footer-user {
         min-width: 0;
         flex: 1;
-        overflow: hidden;
+        overflow: visible;
     }
 
     .footer-user-name {
-        overflow: hidden;
+        overflow: clip;
+        overflow-clip-margin: 20px;
         text-overflow: ellipsis;
         white-space: nowrap;
         max-width: 80px;
@@ -2523,7 +2660,7 @@ select.settings-field:focus {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 12px;
+    padding: 8px 16px 8px 12px;
     transition: background 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
     border-left: 3px solid transparent;
 }
@@ -2569,7 +2706,9 @@ select.settings-field:focus {
 .dm-info {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
+    /* Must stay visible so the display-name glow is not clipped; the name */
+    /* and preview elements handle their own ellipsis clipping. */
+    overflow: visible;
 }
 
 .dm-name {
@@ -4054,7 +4193,8 @@ select.settings-field { cursor: pointer; }
     font-size: 16px;
     color: var(--text-primary);
     font-weight: 600;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -4356,7 +4496,7 @@ select.settings-field { cursor: pointer; }
     gap: 8px;
     min-width: 0;
     flex: 1;
-    overflow: hidden;
+    overflow: visible;
 }
 
 .footer-user-avatar {
@@ -4383,7 +4523,8 @@ select.settings-field { cursor: pointer; }
 }
 
 .footer-user-name {
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: clamp(11px, 2vw, 13px);
@@ -7113,10 +7254,18 @@ body.show-msg-actions-off .message-actions { display: none !important; }
     font-size: 12px;
     color: #aaa;
     max-height: 36px;
-    overflow: hidden;
+    overflow: visible;
 }
 .reply-quote:hover { background: rgba(86,156,214,0.12); }
-.reply-author { color: #569cd6; font-weight: 600; }
+.reply-author {
+    color: #569cd6;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: clip;
+    overflow-clip-margin: 20px;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
 .reply-preview { color: #888; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Reply Bar */
@@ -7532,7 +7681,7 @@ body.show-msg-status-hover .message .content .msg-status {
     background: rgba(17, 17, 27, 0.97);
     border: 1px solid var(--bg-border, #2f2f4a);
     border-radius: 10px;
-    padding: 8px;
+    padding: 10px 16px;
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
     max-width: 260px;
     max-height: 240px;
@@ -7884,7 +8033,8 @@ body.show-msg-status-hover .message .content .msg-status {
     .incoming-call-name {
         flex: 1;
         min-width: 0;
-        overflow: hidden;
+        overflow: clip;
+        overflow-clip-margin: 20px;
         text-overflow: ellipsis;
         white-space: nowrap;
     }
@@ -9493,7 +9643,9 @@ body.streamer-mode #channel-name,
 body.streamer-mode #current-user,
 body.streamer-mode .username-sub,
 body.streamer-mode .mention-item-name,
-body.streamer-mode .mention-item-hint {
+body.streamer-mode .mention-item-hint,
+body.streamer-mode .upload-fab-name,
+body.streamer-mode .upload-fab-sub {
     filter: blur(4px);
     transition: filter 0.15s ease;
     user-select: none;
@@ -9513,7 +9665,9 @@ body.streamer-mode #channel-name:hover,
 body.streamer-mode #current-user:hover,
 body.streamer-mode .username-sub:hover,
 body.streamer-mode .mention-item-name:hover,
-body.streamer-mode .mention-item-hint:hover {
+body.streamer-mode .mention-item-hint:hover,
+body.streamer-mode .upload-fab-name:hover,
+body.streamer-mode .upload-fab-sub:hover {
     filter: none;
     user-select: auto;
 }
@@ -9594,7 +9748,8 @@ body.streamer-mode .settings-profile-avatar img,
 body.streamer-mode .profile-modal-avatar img,
 body.streamer-mode .mention-item-avatar img,
 body.streamer-mode .mention-item-avatar,
-body.streamer-mode .dm-avatar {
+body.streamer-mode .dm-avatar,
+body.streamer-mode .upload-fab-row:not([data-upload-fab-row="download"]) .upload-fab-avatar {
     filter: blur(6px) brightness(0.6);
     transition: filter 0.15s ease;
 }
@@ -9607,8 +9762,17 @@ body.streamer-mode .settings-profile-avatar img:hover,
 body.streamer-mode .profile-modal-avatar img:hover,
 body.streamer-mode .mention-item-avatar img:hover,
 body.streamer-mode .mention-item-avatar:hover,
-body.streamer-mode .dm-avatar:hover {
+body.streamer-mode .dm-avatar:hover,
+body.streamer-mode .upload-fab-row:not([data-upload-fab-row="download"]) .upload-fab-avatar:hover {
     filter: none;
+}
+
+/* Blur live captions in streamer mode (names and spoken text) */
+body.streamer-mode .captions-panel .captions-live,
+body.streamer-mode .captions-panel .captions-line {
+    filter: blur(4px);
+    transition: filter 0.15s ease;
+    user-select: none;
 }
 
 
@@ -9655,7 +9819,8 @@ body.streamer-mode .dm-avatar:hover {
 }
 .voice-bar-name {
     font-weight: 600;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -9815,7 +9980,8 @@ body.streamer-mode .dm-avatar:hover {
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
 }
 .voice-pip-un {
@@ -10447,7 +10613,8 @@ video.remote-video-tile.mirrored {
 }
 .dm-call-header-title {
     min-width: 0;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -10649,7 +10816,8 @@ body.e2e-pip-active .e2e-pip-wrap * {
     display: flex; align-items: center; gap: 6px;
     font-size: 13px; color: var(--text-primary, #e0e0e0);
     min-width: 0;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
 }
 .dm-call-self {
     display: flex; gap: 8px;
@@ -10750,7 +10918,8 @@ body.e2e-pip-active .e2e-pip-wrap * {
     justify-content: space-between;
 }
 .dm-mini-bar-name {
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -10801,7 +10970,8 @@ body.e2e-pip-active .e2e-pip-wrap * {
 }
 .incoming-call-name {
     min-width: 0;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -10962,7 +11132,8 @@ body.e2e-pip-active .e2e-pip-wrap * {
     font-size: 12px;
     color: var(--text-secondary, #ccc);
     white-space: nowrap;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
     flex: 1;
     min-width: 0;
@@ -13274,7 +13445,8 @@ body.e2e-pip-active .e2e-pip-wrap * {
     font-weight: 600;
     font-size: 13px;
     white-space: nowrap;
-    overflow: hidden;
+    overflow: clip;
+    overflow-clip-margin: 20px;
     text-overflow: ellipsis;
 }
 .upload-fab-sub {

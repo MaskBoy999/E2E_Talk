@@ -12,6 +12,7 @@
     var minTrayEl = document.getElementById('min-tray');
     var pinCertEl = document.getElementById('pin-cert');
     var certInfoEl = document.getElementById('cert-info');
+    var certQrEl = document.getElementById('cert-qr');
     var launchErrEl = document.getElementById('launch-error');
     var pinHintEl = document.getElementById('pin-hint');
 
@@ -26,6 +27,23 @@
 
     function shortFp(fp) {
         return fp.slice(0, 8) + '…' + fp.slice(-8);
+    }
+
+    // First-contact verification: show the full certificate fingerprint and a
+    // QR of it so a second trusted device can scan and compare before trusting.
+    function showCertFingerprint(url, fp) {
+        certInfoEl.style.display = 'block';
+        certInfoEl.textContent = 'Certificate fingerprint (SHA-256): ' + fp;
+        if (!certQrEl) return;
+        try {
+            var qr = qrcode(0, 'M');
+            qr.addData('e2e-chat-cert-v1|' + url + '|' + fp);
+            qr.make();
+            certQrEl.innerHTML = qr.createImgTag(4, 8);
+            certQrEl.style.display = 'block';
+        } catch (_) {
+            certQrEl.style.display = 'none';
+        }
     }
 
     function setStatus(kind, text) {
@@ -74,8 +92,7 @@
             if (cfg && typeof cfg.auto_start === 'boolean') autoStartEl.checked = cfg.auto_start;
             if (cfg && typeof cfg.minimize_to_tray === 'boolean') minTrayEl.checked = cfg.minimize_to_tray;
             if (cfg && cfg.pinned_cert_sha256) {
-                certInfoEl.style.display = 'block';
-                certInfoEl.textContent = 'Trusted certificate: ' + shortFp(cfg.pinned_cert_sha256);
+                showCertFingerprint(cfg.server_url || '', cfg.pinned_cert_sha256);
             }
             if (IS_ANDROID) {
                 // No tray and no autostart on Android — those two toggles do nothing.
@@ -129,8 +146,7 @@
             // can see (and later verify) exactly what they are pinning.
             if (r && r.ok) {
                 invoke('probe_certificate', { url: url }).then(function (fp) {
-                    certInfoEl.style.display = 'block';
-                    certInfoEl.textContent = 'Certificate fingerprint (SHA-256): ' + shortFp(fp);
+                    showCertFingerprint(url, fp);
                 }).catch(function () {});
             }
         }).catch(function (e) {

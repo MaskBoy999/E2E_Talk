@@ -98,14 +98,16 @@ test.describe('5.4 device verification (SAS)', () => {
   test('marking verified pins the key, and a later key change then warns', async ({ browser }) => {
     const { a, b, ctxA, ctxB, userA, userB } = await twoUsers(browser);
     try {
-      // B's real published key, as A sees it.
-      const realKey = await a.evaluate(async (id: string) => {
+      // B's real published keys, as A sees them.
+      const real = await a.evaluate(async (id: string) => {
         const r = await authFetch('/api/identity/' + encodeURIComponent(id), {
           headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
-        return (await r.json()).identity_public_key;
+        const d = await r.json();
+        return { x: d.identity_public_key, pq: d.identity_pq_public_key };
       }, userB.id);
-      expect(typeof realKey).toBe('string');
+      expect(typeof real.x).toBe('string');
+      expect(typeof real.pq).toBe('string');
 
       const res = await a.evaluate(async ({ id, key }: { id: string; key: string }) => {
         (window as any).__toasts = [];
@@ -118,11 +120,11 @@ test.describe('5.4 device verification (SAS)', () => {
         document.getElementById('device-verify-confirm')!.click();
         await new Promise((r) => setTimeout(r, 50));
         const stored = localStorage.getItem('e2e_verified_fp_' + id);
-        // Now the peer's key changes underneath us (a re-install, or an attack).
-        const changed = (window as any).E2ECrypto.arrayBufferToBase64(new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]));
-        (window as any).verifyOrWarnFingerprint(id, changed);
-        return { sas, stored, toasts: (window as any).__toasts, realKeyStillOk: !!key };
-      }, { id: userB.id, key: realKey });
+        // Now the peer's PQ key changes underneath us (a re-install, or an attack).
+        const changedPq = (window as any).E2ECrypto.arrayBufferToBase64(new Uint8Array(1184).fill(7));
+        const mismatchAllowed = (window as any).verifyOrWarnFingerprint(id, key, changedPq);
+        return { sas, stored, toasts: (window as any).__toasts, mismatchAllowed, realKeyStillOk: !!key };
+      }, { id: userB.id, key: real.x });
 
       // Verified: the fingerprint we just displayed is what got pinned...
       expect(res.stored).toBeTruthy();
@@ -131,13 +133,14 @@ test.describe('5.4 device verification (SAS)', () => {
         const r = await authFetch('/api/identity/' + encodeURIComponent(id), {
           headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
         });
-        const k = (await r.json()).identity_public_key;
-        return (window as any).E2ECrypto.computeFingerprint(
-          new Uint8Array((window as any).E2ECrypto.base64ToArrayBuffer(k)));
+        const d = await r.json();
+        return (window as any).E2ECrypto.computeIdentityFingerprint(
+          d.identity_public_key, d.identity_pq_public_key);
       }, userB.id);
       expect(res.stored).toBe(expected);
-      // A changed key is now flagged (TOFU reads the same store).
+      // A changed key is now flagged and blocked (TOFU reads the same store).
       expect(res.toasts.join(' ')).toContain('identity key changed');
+      expect(res.mismatchAllowed).toBe(false);
       expect(res.sas.digits).toBeTruthy();
     } finally {
       await ctxA.close();

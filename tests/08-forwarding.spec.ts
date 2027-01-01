@@ -223,6 +223,7 @@ test.describe('Step 8: Message Forwarding', () => {
         // Verify forward modal shows channels
         await page.waitForSelector('#forward-modal', { state: 'visible', timeout: 5000 });
         const listItems = page.locator('#forward-channel-list .forward-channel-item');
+        await expect(listItems.first()).toBeVisible({ timeout: 15000 });
         const count = await listItems.count();
         expect(count).toBeGreaterThan(0);
 

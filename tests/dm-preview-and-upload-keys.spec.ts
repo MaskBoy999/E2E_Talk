@@ -89,10 +89,17 @@ test.describe('the DM list preview and the upload dialog keys', () => {
         const incoming = await (await page2.request.get(`${BASE}/api/friends/requests/incoming`, {
             headers: { Authorization: `Bearer ${bobToken}` },
         })).json();
-        await page2.request.post(`${BASE}/api/friends/requests/accept`, {
+        const accRes = await page2.request.post(`${BASE}/api/friends/requests/accept`, {
             headers: { Authorization: `Bearer ${bobToken}`, 'Content-Type': 'application/json' },
             data: { request_id: incoming[0].id },
         });
+        const accData = await accRes.json();
+        if (accData && accData.dm_channel_id) {
+            await page2.evaluate(async ({ dmId, otherId }: any) => {
+                if (typeof loadDmConversations === 'function') await loadDmConversations();
+                if (typeof ensureDmKey === 'function') await ensureDmKey(dmId, otherId, 5000);
+            }, { dmId: accData.dm_channel_id, otherId: incoming[0].from_user_id });
+        }
 
         const bobUser = await (await page.request.get(`${BASE}/api/user/${bob}`, {
             headers: { Authorization: `Bearer ${aliceToken}` },
@@ -118,7 +125,8 @@ test.describe('the DM list preview and the upload dialog keys', () => {
             });
             const data = await res.json();
             const other = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
-            const enc = E2ECrypto.encryptDm('Hello from the preview test', dmChannelId, kp.privateKey, other);
+            const myId = JSON.parse(localStorage.getItem('user') || '{}').id;
+            const enc = E2ECrypto.encryptDm('Hello from the preview test', dmChannelId, kp.privateKey, other, E2ECrypto.messageAad('dm', dmChannelId, myId));
             ws.send(JSON.stringify({
                 type: 'dm_send',
                 dm_channel_id: dmChannelId,

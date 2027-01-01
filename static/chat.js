@@ -111,25 +111,45 @@ async function ensureHmacKey() {
     }
 }
 
-// TOFU fingerprint verification: when fetching an identity public key,
-// check against a previously-verified fingerprint. Shows a warning on
-// mismatch (potential MITM). First-use: stores fingerprint automatically.
-function verifyOrWarnFingerprint(userId, publicKeyB64) {
-    if (!userId || !publicKeyB64 || !E2ECrypto || !E2ECrypto.computeFingerprint) return;
+// TOFU fingerprint verification over BOTH identity halves (X25519 + ML-KEM).
+// Returns false on mismatch so callers can block sending/decrypting. First use
+// pins the fingerprint automatically (trust on first use).
+function verifyOrWarnFingerprint(userId, publicKeyB64, pqPublicKeyB64) {
+    if (!userId || !publicKeyB64 || !pqPublicKeyB64 || !E2ECrypto || !E2ECrypto.computeIdentityFingerprint) return false;
     try {
-        var pubBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(publicKeyB64));
-        var currentFp = E2ECrypto.computeFingerprint(pubBytes);
+        var currentFp = E2ECrypto.computeIdentityFingerprint(publicKeyB64, pqPublicKeyB64);
         var verifiedFp = E2ECrypto.getVerifiedFingerprint(userId);
         if (verifiedFp) {
             if (verifiedFp !== currentFp) {
-                showToast('⚠ Security warning: identity key changed for ' + userId + '. Possible MITM attack.');
+                showToast('⚠ Security warning: identity key changed for ' + userId + '. Sending is blocked. Re-verify this contact.');
                 console.warn('FINGERPRINT MISMATCH for', userId, '- expected', verifiedFp, 'got', currentFp);
+                return false;
             }
         } else {
-            // First use: auto-verify (Trust On First Use)
             E2ECrypto.verifyFingerprint(userId, currentFp);
         }
-    } catch (_) {}
+        return true;
+    } catch (_) { return false; }
+}
+
+// One place every peer identity fetch goes through: verify the hybrid login
+// signature, then enforce the pinned fingerprint. Returns null on any failure.
+async function fetchVerifiedIdentity(userId) {
+    if (!userId) return null;
+    try {
+        var res = await authFetch('/api/identity/' + encodeURIComponent(userId));
+        if (!res.ok) return null;
+        var data = await res.json();
+        var signedOk = await E2ECrypto.verifyIdentityBundle(data);
+        if (!signedOk) {
+            showToast('⚠ Security error: identity signature is invalid for ' + userId + '.');
+            return null;
+        }
+        if (!verifyOrWarnFingerprint(userId, data.identity_public_key, data.identity_pq_public_key)) {
+            return null;
+        }
+        return data;
+    } catch (_) { return null; }
 }
 
 let ws = null;
@@ -1122,18 +1142,16 @@ async function fetchDmConversationProfile(userId, dmChannelId) {
             otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(conv.other_public_key));
         } else {
             try {
-                var _idRes = await authFetch('/api/identity/' + encodeURIComponent(userId));
-                if (_idRes.ok) {
-                    var _idData = await _idRes.json();
-                    if (_idData.identity_public_key) {
-                        otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_idData.identity_public_key));
-                        conv.other_public_key = _idData.identity_public_key;
-                    }
+                var _idData = await fetchVerifiedIdentity(userId);
+                if (_idData && _idData.identity_public_key) {
+                    otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_idData.identity_public_key));
+                    conv.other_public_key = _idData.identity_public_key;
                 }
             } catch (_) {}
         }
         if (!otherPubKey) return;
-        var dmKey = E2ECrypto.getDmKey(dmChannelId, identity.privateKey, otherPubKey);
+        await ensureDmKey(dmChannelId, userId, 3000);
+        var dmKey = E2ECrypto.getDmKey(dmChannelId);
         if (!dmKey) return;
         var res = await fetch('/api/profile/' + encodeURIComponent(userId) + '/conversation/dm/' + encodeURIComponent(dmChannelId), {
             headers: { 'Authorization': 'Bearer ' + token() },
@@ -1200,9 +1218,8 @@ async function sendProfileKeySync(dmChannelId, conv) {
     }
     if (!otherPubKey) {
         try {
-            var res = await authFetch('/api/identity/' + conv.other_user_id);
-            if (res.ok) {
-                var data = await res.json();
+            var data = await fetchVerifiedIdentity(conv.other_user_id);
+            if (data && data.identity_public_key) {
                 otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
                 // Cache for future use
                 conv.other_public_key = data.identity_public_key;
@@ -1210,6 +1227,8 @@ async function sendProfileKeySync(dmChannelId, conv) {
         } catch (e) {}
     }
     if (!otherPubKey) return;
+    await ensureDmKey(dmChannelId, conv && conv.other_user_id, 3000);
+    if (!E2ECrypto.getDmKey(dmChannelId)) return;
     try {
         var payload = {
             type: 'profile_key_sync',
@@ -2877,9 +2896,7 @@ function statusMemberRowHtml(userId) {
     var avatarHtml = picUrl
         ? '<img class="mst-avatar-img" src="' + escapeAttr(picUrl) + '" alt="">'
         : '<span class="mst-avatar-initial">' + escapeHtml(displayName.charAt(0).toUpperCase()) + '</span>';
-    var nameStyle = sanitizeCssColor(color)
-        ? ' style="color:' + escapeAttr(sanitizeCssColor(color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(color, borderColor)) + '"'
-        : '';
+    var nameStyle = displayNameStyleAttr(color, borderColor);
     return '<div class="mst-row">' +
         '<span class="mst-avatar">' + avatarHtml + '</span>' +
         '<span class="mst-name"' + nameStyle + '>' + escapeHtml(displayName) + '</span>' +
@@ -3375,7 +3392,7 @@ function resolveSearchSenderName(r, senderId) {
             try {
                 var k = dmSearchKey(r.dm_channel_id);
                 if (k) {
-                    var _dd = E2ECrypto.decryptMessage(r.encrypted_sender_username, r.sender_username_nonce, k);
+                    var _dd = E2ECrypto.decryptSenderUsername(r.encrypted_sender_username, r.sender_username_nonce, k);
                     if (_dd) return _dd;
                 }
             } catch (_) {}
@@ -3389,7 +3406,10 @@ function resolveSearchSenderName(r, senderId) {
 async function decryptSearchDm(r) {
     var k = dmSearchKey(r.dm_channel_id);
     if (!k) return null;
-    try { return E2ECrypto.decryptMessage(r.encrypted_content, r.nonce, k); } catch (_) { return null; }
+    try {
+        var senderId = r.sender_user_id || r.sender_id;
+        return E2ECrypto.decryptMessage(r.encrypted_content, r.nonce, k, E2ECrypto.messageAad('dm', r.dm_channel_id, senderId));
+    } catch (_) { return null; }
 }
 
 async function renderSearchResults(results) {
@@ -3448,7 +3468,11 @@ async function renderSearchResults(results) {
         var snippet = '';
         var dec = null;
         if (r.dm_channel_id) dec = await decryptSearchDm(r);
-        else if (r.server_id) { try { dec = tryDecryptWithAllKeys(r.server_id, r.encrypted_content, r.nonce); } catch (_) {} }
+        else if (r.server_id) {
+            try {
+                dec = tryDecryptMessageWithAllKeys(r.server_id, r.encrypted_content, r.nonce, r.channel_id || currentChannelId, senderId);
+            } catch (_) {}
+        }
         if (dec) {
             snippet = extractSearchableText(dec).replace(/\s+/g, ' ').trim();
             if (snippet.length > 140) snippet = snippet.substring(0, 140) + '…';
@@ -3687,7 +3711,7 @@ async function loadPinsList() {
                 } catch (_) {}
             } else if (currentServerId) {
                 try {
-                    text = tryDecryptWithAllKeys(currentServerId, m.encrypted_content, m.nonce);
+                    text = tryDecryptMessageWithAllKeys(currentServerId, m.encrypted_content, m.nonce, m.channel_id || currentChannelId, m.sender_user_id || m.sender_id);
                 } catch (_) {}
             }
             if (!text) text = '[encrypted]';
@@ -3730,12 +3754,13 @@ async function decryptDmMessageForDisplay(m) {
     var rawSenderId = m.sender_user_id || (currentDmOtherUser && currentDmOtherUser.id) || user.id;
     var otherId = rawSenderId === user.id ? (currentDmOtherUser && currentDmOtherUser.id) : rawSenderId;
     if (!otherId) return null;
+    var dmIdForAad = m.dm_channel_id || currentDmChannelId;
+    await ensureDmKey(dmIdForAad, otherId, 3000);
     try {
-        var r = await authFetch('/api/identity/' + encodeURIComponent(otherId));
-        if (!r.ok) return null;
-        var d = await r.json();
+        var d = await fetchVerifiedIdentity(otherId);
+        if (!d) return null;
         var senderPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(d.identity_public_key));
-        return E2ECrypto.decryptDm(m.encrypted_content, m.nonce, m.dm_channel_id || currentDmChannelId, kp.privateKey, senderPubKey, m.message_nonce);
+        return E2ECrypto.decryptDm(m.encrypted_content, m.nonce, dmIdForAad, kp.privateKey, senderPubKey, m.message_nonce, E2ECrypto.messageAad('dm', dmIdForAad, m.sender_user_id || m.sender_id));
     } catch (_) {
         return null;
     }
@@ -8400,6 +8425,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 publicKey: E2ECrypto.arrayBufferToBase64(kp.publicKey),
                 privateKey: E2ECrypto.arrayBufferToBase64(kp.privateKey),
             };
+            try {
+                var pqkp = E2ECrypto.getIdentityPqKeyPair();
+                payload.identity.pqPublicKey = E2ECrypto.arrayBufferToBase64(pqkp.publicKey);
+                payload.identity.pqPrivateKey = E2ECrypto.arrayBufferToBase64(pqkp.secretKey);
+            } catch (_) {}
         } catch (_) {}
         // Settings mirror: anything that smells like auth material (session
         // token, storage bootstrap, key blobs) is skipped by construction —
@@ -8444,7 +8474,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var out = [];
                 (Array.isArray(rows) ? rows : []).forEach(function (m) {
                     var text = null;
-                    try { text = tryDecryptWithAllKeys(ch2.server_id, m.encrypted_content, m.nonce); } catch (_) {}
+                    try { text = tryDecryptMessageWithAllKeys(ch2.server_id, m.encrypted_content, m.nonce, ch2.id, m.sender_user_id || m.sender_id); } catch (_) {}
                     out.push({ id: m.id, t: m.timestamp, sender: m.sender_user_id || null, text: text });
                 });
                 payload.messages.channels[ch2.id] = out;
@@ -8456,9 +8486,8 @@ document.addEventListener('DOMContentLoaded', () => {
             var dm = payload.conversations.dms[di];
             try {
                 if (!dm.other_user_id) continue;
-                var ires = await authFetch('/api/identity/' + encodeURIComponent(dm.other_user_id));
-                if (!ires.ok) continue;
-                var idata = await ires.json();
+                var idata = await fetchVerifiedIdentity(dm.other_user_id);
+                if (!idata) continue;
                 var otherPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idata.identity_public_key));
                 var myKp = E2ECrypto.getIdentityKeyPair(user && user.id);
                 if (!myKp) continue;
@@ -8468,7 +8497,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 var dout = [];
                 (Array.isArray(drows) ? drows : []).forEach(function (m) {
                     var text = null;
-                    try { text = E2ECrypto.decryptDm(m.encrypted_content, m.nonce, dm.id, myKp.privateKey, otherPub, m.message_nonce); } catch (_) {}
+                    try { text = E2ECrypto.decryptDm(m.encrypted_content, m.nonce, dm.id, myKp.privateKey, otherPub, m.message_nonce, E2ECrypto.messageAad('dm', dm.id, m.sender_user_id || m.sender_id)); } catch (_) {}
                     dout.push({ id: m.id, t: m.timestamp, sender: m.sender_user_id || null, text: text });
                 });
                 payload.messages.dms[dm.id] = dout;
@@ -10188,7 +10217,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (_msg.channelId && _msg.serverId) {
                             var encKey = E2ECrypto.getServerKey(_msg.serverId);
                             if (!encKey) return;
-                            var encrypted = E2ECrypto.encryptMessage(_msg.text, encKey);
+                            var encrypted = E2ECrypto.encryptMessage(_msg.text, encKey, E2ECrypto.messageAad('channel', _msg.channelId, user.id));
                             var payload = {
                                 type: 'message_send',
                                 channel_id: _msg.channelId,
@@ -10262,9 +10291,11 @@ document.addEventListener('DOMContentLoaded', () => {
                         } else if (_msg.dmChannelId && _msg.dmOtherUserId) {
                             var kp = E2ECrypto.getIdentityKeyPair();
                             if (!kp) return;
-                            authFetch('/api/identity/' + encodeURIComponent(_msg.dmOtherUserId)).then(function (r) { return r.json(); }).then(function (data) {
+                            fetchVerifiedIdentity(_msg.dmOtherUserId).then(async function (data) {
+                                if (!data) return;
+                                if (!(await ensureDmKey(_msg.dmChannelId, _msg.dmOtherUserId, 5000))) return;
                                 var otherPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
-                                var encrypted = E2ECrypto.encryptDm(_msg.text, _msg.dmChannelId, kp.privateKey, otherPub);
+                                var encrypted = E2ECrypto.encryptDm(_msg.text, _msg.dmChannelId, kp.privateKey, otherPub, E2ECrypto.messageAad('dm', _msg.dmChannelId, user.id));
                                 var payload = {
                                     type: 'dm_send',
                                     dm_channel_id: _msg.dmChannelId,
@@ -10273,7 +10304,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                     message_nonce: encrypted.messageNonce || null,
                                 };
                                 try {
-                                    var _dmk = E2ECrypto.getDmKey(_msg.dmChannelId, kp.privateKey, otherPub);
+                                    var _dmk = E2ECrypto.getDmKey(_msg.dmChannelId);
                                     if (_dmk) {
                                         var _dmtoks = E2ECrypto.searchTokensForText(extractSearchableText(_msg.text), [_dmk]);
                                         if (_dmtoks.length) payload.search_tokens = _dmtoks;
@@ -13311,6 +13342,8 @@ function trackUnreadMention(serverId, channelId, dmChannelId, messageId, senderU
     // Skip notification if the sender's DM is muted (cross-mute)
     if (senderId && isUserMuted(senderId)) return;
     if (channelId && serverId) {
+        // Skip ghost notifications for servers that no longer exist.
+        if (Array.isArray(servers) && servers.length && !servers.some(function (s) { return s && s.id === serverId; })) return;
         // Server channel mention/reply
         if (channelId === currentChannelId && serverId === currentServerId) return;
         unreadMentionsByServer[serverId] = (unreadMentionsByServer[serverId] || 0) + 1;
@@ -13716,7 +13749,7 @@ function renderMentionsInbox() {
             else if (diffMin < 1440) timeStr = Math.floor(diffMin / 60) + 'h';
             else timeStr = Math.floor(diffMin / 1440) + 'd';
         } catch (_) { timeStr = ''; }
-        html += '<div class="mention-inbox-item" data-server-id="' + (item.serverId || '') + '" data-channel-id="' + (item.channelId || '') + '" data-dm-channel-id="' + (item.dmChannelId || '') + '" data-message-id="' + item.messageId + '">' +
+        html += '<div class="mention-inbox-item" data-server-id="' + (item.serverId || '') + '" data-channel-id="' + (item.channelId || '') + '" data-dm-channel-id="' + (item.dmChannelId || '') + '" data-message-id="' + (item.messageId || '') + '">' +
             (senderAvatar || '<div class="' + iconClass + '">' + iconText + '</div>') +
             '<div class="mention-inbox-body">' +
                 '<div class="mention-inbox-title">' + escapeHtml(title) + '</div>' +
@@ -13738,6 +13771,7 @@ function setupMentionsInboxEvents() {
             var channelId = itemEl.dataset.channelId || null;
             var dmChannelId = itemEl.dataset.dmChannelId || null;
             var messageId = itemEl.dataset.messageId;
+            if (messageId === 'null' || messageId === 'undefined') messageId = '';
             closeMentionsInbox();
             if (messageId) navigateToMessage(serverId, channelId, dmChannelId, messageId);
         });
@@ -13877,7 +13911,8 @@ function updateChannelBadges() {
 
 // --- Channel Context Menu (Right-click to mute) ---
 
-function showDmContextMenu(e, dmChannelId, otherUsername) {
+function showDmContextMenu(e, dmChannelId, otherUsername, otherUserId) {
+    otherUserId = otherUserId || null;
     // Remove any existing context menu
     var existing = document.querySelector('.channel-context-menu');
     if (existing) existing.remove();
@@ -13915,6 +13950,57 @@ function showDmContextMenu(e, dmChannelId, otherUsername) {
         menu.remove();
     });
     menu.appendChild(clearItem);
+
+    // Remove friend (unfriend) with confirmation
+    var removeItem = document.createElement('div');
+    removeItem.className = 'context-menu-item context-menu-danger';
+    removeItem.textContent = 'Remove friend ' + (otherUsername || '');
+    removeItem.addEventListener('click', function () {
+        menu.remove();
+        document.removeEventListener('click', closeMenu);
+        var uid = otherUserId;
+        if (!uid) {
+            // Fall back to looking up the DM conversation
+            var conv = (typeof dmConversations !== 'undefined' ? dmConversations : []).find(function (c) { return c.dm_channel_id === dmChannelId; });
+            uid = conv ? conv.other_user_id : null;
+        }
+        if (uid) {
+            unfriend(uid, otherUsername || 'user');
+        }
+    });
+    menu.appendChild(removeItem);
+
+    // Block user (also unfriends them) with confirmation
+    var blockItem = document.createElement('div');
+    blockItem.className = 'context-menu-item context-menu-danger';
+    blockItem.textContent = 'Block ' + (otherUsername || 'user');
+    blockItem.addEventListener('click', async function () {
+        menu.remove();
+        document.removeEventListener('click', closeMenu);
+        var uid = otherUserId;
+        if (!uid) {
+            var conv = (typeof dmConversations !== 'undefined' ? dmConversations : []).find(function (c) { return c.dm_channel_id === dmChannelId; });
+            uid = conv ? conv.other_user_id : null;
+        }
+        if (!uid) return;
+        if (!(await uiConfirm('Block ' + (otherUsername || 'user') + '? They will be unfriended and their messages hidden.'))) return;
+        await blockUser(uid);
+        try {
+            await authFetch('/api/friends/remove', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ user_id: uid }),
+            });
+        } catch (_) {}
+        currentDmChannelId = null;
+        currentDmOtherUser = null;
+        if (document.getElementById('channel-name')) document.getElementById('channel-name').textContent = 'Select a conversation';
+        if (document.getElementById('message-input')) document.getElementById('message-input').disabled = true;
+        if (document.getElementById('send-btn')) document.getElementById('send-btn').disabled = true;
+        if (document.getElementById('message-list')) document.getElementById('message-list').innerHTML = '<div class="welcome">Select a conversation to start chatting</div>';
+        if (typeof loadDmConversations === 'function') await loadDmConversations();
+    });
+    menu.appendChild(blockItem);
 
     document.body.appendChild(menu);
 
@@ -14282,15 +14368,9 @@ function setupMentionAutocomplete() {
                 (picUrl ? '<img class="mention-item-avatar" src="' + escapeAttr(picUrl) + '" alt="">' : '<span class="mention-item-avatar"' + (mentionPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(mentionPicCacheKey) + '"' : '') + '>' + escapeHtml(initial) + '</span>') +
                 statusDot + '</span>';
             
-            // Display name with color and glow
-            var nameStyle = '';
-            // Only emit a style attribute for a color that validated: a rejected
-            // value must leave no `color:;` shell (and no attribute to break).
+            // Display name with color (when set) and always-on glow
             var mentionColor = sanitizeCssColor(m.color);
-            if (mentionColor) {
-                var shadow = m.border_color ? getDisplayNameTextShadow(mentionColor, m.border_color) : getDisplayNameTextShadow(mentionColor, null);
-                nameStyle = ' style="color:' + escapeAttr(mentionColor) + ';text-shadow:' + escapeAttr(shadow) + '"';
-            }
+            var nameStyle = displayNameStyleAttr(mentionColor, m.border_color || null);
             var nameHtml = '<span class="mention-item-name"' + nameStyle + '>' + escapeHtml(m.display_name) + '</span>';
             
             // Username hint (dimmed @username below the display name)
@@ -14913,6 +14993,15 @@ function connectWebSocket(t) {
                     }
                 }
                 break;
+            case 'dm_key_available':
+                if (data.dm_channel_id) {
+                    await fetchAndDecryptDmKey(data.dm_channel_id);
+                    await loadDmConversations();
+                    if (currentDmChannelId === data.dm_channel_id && currentDmOtherUser) {
+                        await loadDmMessages(data.dm_channel_id, currentDmOtherUser.id);
+                    }
+                }
+                break;
             case 'dm_new':
                 if (data.dm_channel_id && data.message) {
                     if (data.dm_channel_id === currentDmChannelId) {
@@ -14925,16 +15014,16 @@ function connectWebSocket(t) {
                         const kp = E2ECrypto.getIdentityKeyPair();
                         let otherPubKey = '';
                         if (currentDmOtherUser) {
+                            await ensureDmKey(data.dm_channel_id, currentDmOtherUser.id, 3000);
                             try {
-                                const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-                                const d = await res.json();
+                                const d = await fetchVerifiedIdentity(currentDmOtherUser.id);
+                                if (!d) throw new Error('identity verification failed');
                                 otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(d.identity_public_key));
-                                verifyOrWarnFingerprint(currentDmOtherUser.id, d.identity_public_key);
                                 // Reuse fetched otherPubKey to decrypt sender_username
                                 if (data.message.encrypted_sender_username && data.message.sender_username_nonce && kp) {
                                     try {
-                                        var dmKey = E2ECrypto.getDmKey(data.dm_channel_id, kp.privateKey, otherPubKey);
-                                        var decU = E2ECrypto.decryptMessage(data.message.encrypted_sender_username, data.message.sender_username_nonce, dmKey);
+                                        var dmKey = E2ECrypto.getDmKey(data.dm_channel_id);
+                                        var decU = E2ECrypto.decryptSenderUsername(data.message.encrypted_sender_username, data.message.sender_username_nonce, dmKey);
                                         if (decU) data.message.sender_username = decU;
                                     } catch (_) {}
                                 }
@@ -14990,7 +15079,7 @@ function connectWebSocket(t) {
                                     var _conv = dmConversations.find(function(c) { return c.dm_channel_id === data.dm_channel_id; });
                                     var _otherPub = (_conv && _conv.other_public_key) ? new Uint8Array(E2ECrypto.base64ToArrayBuffer(_conv.other_public_key)) : null;
                                     if (_kp && _otherPub) {
-                                        var _dec = E2ECrypto.decryptDm(data.message.encrypted_content, data.message.nonce, data.dm_channel_id, _kp.privateKey, _otherPub, data.message.message_nonce);
+                                        var _dec = E2ECrypto.decryptDm(data.message.encrypted_content, data.message.nonce, data.dm_channel_id, _kp.privateKey, _otherPub, data.message.message_nonce, E2ECrypto.messageAad('dm', data.dm_channel_id, data.message.sender_user_id || data.message.sender_id));
                                         if (_dec) _previewEl.textContent = _dec.substring(0, 40);
                                     }
                                 } catch (_) {}
@@ -15013,7 +15102,7 @@ function connectWebSocket(t) {
                                     return _cached ? new Uint8Array(E2ECrypto.base64ToArrayBuffer(_cached)) : null;
                                 })() : null;
                                 if (_kp && _otherPub) {
-                                    var _dec = E2ECrypto.decryptDm(data.message.encrypted_content, data.message.nonce, data.dm_channel_id, _kp.privateKey, _otherPub, data.message.message_nonce);
+                                    var _dec = E2ECrypto.decryptDm(data.message.encrypted_content, data.message.nonce, data.dm_channel_id, _kp.privateKey, _otherPub, data.message.message_nonce, E2ECrypto.messageAad('dm', data.dm_channel_id, data.message.sender_user_id || data.message.sender_id));
                                     if (_dec) dmPreviewEl.textContent = _dec.substring(0, 40);
                                 }
                             } catch (_) {}
@@ -15138,6 +15227,33 @@ function connectWebSocket(t) {
                     try { await refreshServerListData(); } catch (_) {}
                 }
                 break;
+            case 'member_timed_out': {
+                if (data.server_id) {
+                    applyMemberTimeoutUpdate(data.server_id, data.user_id, data.timed_out_until);
+                    if (user && data.user_id === user.id) {
+                        var _tUntil = Number(data.timed_out_until) || 0;
+                        flashToast('You have been timed out. You cannot send messages' + (_tUntil ? ' for ' + formatTimeoutRemaining(_tUntil * 1000 - Date.now()) : '') + '.', 'error');
+                    }
+                }
+                break;
+            }
+            case 'member_timeout_removed': {
+                if (data.server_id) {
+                    applyMemberTimeoutUpdate(data.server_id, data.user_id, 0);
+                    if (user && data.user_id === user.id) {
+                        flashToast('Your timeout was removed.', 'success');
+                    }
+                }
+                break;
+            }
+            case 'timeout_blocked': {
+                if (data.server_id) {
+                    setMyTimeout(data.server_id, data.timed_out_until);
+                    var _tbUntil = Number(data.timed_out_until) || 0;
+                    flashToast('You are timed out and cannot send messages' + (_tbUntil ? ' for ' + formatTimeoutRemaining(_tbUntil * 1000 - Date.now()) : '') + '.', 'error');
+                }
+                break;
+            }
             case 'member_kicked':
             case 'member_banned':
             case 'member_left':
@@ -15451,20 +15567,11 @@ function connectWebSocket(t) {
                 // Broadcast PFP/banner keys to the new friend via the newly created DM channel
                 broadcastProfileKeySyncToAllDms();
                 // Auto-select the new DM conversation and send profile keys.
-                // by_user_id is the accepting user's ID, from_user_id is the original sender.
-                // Both users can find the right conversation by looking for the other person's ID.
-                var _acceptingUserId = data.by_user_id;
-                var _senderUserId = data.from_user_id;
-                var _myId = user ? user.id : '';
-                var newConv = null;
-                // We are the sender: the new friend is the accepting user (by_user_id)
-                if (_myId === _senderUserId && _acceptingUserId) {
-                    newConv = dmConversations.find(function(c) { return c.other_user_id === _acceptingUserId; });
-                }
-                // We are the acceptor: the new friend is the sender (from_user_id)
-                if (!newConv && _myId === _acceptingUserId && _senderUserId) {
-                    newConv = dmConversations.find(function(c) { return c.other_user_id === _senderUserId; });
-                }
+                // The event carries the dm_channel_id directly — by_user_id and
+                // from_user_id are HMAC'd and cannot be matched against raw ids.
+                var newConv = data.dm_channel_id
+                    ? dmConversations.find(function(c) { return c.dm_channel_id === data.dm_channel_id; })
+                    : null;
                 // Fallback: last conversation
                 if (!newConv && dmConversations.length > 0) {
                     newConv = dmConversations[dmConversations.length - 1];
@@ -15545,9 +15652,8 @@ function connectWebSocket(t) {
                         }
                         if (!otherPubKeySync) {
                             try {
-                                var idRes = await authFetch('/api/identity/' + data.user_id);
-                                if (idRes.ok) {
-                                    var idData = await idRes.json();
+                                var idData = await fetchVerifiedIdentity(data.user_id);
+                                if (idData && idData.identity_public_key) {
                                     otherPubKeySync = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idData.identity_public_key));
                                 }
                             } catch (e) {}
@@ -16312,6 +16418,137 @@ async function ensureIdentityKeys() {
     }
 }
 
+var _dmKeyFetchInFlight = {};
+
+// Fetch this user's wrapped copies of a DM conversation key, open the newest
+// one with the identity key (bound to DM channel id + version), and cache it.
+async function fetchAndDecryptDmKey(dmChannelId) {
+    if (!dmChannelId) return false;
+    try {
+        const res = await authFetch('/api/dm/' + encodeURIComponent(dmChannelId) + '/keys');
+        if (!res.ok) return false;
+        const entries = await res.json();
+        if (!Array.isArray(entries) || entries.length === 0) return false;
+        const identity = E2ECrypto.getIdentityKeyPair();
+        if (!identity) return false;
+        entries.sort(function(a, b) { return (a.version || 0) - (b.version || 0); });
+        const highestKnown = E2ECrypto.getDmKeyVersion(dmChannelId) || 0;
+        var best = null;
+        for (const entry of entries) {
+            const ver = Number(entry.version);
+            if (!Number.isInteger(ver) || ver < 1) continue;
+            if (highestKnown && ver < highestKnown) continue;
+            try {
+                const key = E2ECrypto.envelopeDecrypt(
+                    entry.encrypted_key,
+                    identity.privateKey,
+                    new Uint8Array(E2ECrypto.base64ToArrayBuffer(entry.sender_public_key)),
+                    entry.nonce,
+                    null,
+                    E2ECrypto.dmKeyBinding(dmChannelId, ver)
+                );
+                if (key) best = { key: key, version: ver };
+            } catch (_) {}
+        }
+        if (!best) return false;
+        E2ECrypto.saveDmKey(dmChannelId, best.key, best.version);
+        return true;
+    } catch (_) { return false; }
+}
+
+// Wrap a DM key to one member (self or the other participant) with a hybrid
+// envelope bound to the DM channel id + version, and upload it.
+async function uploadDmKeyForUser(dmChannelId, targetUserId, keyBytes, version) {
+    const identity = E2ECrypto.getIdentityKeyPair();
+    if (!identity) return false;
+    var recipientPub = null;
+    var recipientPq = null;
+    if (targetUserId === user.id) {
+        recipientPub = identity.publicKey;
+    } else {
+        const idData = await fetchVerifiedIdentity(targetUserId);
+        if (!idData || !idData.identity_public_key || !idData.identity_pq_public_key) return false;
+        recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idData.identity_public_key));
+        recipientPq = E2ECrypto.pqPublicKeyFromB64(idData.identity_pq_public_key);
+    }
+    try {
+        const encrypted = E2ECrypto.envelopeEncrypt(keyBytes, recipientPub, identity.privateKey, recipientPq, 'dm-key', E2ECrypto.dmKeyBinding(dmChannelId, version));
+        const res = await authFetch('/api/dm/' + encodeURIComponent(dmChannelId) + '/keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                user_id: targetUserId,
+                encrypted_key: encrypted.ciphertext,
+                sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
+                nonce: encrypted.nonce,
+                version: version,
+            }),
+        });
+        return res.ok;
+    } catch (_) { return false; }
+}
+
+// Make sure this device holds the DM key for a conversation. Fetches the
+// wrapped copy from the server; if none exists and this user is the DM's key
+// creator, generates the one random key and uploads a wrapped copy for both
+// members. The other participant waits briefly for the creator's upload.
+async function ensureDmKey(dmChannelId, otherUserId, maxWaitMs) {
+    if (!dmChannelId) return null;
+    var existing = E2ECrypto.getDmKey(dmChannelId);
+    if (existing) return existing;
+    if (_dmKeyFetchInFlight[dmChannelId]) return _dmKeyFetchInFlight[dmChannelId];
+    _dmKeyFetchInFlight[dmChannelId] = (async function() {
+        try {
+            if (await fetchAndDecryptDmKey(dmChannelId)) return E2ECrypto.getDmKey(dmChannelId);
+            var conv = dmConversations.find(function(c) { return c && c.dm_channel_id === dmChannelId; });
+            // Resolve the conversation (and its creator) even when the list has
+            // not been loaded yet, so the creator can be identified reliably.
+            if (!conv || !conv.creator_id) {
+                try {
+                    const _r = await authFetch('/api/dm/conversations');
+                    if (_r.ok) {
+                        const _list = await _r.json();
+                        if (Array.isArray(_list)) {
+                            dmConversations = _list;
+                            conv = dmConversations.find(function(c) { return c && c.dm_channel_id === dmChannelId; });
+                        }
+                    }
+                } catch (_) {}
+            }
+            if (!otherUserId && conv) otherUserId = conv.other_user_id;
+            if (!user || !user.id || !otherUserId || otherUserId === user.id) return null;
+            var creatorId = conv && conv.creator_id ? conv.creator_id : null;
+            // Only the conversation creator (the friend-request accepter) may
+            // create/upload the key. The other side only fetches and retries,
+            // and shows a waiting state until the creator's copy lands.
+            if (creatorId !== user.id) {
+                var waitMs = typeof maxWaitMs === 'number' ? maxWaitMs : 1200;
+                var attempts = Math.max(1, Math.ceil(waitMs / 300));
+                for (var i = 0; i < attempts; i++) {
+                    await new Promise(function(r) { setTimeout(r, 300); });
+                    if (await fetchAndDecryptDmKey(dmChannelId)) return E2ECrypto.getDmKey(dmChannelId);
+                }
+                return null;
+            }
+            var key = E2ECrypto.generateSymmetricKey();
+            var version = 1;
+            var okPeer = await uploadDmKeyForUser(dmChannelId, otherUserId, key, version);
+            var okSelf = await uploadDmKeyForUser(dmChannelId, user.id, key, version);
+            if (!okSelf || !okPeer) {
+                // Another device of this account may have created the key first
+                // (same version). Use that copy instead of ours.
+                if (await fetchAndDecryptDmKey(dmChannelId)) return E2ECrypto.getDmKey(dmChannelId);
+                return null;
+            }
+            E2ECrypto.saveDmKey(dmChannelId, key, version);
+            return key;
+        } finally {
+            delete _dmKeyFetchInFlight[dmChannelId];
+        }
+    })();
+    return _dmKeyFetchInFlight[dmChannelId];
+}
+
 async function fetchAndDecryptServerKey(serverId) {
     // Skip key_needed broadcast when the user has disabled the refresh heartbeat
     // or the keys-refresh action specifically. Pass ?skip_key_needed=1 so the server
@@ -16337,29 +16574,26 @@ async function fetchAndDecryptServerKey(serverId) {
         const identity = E2ECrypto.getIdentityKeyPair();
         if (!identity) return false;
 
+        const highestKnown = E2ECrypto.getServerKeyVersion(serverId);
         var decrypted = [];
         for (const entry of keys) {
+            const ver = Number(entry.version);
+            if (!Number.isInteger(ver) || ver < 1) continue;
+            // Rollback protection: ignore any entry older than the newest key
+            // version this device has already accepted for this server.
+            if (highestKnown && ver < highestKnown) continue;
             var serverKey = null;
-            // Try authenticated envelopeDecrypt first (new streamlined format)
             try {
                 serverKey = E2ECrypto.envelopeDecrypt(
                     entry.encrypted_key,
                     identity.privateKey,
                     new Uint8Array(E2ECrypto.base64ToArrayBuffer(entry.sender_public_key)),
-                    entry.nonce
+                    entry.nonce,
+                    null,
+                    E2ECrypto.serverKeyBinding(serverId, ver)
                 );
-            } catch (_) {
-                // Fallback: try old ephemeral envelopeDecryptRaw
-                try {
-                    serverKey = E2ECrypto.envelopeDecryptRaw(
-                        entry.encrypted_key,
-                        entry.nonce,
-                        entry.sender_public_key,
-                        identity.privateKey
-                    );
-                } catch (_) {}
-            }
-            if (serverKey) decrypted.push(serverKey);
+            } catch (_) {}
+            if (serverKey) decrypted.push({ key: serverKey, version: ver });
         }
         if (!decrypted.length) return false;
 
@@ -16380,13 +16614,15 @@ async function fetchAndDecryptServerKey(serverId) {
         if (openCanary) {
             var found = -1;
             for (var di = decrypted.length - 1; di >= 0; di--) {
-                if (openCanary(decrypted[di])) { found = di; break; }
+                if (openCanary(decrypted[di].key)) { found = di; break; }
             }
             if (found >= 0) lastGood = found;
         }
         // saveServerKey pushes the current key to history before overwriting,
         // preserving all versions the client can decrypt
-        for (var dj = 0; dj <= lastGood; dj++) E2ECrypto.saveServerKey(serverId, decrypted[dj]);
+        for (var dj = 0; dj <= lastGood; dj++) {
+            E2ECrypto.saveServerKey(serverId, decrypted[dj].key, decrypted[dj].version);
+        }
         // Immediate blob save — crash-resilient: server key just written.
         try { saveKeyBlobToServer(); } catch (_) {}
         return true;
@@ -16509,9 +16745,26 @@ async function rotateServerKey(serverId) {
         } catch (_) {}
     }
 
+    // Determine the next logical key version from both local state and the
+    // server's existing rows so a fresh device cannot reuse an old version.
+    var maxVersion = E2ECrypto.getServerKeyVersion(serverId) || 0;
+    try {
+        const existingRes = await authFetch(`/api/servers/${serverId}/keys?skip_key_needed=1`);
+        if (existingRes.ok) {
+            const existing = await existingRes.json();
+            if (Array.isArray(existing)) {
+                for (const e of existing) {
+                    const v = Number(e.version);
+                    if (Number.isInteger(v) && v > maxVersion) maxVersion = v;
+                }
+            }
+        }
+    } catch (_) {}
+    var newVersion = maxVersion + 1;
+
     // Generate a new server key
     const newKey = E2ECrypto.generateSymmetricKey();
-    E2ECrypto.saveServerKey(serverId, newKey);
+    E2ECrypto.saveServerKey(serverId, newKey, newVersion);
     // Immediate blob save — crash-resilient: new server key just generated.
     try { saveKeyBlobToServer(); } catch (_) {}
 
@@ -16524,43 +16777,29 @@ async function rotateServerKey(serverId) {
     const members = await membersRes.json();
     if (!Array.isArray(members) || members.length === 0) return false;
 
-    // Upload all keys (old versions + new) for each member
-    const allKeys = E2ECrypto.getAllServerKeys(serverId);
-    // allKeys[0] is the current key (the old one, before saveServerKey was called),
-    // allKeys[1..] are older versions from history.
-    // The newKey was just saved as current, so it's NOT in allKeys yet.
-    // Actually, let me re-build: saveServerKey was already called with newKey,
-    // pushing the old key to history. So getAllServerKeys returns:
-    //   [newKey, oldKey, olderKey, ...]
-    // We need to upload ALL except the newest (which is the replacement).
-    // Wait — we want all VERSIONS uploaded. Let me just upload all keys from getAllServerKeys.
-    
+    // Old rows (and old versions) already exist on the server and are kept;
+    // upload the new rotation key with its bound version to every member.
     var uploadCount = 0;
-    // Upload old keys (all versions from localStorage)
-    for (var vi = 0; vi < allKeys.length; vi++) {
-        var keyToUpload = allKeys[vi];
-        for (const member of members) {
-            try {
-                const recipientRes = await authFetch(`/api/identity/${member.id}`);
-                if (!recipientRes.ok) continue;
-                const recipientData = await recipientRes.json();
-                if (!recipientData.identity_public_key) continue;
-                const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                const encrypted = E2ECrypto.envelopeEncrypt(keyToUpload, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
-                const keyRes = await authFetch(`/api/servers/${serverId}/keys`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        user_id: member.id,
-                        encrypted_key: encrypted.ciphertext,
-                        sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
-                        nonce: encrypted.nonce,
-                    }),
-                });
-                if (keyRes.ok) uploadCount++;
-            } catch (e) {
-                console.error('Failed to upload key for member', member.id, e);
-            }
+    for (const member of members) {
+        try {
+            const recipientData = await fetchVerifiedIdentity(member.id);
+            if (!recipientData || !recipientData.identity_public_key) continue;
+            const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
+            const encrypted = E2ECrypto.envelopeEncrypt(newKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key', E2ECrypto.serverKeyBinding(serverId, newVersion));
+            const keyRes = await authFetch(`/api/servers/${serverId}/keys`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    user_id: member.id,
+                    encrypted_key: encrypted.ciphertext,
+                    sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
+                    nonce: encrypted.nonce,
+                    version: newVersion,
+                }),
+            });
+            if (keyRes.ok) uploadCount++;
+        } catch (e) {
+            console.error('Failed to upload key for member', member.id, e);
         }
     }
 
@@ -16646,22 +16885,26 @@ async function uploadServerKeyForUser(serverId, targetUserId) {
     const identity = E2ECrypto.getIdentityKeyPair();
     if (!identity) return false;
 
-    const recipientRes = await authFetch(`/api/identity/${targetUserId}`);
-    if (!recipientRes.ok) return false;
-    const recipientData = await recipientRes.json();
+    const recipientData = await fetchVerifiedIdentity(targetUserId);
+    if (!recipientData) return false;
     const recipientPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
 
     const allKeys = E2ECrypto.getAllServerKeys(serverId);
+    const allVersions = E2ECrypto.getAllServerKeyVersions(serverId);
     if (!allKeys || allKeys.length === 0) return false;
 
-    // Upload ALL known key versions for the new member so they can decrypt old messages.
-    // getAllServerKeys() lists the current key first and then the history oldest-first,
-    // and the server numbers each new row MAX(version)+1, so the loop runs backwards:
-    // oldest history first, the current key last (and therefore as the newest row).
+    // Upload every known key version in ascending version order so the new
+    // member can decrypt old messages and the newest version lands last.
+    var entries = [];
+    for (var vi = 0; vi < allKeys.length; vi++) {
+        entries.push({ key: allKeys[vi], version: Number(allVersions[vi]) || 0 });
+    }
+    entries.sort(function(a, b) { return a.version - b.version; });
     var anySuccess = false;
-    for (var vi = allKeys.length - 1; vi >= 0; vi--) {
+    for (const entry of entries) {
+        if (!Number.isInteger(entry.version) || entry.version < 1) continue;
         try {
-            const encrypted = E2ECrypto.envelopeEncrypt(allKeys[vi], recipientPubKey, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
+            const encrypted = E2ECrypto.envelopeEncrypt(entry.key, recipientPubKey, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key', E2ECrypto.serverKeyBinding(serverId, entry.version));
             const res = await authFetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -16670,11 +16913,12 @@ async function uploadServerKeyForUser(serverId, targetUserId) {
                     encrypted_key: encrypted.ciphertext,
                     sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                     nonce: encrypted.nonce,
+                    version: entry.version,
                 }),
             });
             if (res.ok) anySuccess = true;
         } catch (e) {
-            console.error('Failed to upload key v' + (vi + 1) + ' for user', targetUserId, e);
+            console.error('Failed to upload key v' + entry.version + ' for user', targetUserId, e);
         }
     }
     return anySuccess;
@@ -16694,6 +16938,8 @@ async function uploadServerKeysForOwnedServers() {
         if (!s.is_owner) continue;
         const serverKey = E2ECrypto.getServerKey(s.id);
         if (!serverKey) continue;
+        const serverKeyVersion = E2ECrypto.getServerKeyVersion(s.id);
+        if (!(serverKeyVersion >= 1)) continue;
 
         try {
             const membersRes = await authFetch(`/api/servers/${s.id}/members`);
@@ -16704,12 +16950,10 @@ async function uploadServerKeysForOwnedServers() {
             for (const member of members) {
                 if (member.id === user.id) continue;
                 try {
-                    const recipientRes = await authFetch(`/api/identity/${member.id}`);
-                    if (!recipientRes.ok) continue;
-                    const recipientData = await recipientRes.json();
-                    if (!recipientData.identity_public_key) continue;
+                    const recipientData = await fetchVerifiedIdentity(member.id);
+                    if (!recipientData || !recipientData.identity_public_key) continue;
                     const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(recipientData.identity_public_key));
-                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key');
+                    const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key', E2ECrypto.serverKeyBinding(s.id, serverKeyVersion));
                     await authFetch(`/api/servers/${s.id}/keys`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -16718,6 +16962,7 @@ async function uploadServerKeysForOwnedServers() {
                             encrypted_key: encrypted.ciphertext,
                             sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                             nonce: encrypted.nonce,
+                            version: serverKeyVersion,
                         }),
                     });
                 } catch (_) {}
@@ -16753,6 +16998,20 @@ async function loadServers() {
         } catch (_) { serverGroups = []; }
         renderServerList();
         restoreMentionState();
+        // Prune ghost mention entries that point at servers which no longer exist.
+        try {
+            var _validServerIds = {};
+            (servers || []).forEach(function (s) { if (s && s.id) _validServerIds[s.id] = true; });
+            mentionItems = (mentionItems || []).filter(function (item) {
+                return !item || !item.serverId || _validServerIds[item.serverId];
+            });
+            for (var _sid in unreadMentionsByServer) {
+                if (unreadMentionsByServer.hasOwnProperty(_sid) && _sid !== '__missed__' && !_validServerIds[_sid]) {
+                    delete unreadMentionsByServer[_sid];
+                }
+            }
+            saveMentionState();
+        } catch (_) {}
         updateServerBadges();
         updateChannelBadges();
         updateDmStripBadge();
@@ -19121,13 +19380,10 @@ async function loadMoreDmMessages(dmChannelId) {
             otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(conv.other_public_key));
         } else if (conv) {
             try {
-                var _idRes = await authFetch('/api/identity/' + encodeURIComponent(conv.other_user_id));
-                if (_idRes.ok) {
-                    var _idData = await _idRes.json();
-                    if (_idData.identity_public_key) {
-                        otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_idData.identity_public_key));
-                        conv.other_public_key = _idData.identity_public_key;
-                    }
+                var _idData = await fetchVerifiedIdentity(conv.other_user_id);
+                if (_idData && _idData.identity_public_key) {
+                    otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_idData.identity_public_key));
+                    conv.other_public_key = _idData.identity_public_key;
                 }
             } catch (_) {}
         }
@@ -19202,6 +19458,20 @@ function tryDecryptWithAllKeys(serverId, ciphertextB64, nonceB64) {
     for (var i = 0; i < allKeys.length; i++) {
         try {
             var dec = E2ECrypto.decryptMessage(ciphertextB64, nonceB64, allKeys[i]);
+            if (dec) return dec;
+        } catch (_) {}
+    }
+    return null;
+}
+
+// Decrypt a channel message ciphertext with the conversation + sender AAD.
+function tryDecryptMessageWithAllKeys(serverId, ciphertextB64, nonceB64, channelId, senderId) {
+    if (!serverId || !channelId || !senderId) return null;
+    var aad = E2ECrypto.messageAad('channel', channelId, senderId);
+    var keys = E2ECrypto.getAllServerKeys(serverId);
+    for (var i = 0; i < keys.length; i++) {
+        try {
+            var dec = E2ECrypto.decryptMessage(ciphertextB64, nonceB64, keys[i], aad);
             if (dec) return dec;
         } catch (_) {}
     }
@@ -19412,7 +19682,7 @@ async function appendMessage(msg) {
     let extraEmojis = null; // emoji refs embedded in message payload by sender
     if (msg.encrypted_content && msg.nonce && currentChannelId && currentServerId) {
         try {
-            textContent = tryDecryptWithAllKeys(currentServerId, msg.encrypted_content, msg.nonce);
+            textContent = tryDecryptMessageWithAllKeys(currentServerId, msg.encrypted_content, msg.nonce, msg.channel_id || currentChannelId, msg.sender_user_id || msg.sender_id);
             // Verify message signature if present
 
             // Decrypt and cache sender's profile picture key from message
@@ -19527,7 +19797,7 @@ async function appendMessage(msg) {
     if (replyTo) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
-                    (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
+                    displayNameStyleAttr(replyTo.sender_color, replyTo.sender_border_color) + '>' +
                     (replyPicUrl ? '<img class="reply-author-pic u-bc5ebd57" src="' + escapeAttr(replyPicUrl) + '" alt="" >' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
@@ -19550,8 +19820,9 @@ async function appendMessage(msg) {
         if (forwardData.preview_content && forwardData.preview_nonce) {
             try {
                 // Decrypt preview with currentServerId (the server we're viewing) since the preview
-                // was encrypted with the target server key when the forward was sent.
-                let previewText = currentServerId ? tryDecryptWithAllKeys(currentServerId, forwardData.preview_content, forwardData.preview_nonce) : null;
+                // was encrypted with the target server key when the forward was sent; it carries
+                // the same channel + sender AAD as the outer forwarded message.
+                let previewText = currentServerId ? tryDecryptMessageWithAllKeys(currentServerId, forwardData.preview_content, forwardData.preview_nonce, msg.channel_id || currentChannelId, msg.sender_user_id || msg.sender_id) : null;
                 let previewEmojis = null;
                 try {
                     const parsed = JSON.parse(previewText);
@@ -19685,7 +19956,7 @@ async function appendMessage(msg) {
                 '<div class="avatar">' + initial + '</div>')) +
         '<div class="content">' +
             '<div class="header">' +
-                '<span class="display-name"' + (sanitizeCssColor(senderColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(senderColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(senderColor, senderBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
+                '<span class="display-name"' + displayNameStyleAttr(senderColor, senderBorderColor) + '>' + escapeHtml(displayName) + '</span>' +
                 (isPinned ? '<span class="pin-badge" title="Pinned message">' + icon('pin') + '</span>' : '') +
             '</div>' +
             wrappedContent +
@@ -20373,6 +20644,20 @@ document.addEventListener('click', function() {
 
 
 async function navigateToMessage(serverId, channelId, dmChannelId, messageId) {
+    // Guard against "ghost" entries (e.g. missed-summary items) that carry no
+    // resolvable target — never try to select a null/missing server.
+    if (!serverId && !channelId && !dmChannelId) return;
+    if (serverId && !servers.some(function (s) { return s.id === serverId; })) {
+        try { await loadServers(); } catch (_) {}
+        if (!servers.some(function (s) { return s.id === serverId; })) {
+            // Prune stale ghost entries pointing at this missing server.
+            mentionItems = mentionItems.filter(function (item) { return item.serverId !== serverId; });
+            if (unreadMentionsByServer && unreadMentionsByServer[serverId]) delete unreadMentionsByServer[serverId];
+            try { saveMentionState(); } catch (_) {}
+            try { updateMentionsBadge(); } catch (_) {}
+            return;
+        }
+    }
     window.focus();
     // DM jump: dmChannelId is passed explicitly by every call site
     // (notifications, mentions inbox, toast, forward label).
@@ -20834,8 +21119,15 @@ function handleEdit(messageId, msgDiv) {
                     if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');;
                     return;
                 }
-                const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-                const data = await res.json();
+                const data = await fetchVerifiedIdentity(currentDmOtherUser.id);
+                if (!data) {
+                    textarea.remove(); btnRow.remove();
+                    if (oldText) setDisplay(oldText, ''); oldText.classList.remove('u-cb458930');
+                    if (oldReply) setDisplay(oldReply, ''); oldReply.classList.remove('u-cb458930');
+                    if (oldForward) setDisplay(oldForward, ''); oldForward.classList.remove('u-cb458930');
+                    if (actionsEl) setDisplay(actionsEl, ''); actionsEl.classList.remove('u-cb458930');
+                    return;
+                }
                 const otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
                 // Preserve existing GIF/sticker data beside the new text
                 let plaintext = newText;
@@ -20857,7 +21149,7 @@ function handleEdit(messageId, msgDiv) {
                 if (pendingReply) payload.reply_to = pendingReply;
                 if (emojiRefs.length > 0) payload.emojis = emojiRefs;
                 plaintext = JSON.stringify(payload);
-                const encrypted = E2ECrypto.encryptDm(plaintext, currentDmChannelId, kp.privateKey, otherPubKey);
+                const encrypted = E2ECrypto.encryptDm(plaintext, currentDmChannelId, kp.privateKey, otherPubKey, E2ECrypto.messageAad('dm', currentDmChannelId, user.id));
                 var dmEditPayload = {
                     type: 'dm_edit',
                     message_id: messageId,
@@ -20915,7 +21207,7 @@ function handleEdit(messageId, msgDiv) {
                 if (emojiRefs.length > 0) payload.emojis = emojiRefs;
                 plaintext = JSON.stringify(payload);
                 var editChannelKey = E2ECrypto.getServerKey(currentServerId);
-                const encrypted = editChannelKey ? E2ECrypto.encryptMessage(plaintext, editChannelKey) : null;
+                const encrypted = editChannelKey ? E2ECrypto.encryptMessage(plaintext, editChannelKey, E2ECrypto.messageAad('channel', currentChannelId, user.id)) : null;
                 var channelEditPayload = {
                     type: 'message_edit',
                     message_id: messageId,
@@ -21005,11 +21297,10 @@ async function handleEditedMessage(msg, mode) {
                 if (kp) {
                     try {
                         var rawSenderId = msg.sender_user_id || (currentDmOtherUser && currentDmOtherUser.id);
-                        var senderPubRes = await authFetch('/api/identity/' + encodeURIComponent(rawSenderId));
-                        if (senderPubRes.ok) {
-                            var senderPubData = await senderPubRes.json();
+                        var senderPubData = await fetchVerifiedIdentity(rawSenderId);
+                        if (senderPubData) {
                             var senderPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(senderPubData.identity_public_key));
-                            decrypted = E2ECrypto.decryptDm(msg.encrypted_content, msg.nonce, dmChannelId, kp.privateKey, senderPubKey, msg.message_nonce);
+                            decrypted = E2ECrypto.decryptDm(msg.encrypted_content, msg.nonce, dmChannelId, kp.privateKey, senderPubKey, msg.message_nonce, E2ECrypto.messageAad('dm', dmChannelId, msg.sender_user_id || msg.sender_id));
                         }
                     } catch (_e) {}
                 }
@@ -21019,7 +21310,7 @@ async function handleEditedMessage(msg, mode) {
         // Try channel decryption: use the server key from currentServerId
         if (!decrypted && currentServerId) {
             try {
-                decrypted = tryDecryptWithAllKeys(currentServerId, msg.encrypted_content, msg.nonce);
+                decrypted = tryDecryptMessageWithAllKeys(currentServerId, msg.encrypted_content, msg.nonce, msg.channel_id || currentChannelId, msg.sender_user_id || msg.sender_id);
             } catch (_e) {}
         }
 
@@ -21353,7 +21644,7 @@ async function executeDmForwardToChannel(targetServerId, targetChannelId) {
         const previewEmojiRefs = collectEmojiRefsFromMsgEl(msgDiv, originalText);
         if (fwdDmTargetKey && (originalText || previewEmojiRefs.length > 0)) {
             const previewPlaintext = JSON.stringify({ type: 'text', text: originalText || '', emojis: previewEmojiRefs });
-            previewEncrypted = E2ECrypto.encryptMessage(previewPlaintext, fwdDmTargetKey);
+            previewEncrypted = E2ECrypto.encryptMessage(previewPlaintext, fwdDmTargetKey, E2ECrypto.messageAad('channel', targetChannelId, user.id));
         }
 
         const forwardPayload = {
@@ -21380,7 +21671,7 @@ async function executeDmForwardToChannel(targetServerId, targetChannelId) {
         }
 
         // Use the key fetched at the top of this try block
-        const encrypted = fwdDmTargetKey ? E2ECrypto.encryptMessage(JSON.stringify(forwardPayload), fwdDmTargetKey) : null;
+        const encrypted = fwdDmTargetKey ? E2ECrypto.encryptMessage(JSON.stringify(forwardPayload), fwdDmTargetKey, E2ECrypto.messageAad('channel', targetChannelId, user.id)) : null;
         if (encrypted) {
             ws.send(JSON.stringify({
                 type: 'message_send',
@@ -21485,7 +21776,7 @@ async function executeForward(targetServerId, targetServerName, targetChannelId,
         let previewEncrypted = null;
         if (fwdTargetKey && (previewText || previewEmojiRefs.length > 0)) {
             const previewPlaintext = JSON.stringify({ type: 'text', text: previewText || '', emojis: previewEmojiRefs });
-            previewEncrypted = E2ECrypto.encryptMessage(previewPlaintext, fwdTargetKey);
+            previewEncrypted = E2ECrypto.encryptMessage(previewPlaintext, fwdTargetKey, E2ECrypto.messageAad('channel', targetChannelId, user.id));
         }
         const sourceChannelId = currentChannelId;
 
@@ -21515,7 +21806,7 @@ async function executeForward(targetServerId, targetServerName, targetChannelId,
         }
 
         // Use the key fetched at the top of this try block
-        const encrypted = fwdTargetKey ? E2ECrypto.encryptMessage(JSON.stringify(forwardPayload), fwdTargetKey) : null;
+        const encrypted = fwdTargetKey ? E2ECrypto.encryptMessage(JSON.stringify(forwardPayload), fwdTargetKey, E2ECrypto.messageAad('channel', targetChannelId, user.id)) : null;
         if (encrypted) {
             ws.send(JSON.stringify({
                 type: 'message_send',
@@ -21544,6 +21835,13 @@ async function sendMessage() {
     if (!content || !currentChannelId || !currentServerId) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
+    var _myUntil = getMyTimeoutUntil(currentServerId);
+    if (_myUntil) {
+        updateTimeoutBanner();
+        flashToast('You are timed out. You cannot send messages for ' + formatTimeoutRemaining(_myUntil * 1000 - Date.now()) + '.', 'error');
+        return;
+    }
+
     if (!E2ECrypto.getServerKey(currentServerId)) {
         console.error('No server key available');
         return;
@@ -21571,7 +21869,7 @@ async function sendMessage() {
     try {
         encKey = E2ECrypto.getServerKey(currentServerId);
         if (!encKey) throw new Error('No channel key');
-        encrypted = E2ECrypto.encryptMessage(plaintext, encKey);
+        encrypted = E2ECrypto.encryptMessage(plaintext, encKey, E2ECrypto.messageAad('channel', currentChannelId, user.id));
     } catch (e) {
         console.error('Encryption failed:', e);
         return;
@@ -21706,6 +22004,7 @@ async function enterDmView() {
     setDisplay(document.getElementById('members-toggle'), 'none');
     document.getElementById('members-panel').classList.remove('open');
     membersPanelOpen = false;
+    updateTimeoutBanner();
     document.getElementById('channel-name').textContent = 'Select a conversation';
     document.getElementById('message-input').disabled = true;
     document.getElementById('send-btn').disabled = true;
@@ -21724,6 +22023,18 @@ async function loadDmConversations() {
     } catch (e) {
         dmConversations = [];
     }
+    // Ensure every DM's stored key is available before rendering previews or
+    // profiles. The conversation's creator generates it on first open.
+    var _dmKeyJobs = [];
+    if (Array.isArray(dmConversations)) {
+        for (var _ki = 0; _ki < dmConversations.length; _ki++) {
+            var _kc = dmConversations[_ki];
+            if (_kc && _kc.dm_channel_id && _kc.other_user_id) {
+                _dmKeyJobs.push(ensureDmKey(_kc.dm_channel_id, _kc.other_user_id, 800));
+            }
+        }
+    }
+    if (_dmKeyJobs.length) await Promise.allSettled(_dmKeyJobs);
     renderDmSidebar();
     loadMyFriendCode();
     // Prune stale unreadDms entries for channels that no longer exist
@@ -21770,9 +22081,7 @@ async function prefetchDmConversationProfiles() {
             if (!_conv || !_conv.other_user_id) return;
             if (_conv.other_public_key) return;
             _idFetches.push(
-                authFetch('/api/identity/' + encodeURIComponent(_conv.other_user_id)).then(function(resp) {
-                    if (resp && resp.ok) return resp.json();
-                }).then(function(data) {
+                fetchVerifiedIdentity(_conv.other_user_id).then(function(data) {
                     if (data && data.identity_public_key) {
                         _conv.other_public_key = data.identity_public_key;
                     }
@@ -21823,11 +22132,9 @@ function refreshDmSidebarItem(userId) {
         nameEl.textContent = displayName;
         var dmColor = (cacheEntry && cacheEntry.username_color) || null;
         var dmBorderColor = (cacheEntry && cacheEntry.username_border_color) || null;
-        if (dmColor) {
-            nameEl.style.color = dmColor;
-            nameEl.style.textShadow = getDisplayNameTextShadow(dmColor, dmBorderColor);
-            nameEl.classList.add('has-glow');
-        }
+        nameEl.style.color = dmColor || '';
+        nameEl.style.textShadow = getDisplayNameTextShadow(dmColor || '#4fc3f7', dmBorderColor);
+        nameEl.classList.add('has-glow');
     }
     // Update profile pic if cached
     var picFileId = (cacheEntry && cacheEntry.profile_picture_file_id) || conv.other_profile_picture_file_id;
@@ -21917,14 +22224,17 @@ function renderDmSidebar() {
             dmAvatarHtml = initial;
         }
         let preview = '';
-        if (c.last_message) {
+        if (!E2ECrypto.getDmKey(c.dm_channel_id)) {
+            preview = 'Waiting for conversation key...';
+        } else if (c.last_message) {
             try {
                 const kp = E2ECrypto.getIdentityKeyPair();
                 const decrypted = E2ECrypto.decryptDm(
                     c.last_message.encrypted_content, c.last_message.nonce,
                     c.dm_channel_id, kp.privateKey,
                     c.other_public_key ? new Uint8Array(E2ECrypto.base64ToArrayBuffer(c.other_public_key)) : null,
-                    c.last_message.message_nonce
+                    c.last_message.message_nonce,
+                    E2ECrypto.messageAad('dm', c.dm_channel_id, c.last_message.sender_user_id || c.last_message.sender_id)
                 );
                 try {
                     const parsed = JSON.parse(decrypted);
@@ -21995,7 +22305,7 @@ function renderDmSidebar() {
             // (it would keep a stale loading pulse over the rendered image).
             '<div class="dm-avatar' + (dmPicCacheKey ? ' profile-pic-target' : '') + '"' + (dmPicCacheKey && !dmPicUrl ? ' data-profile-pic-load="' + dmPicCacheKey + '"' : '') + '>' + dmAvatarHtml + '</div>' +
             '<div class="dm-info">' +
-                '<div class="dm-name' + (dmColor ? ' has-glow' : '') + '"' + (sanitizeCssColor(dmColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(dmColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(dmColor, dmBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</div>' +
+                '<div class="dm-name has-glow"' + displayNameStyleAttr(dmColor, dmBorderColor) + '>' + escapeHtml(displayName) + '</div>' +
                 '<div class="dm-preview' + (streamerMode ? ' streamer-hidden-preview' : '') + '">' + escapeHtml(preview) + '</div>' +
             '</div>' +
             callBadge +
@@ -22027,7 +22337,8 @@ function renderDmSidebar() {
             e.stopPropagation();
             var dmId = item.dataset.dmId;
             var username = item.dataset.username || 'user';
-            showDmContextMenu(e, dmId, username);
+            var userId = item.dataset.userId || null;
+            showDmContextMenu(e, dmId, username, userId);
         });
     });
     
@@ -22054,7 +22365,7 @@ function renderDmSidebar() {
                     return !!st.id;
                 },
                 onHold: function (x, y) {
-                    showDmContextMenu(window.touchMenuEvent(x, y), st.id, el.dataset.username || 'user');
+                    showDmContextMenu(window.touchMenuEvent(x, y), st.id, el.dataset.username || 'user', el.dataset.userId || null);
                 },
                 onDragStart: function (x, y) {
                     _dmTouchDragActive = true;
@@ -22501,10 +22812,7 @@ function updateDmWaitingBanner() {
         var wName = escapeHtml(otherName);
         var wUid = wc.waitingUserId || (currentDmOtherUser && currentDmOtherUser.id);
         var wCache = wUid && userDisplayNameCache[wUid];
-        if (wCache && wCache.username_color) {
-            var wStyle = 'color:' + sanitizeCssColor(wCache.username_color) + ';text-shadow:' + getDisplayNameTextShadow(wCache.username_color, wCache.username_border_color) + ';';
-            wName = '<span style="' + wStyle + '">' + wName + '</span>';
-        }
+        wName = '<span' + displayNameStyleAttr(wCache && wCache.username_color, wCache && wCache.username_border_color) + '>' + wName + '</span>';
         text.innerHTML = wName + ' is waiting for you to join the call';
     }
     if (joinBtn) joinBtn.textContent = 'Join Call';
@@ -22586,14 +22894,22 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
             }
         }
 
+        // Make sure this device has the conversation key before decrypting.
+        await ensureDmKey(dmChannelId, otherUserId, 5000);
+        if (!E2ECrypto.getDmKey(dmChannelId)) {
+            var _waitConv = dmConversations.find(function(c) { return c && c.dm_channel_id === dmChannelId; });
+            var _waitName = (_waitConv && _waitConv.other_username) || otherUserId || 'the other user';
+            list.innerHTML = '<div class="welcome">Waiting for the conversation key from ' + escapeHtml(_waitName) + '...</div>';
+            return;
+        }
+
         // Resolve the other user's identity key so we can decrypt messages.
         // If the fetch fails (e.g. the user has no public key yet),
         // fall back to showing encrypted placeholders.
         let otherPublicKey = null;
         try {
-            const otherUserRes = await authFetch('/api/identity/' + otherUserId);
-            if (otherUserRes.ok) {
-                const otherUserData = await otherUserRes.json();
+            const otherUserData = await fetchVerifiedIdentity(otherUserId);
+            if (otherUserData) {
                 if (otherUserData.identity_public_key) {
                     otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(otherUserData.identity_public_key));
                 }
@@ -22622,7 +22938,7 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
                     var _picIdEmpty = dmConv && (dmConv.other_profile_picture_file_id || (_cacheEmpty && _cacheEmpty.profile_picture_file_id));
                     var _picUrlEmpty = _picIdEmpty ? getProfilePicUrl(_picIdEmpty, otherUserId) : null;
                     var _headerPicEmpty = _picUrlEmpty ? '<div class="dm-header-pic-wrap"><img class="dm-chat-header-pic" src="' + _picUrlEmpty + '" alt=""></div>' : (_picIdEmpty ? '<div class="dm-header-pic-wrap"><div class="dm-chat-header-pic dm-chat-header-pic-load" data-profile-pic-load="' + otherUserId + ':' + _picIdEmpty + '">' + _dnEmpty.charAt(0).toUpperCase() + '</div></div>' : '');
-                    document.getElementById('channel-name').innerHTML = _headerPicEmpty + '<span' + (sanitizeCssColor(_colorEmpty) ? ' style="color:' + escapeAttr(sanitizeCssColor(_colorEmpty)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(_colorEmpty, _borderEmpty)) + '"' : '') + '>' + escapeHtml(_dnEmpty) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
+                    document.getElementById('channel-name').innerHTML = _headerPicEmpty + '<span' + displayNameStyleAttr(_colorEmpty, _borderEmpty) + '>' + escapeHtml(_dnEmpty) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
                     document.getElementById('unfriend-btn').addEventListener('click', function() { unfriend(otherUserId, dmConv ? dmConv.other_username : ''); });
                 }
                 return;
@@ -22636,7 +22952,7 @@ async function loadDmMessages(dmChannelId, otherUserId, skipBottomScroll) {
             var _picId2 = dmConv && (dmConv.other_profile_picture_file_id || (_cache2 && _cache2.profile_picture_file_id));
             var _picUrl2 = _picId2 ? getProfilePicUrl(_picId2, otherUserId) : null;
             var _headerPicHtml2 = _picUrl2 ? '<div class="dm-header-pic-wrap"><img class="dm-chat-header-pic" src="' + _picUrl2 + '" alt=""></div>' : (_picId2 ? '<div class="dm-header-pic-wrap"><div class="dm-chat-header-pic dm-chat-header-pic-load" data-profile-pic-load="' + otherUserId + ':' + _picId2 + '">' + _dn2.charAt(0).toUpperCase() + '</div></div>' : '');
-            var _headerHtml2 = _headerPicHtml2 + '<span' + (sanitizeCssColor(_color2) ? ' style="color:' + escapeAttr(sanitizeCssColor(_color2)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(_color2, _border2)) + '"' : '') + '>' + escapeHtml(_dn2) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
+            var _headerHtml2 = _headerPicHtml2 + '<span' + displayNameStyleAttr(_color2, _border2) + '>' + escapeHtml(_dn2) + '</span>' + dmPqBadgeHtml(otherUserId) + '<button class="btn-unfriend" id="unfriend-btn" title="Unfriend">Unfriend</button>';
             document.getElementById('channel-name').innerHTML = _headerHtml2;
             // Add presence dot to header pic
             var _hw2 = document.querySelector('#channel-name .dm-header-pic-wrap');
@@ -22863,7 +23179,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     if (msg.encrypted_content && msg.nonce && kp && otherPublicKey) {
         try {
             const dmId = msg.dm_channel_id || currentDmChannelId;
-            textContent = E2ECrypto.decryptDm(msg.encrypted_content, msg.nonce, dmId, kp.privateKey, otherPublicKey, msg.message_nonce);
+            textContent = E2ECrypto.decryptDm(msg.encrypted_content, msg.nonce, dmId, kp.privateKey, otherPublicKey, msg.message_nonce, E2ECrypto.messageAad('dm', dmId, msg.sender_user_id || msg.sender_id));
 
             // Decrypt and cache sender's profile picture key from DM message
             if (msg.encrypted_profile_key && msg.profile_key_nonce && msg.sender_profile_pic && msg.sender_id && kp && otherPublicKey) {
@@ -22977,7 +23293,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
     if (replyTo) {
         var replyPicUrl = replyTo.sender_profile_pic ? getProfilePicUrl(replyTo.sender_profile_pic, replyTo.sender_id) : null;
         contentHtml += '<div class="reply-quote" data-reply-to="' + escapeHtml(replyTo.message_id || '') + '">' +                '<span class="reply-author"' +
-                    (sanitizeCssColor(replyTo.sender_color) ? ' style="color:' + escapeAttr(sanitizeCssColor(replyTo.sender_color)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(replyTo.sender_color, replyTo.sender_border_color)) + '"' : '') + '>' +
+                    displayNameStyleAttr(replyTo.sender_color, replyTo.sender_border_color) + '>' +
                     (replyPicUrl ? '<img class="reply-author-pic u-bc5ebd57" src="' + escapeAttr(replyPicUrl) + '" alt="" >' : '') +
                     '@' + escapeHtml(replyTo.author || 'unknown') + '</span> ' +
             '<span class="reply-preview">' + (replyTo.preview ? renderEmojiText(replyTo.preview) : '') + '</span>' +
@@ -22998,7 +23314,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
         // Forward text preview (decrypt with DM keys)
         if (forwardData.preview_content && forwardData.preview_nonce && kp && otherPublicKey) {
             try {
-                let previewText = E2ECrypto.decryptDm(forwardData.preview_content, forwardData.preview_nonce, currentDmChannelId, kp.privateKey, otherPublicKey, forwardData.preview_message_nonce);
+                let previewText = E2ECrypto.decryptDm(forwardData.preview_content, forwardData.preview_nonce, msg.dm_channel_id || currentDmChannelId, kp.privateKey, otherPublicKey, forwardData.preview_message_nonce, E2ECrypto.messageAad('dm', msg.dm_channel_id || currentDmChannelId, msg.sender_user_id || msg.sender_id));
                 let previewEmojis = null;
                 try {
                     const parsed = JSON.parse(previewText);
@@ -23112,7 +23428,7 @@ async function appendDmMessage(msg, kp, otherPublicKey) {
                 '<div class="avatar">' + initial + '</div>')) +
         '<div class="content">' +
             '<div class="header">' +
-                '<span class="display-name"' + (sanitizeCssColor(senderColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(senderColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(senderColor, senderBorderColor)) + '"' : '') + '>' + escapeHtml(displayName) + '</span>' +
+                '<span class="display-name"' + displayNameStyleAttr(senderColor, senderBorderColor) + '>' + escapeHtml(displayName) + '</span>' +
                 (isPinned ? '<span class="pin-badge" title="Pinned message">' + icon('pin') + '</span>' : '') +
             '</div>' +
             wrappedContent +
@@ -23266,11 +23582,19 @@ async function sendDmMessage() {
 
     let otherPublicKey;
     try {
-        const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-        const data = await res.json();
+        const data = await fetchVerifiedIdentity(currentDmOtherUser.id);
+        if (!data) {
+            showToast('Identity key verification failed for this contact. Sending is blocked.');
+            return;
+        }
         otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
     } catch (e) {
         console.error('Failed to fetch other user key:', e);
+        return;
+    }
+
+    if (!(await ensureDmKey(currentDmChannelId, currentDmOtherUser.id, 5000))) {
+        showToast('Waiting for the conversation key from ' + currentDmOtherUser.username + '. Try again in a moment.');
         return;
     }
 
@@ -23287,7 +23611,7 @@ async function sendDmMessage() {
 
     var encrypted;
     try {
-        encrypted = E2ECrypto.encryptDm(plaintext, currentDmChannelId, kp.privateKey, otherPublicKey);
+        encrypted = E2ECrypto.encryptDm(plaintext, currentDmChannelId, kp.privateKey, otherPublicKey, E2ECrypto.messageAad('dm', currentDmChannelId, user.id));
     } catch (e) {
         console.error('DM encryption failed:', e);
         return;
@@ -23454,6 +23778,8 @@ async function loadMembers(serverId) {
         const res = await authFetch(`/api/servers/${serverId}/members`);
         const members = await res.json();
         currentServerMemberList = Array.isArray(members) ? members : [];
+        var _selfMember = currentServerMemberList.find(function (m) { return m && m.id === user.id; });
+        if (_selfMember) setMyTimeout(serverId, _selfMember.timed_out_until);
         const list = document.getElementById('member-list');
         list.innerHTML = '';
 
@@ -23462,25 +23788,26 @@ async function loadMembers(serverId) {
         const leaveBtn = document.getElementById('leave-server-btn');
         setDisplay(leaveBtn, ''); leaveBtn.classList.remove('u-cb458930');;
 
-        members.forEach(m => {
+        // Group/order: owner first, then by role height desc, then alphabetically.
+        var _isOwnerMember = function (m) { return m && m.role === 'owner'; };
+        members.sort(function (a, b) {
+            if (_isOwnerMember(a) !== _isOwnerMember(b)) return _isOwnerMember(a) ? -1 : 1;
+            var pa = (a && a.role_position) || 0;
+            var pb = (b && b.role_position) || 0;
+            if (pb !== pa) return pb - pa;
+            return String((a && a.username) || '').localeCompare(String((b && b.username) || ''));
+        });
+
+        // Batched rendering to avoid freezing on large member lists.
+        var _batchSize = 50;
+        var _renderMember = function (m) {
             const div = document.createElement('div');
             div.className = 'member-item';
             div.setAttribute('data-user-id', m.id);
             const initial = (m.username || '?').charAt(0).toUpperCase();
             const isMemberOwner = m.role === 'owner';
-            let actionBtns = '';
-            if (m.id !== user.id) {
-                if (canModerateMember(m, 'KICK_MEMBERS')) {
-                    actionBtns +=
-                        '<button class="btn-kick" data-action="kick" data-user-id="' + escapeAttr(m.id) + '" data-username="' + escapeAttr(m.username) + '" title="Kick"><svg class="ui-icon" width="12" height="12"><use href="#icon-close"/></svg></button>';
-                }
-                if (canModerateMember(m, 'BAN_MEMBERS')) {
-                    actionBtns +=
-                        '<button class="btn-ban" data-action="ban" data-user-id="' + escapeAttr(m.id) + '" data-username="' + escapeAttr(m.username) + '" title="Ban"><svg class="ui-icon" width="12" height="12"><use href="#icon-warning"/></svg></button>';
-                }
-            }
-            // Role circle: one per member, colored by their role, with the role
-            // name on hover. Only shown when roles are available.
+            var timedOutUntil = Number(m.timed_out_until) || 0;
+            var isTimedOut = timedOutUntil * 1000 > Date.now();
             var roleCircle = (window.ServerRoles && typeof ServerRoles.roleCircleHtml === 'function')
                 ? ServerRoles.roleCircleHtml(m) : '';
             var _mCache = userDisplayNameCache[m.id];
@@ -23496,18 +23823,16 @@ async function loadMembers(serverId) {
                 (memberPicFileId ?
                     '<div class="member-avatar' + (isMemberOwner ? ' owner' : '') + '" data-profile-pic-load="' + memberPicCacheKey + '">' + memberInitial + '</div>' :
                     '<div class="member-avatar' + (isMemberOwner ? ' owner' : '') + '">' + memberInitial + '</div>');
-            var memberNameClass = 'member-name' + (memberColor ? ' has-glow' : '');
-            var memberNameStyle = sanitizeCssColor(memberColor) ? ' style="color:' + escapeAttr(sanitizeCssColor(memberColor)) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(memberColor, memberBorderColor)) + '"' : '';
+            var memberNameClass = 'member-name has-glow';
+            var memberNameStyle = displayNameStyleAttr(memberColor, memberBorderColor);
             div.innerHTML =
                 memberAvatarHtml +
                 roleCircle +
                 '<div>' +
                     '<div class="' + memberNameClass + '"' + memberNameStyle + '>' + escapeHtml(memberDisplayName) + '</div>' +
                     (isMemberOwner ? '<div class="member-role">Owner</div>' : '') +
-                '</div>' +
-                '<div class="member-actions">' + actionBtns + '</div>';
-            // Right-click: assign this member's single role (roles ranked below
-            // your own only). Hidden for the owner and for anyone at/above you.
+                    (isTimedOut ? '<div class="member-role member-timeout-tag" data-timeout-until="' + timedOutUntil + '">Timed out</div>' : '') +
+                '</div>';
             div.addEventListener('contextmenu', function (e) {
                 if (!window.ServerRoles) return;
                 var roleItems = ServerRoles.memberContextMenuItems(m);
@@ -23517,10 +23842,9 @@ async function loadMembers(serverId) {
                 var items = roleItems.map(function (it) {
                     return {
                         label: it.label,
+                        icon: it.icon,
                         action: it.action || function () {},
                         danger: !!it.danger,
-                        // Carry section headers ("— Role —") through as disabled
-                        // so they render greyed out and cannot be clicked.
                         disabled: !!it.disabled,
                     };
                 });
@@ -23528,25 +23852,64 @@ async function loadMembers(serverId) {
             });
             div.setAttribute('data-role-position', String(m.role_position || 0));
             div.setAttribute('data-role-id', m.role_id || '');
-            list.appendChild(div);
-        });
-        // After rendering members, prefetch display names and PFPs — fetch when the
-        // cache entry is missing OR lacks the file keys (stale partial entries from
-        // earlier sessions must not block the fetch, or pfp/banner never appear in
-        // server channels until a DM fetch overwrites the cache).
-        var srvKey = E2ECrypto.getServerKey(serverId);
-        if (srvKey) {
-            for (var i = 0; i < members.length; i++) {
-                var m2 = members[i];
-                if (m2.id !== user.id) {
-                    var _cachedE = userDisplayNameCache[m2.id];
-                    if (!_cachedE || (!_cachedE.profile_picture_file_key && !_cachedE.profile_banner_file_key)) {
-                        fetchServerConversationProfile(m2.id, serverId, srvKey);
+            return div;
+        };
+
+        // Render in batches, yielding to the event loop between batches.
+        var _idx = 0;
+        var _lastRoleKey = null;
+        function _renderBatch() {
+            var frag = document.createDocumentFragment();
+            var count = 0;
+            while (_idx < members.length && count < _batchSize) {
+                var m = members[_idx];
+                // Group header when role changes.
+                var roleKey = (m.role === 'owner') ? 'owner' : (m.role_id || ('pos:' + (m.role_position || 0)));
+                if (roleKey !== _lastRoleKey) {
+                    _lastRoleKey = roleKey;
+                    var header = document.createElement('div');
+                    header.className = 'member-group-header';
+                    var rname = '';
+                    if (window.ServerRoles && m.role_id) {
+                        var r = ServerRoles.roleById(m.role_id);
+                        if (r && typeof ServerRoles.decryptRoleName === 'function') rname = ServerRoles.decryptRoleName(r);
+                    }
+                    if (!rname && m.role === 'owner') rname = 'Owner';
+                    header.textContent = rname || 'Members';
+                    header.style.cssText = 'padding:6px 8px;font-size:11px;font-weight:600;opacity:.7;text-transform:uppercase;';
+                    frag.appendChild(header);
+                }
+                frag.appendChild(_renderMember(m));
+                _idx++;
+                count++;
+            }
+            list.appendChild(frag);
+            if (_idx < members.length) {
+                setTimeout(_renderBatch, 0);
+            } else {
+                // prefetch etc handled after
+                _afterRenderMembers(members);
+            }
+        }
+        _renderBatch();
+
+        function _afterRenderMembers(members) {
+            // After rendering members, prefetch display names and PFPs
+            var srvKey = E2ECrypto.getServerKey(serverId);
+            if (srvKey) {
+                for (var i = 0; i < members.length; i++) {
+                    var m2 = members[i];
+                    if (m2.id !== user.id) {
+                        var _cachedE = userDisplayNameCache[m2.id];
+                        if (!_cachedE || (!_cachedE.profile_picture_file_key && !_cachedE.profile_banner_file_key)) {
+                            fetchServerConversationProfile(m2.id, serverId, srvKey);
+                        }
                     }
                 }
             }
+            updatePresenceDots();
         }
-        updatePresenceDots();
+        return;
     } catch (err) {
         console.error('Failed to load members:', err);
     }
@@ -23567,6 +23930,181 @@ function canModerateMember(member, permKey) {
     return ServerRoles.state.myPosition > (member.role_position || 0);
 }
 
+// ---- Text timeout (current user state + banner) ----
+var _myTimeouts = {}; // serverId -> unix seconds until which we are timed out
+var _timeoutBannerTimer = null;
+
+function getMyTimeoutUntil(serverId) {
+    var until = _myTimeouts[serverId] || 0;
+    if (until && until * 1000 <= Date.now()) {
+        delete _myTimeouts[serverId];
+        return 0;
+    }
+    return until;
+}
+
+function formatTimeoutRemaining(ms) {
+    var totalSec = Math.max(0, Math.ceil(ms / 1000));
+    var d = Math.floor(totalSec / 86400);
+    var h = Math.floor((totalSec % 86400) / 3600);
+    var m = Math.floor((totalSec % 3600) / 60);
+    var s = totalSec % 60;
+    if (d > 0) return d + 'd ' + h + 'h';
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+}
+
+function updateTimeoutBanner() {
+    var banner = document.getElementById('timeout-banner');
+    var textEl = document.getElementById('timeout-banner-text');
+    if (!banner) return;
+    var until = (viewMode === 'servers' && currentServerId) ? getMyTimeoutUntil(currentServerId) : 0;
+    if (!until) {
+        setDisplay(banner, 'none');
+        if (_timeoutBannerTimer) { clearInterval(_timeoutBannerTimer); _timeoutBannerTimer = null; }
+        return;
+    }
+    if (textEl) {
+        textEl.textContent = 'You are timed out. You cannot send messages for ' + formatTimeoutRemaining(until * 1000 - Date.now()) + '.';
+    }
+    setDisplay(banner, 'flex');
+    if (!_timeoutBannerTimer) {
+        _timeoutBannerTimer = setInterval(updateTimeoutBanner, 1000);
+    }
+}
+
+function setMyTimeout(serverId, until) {
+    if (!serverId) return;
+    until = Number(until) || 0;
+    if (until * 1000 > Date.now()) {
+        _myTimeouts[serverId] = until;
+    } else {
+        delete _myTimeouts[serverId];
+    }
+    updateTimeoutBanner();
+}
+
+// Reflect a timeout change on the member list and on the current user's banner.
+function applyMemberTimeoutUpdate(serverId, userId, until) {
+    until = Number(until) || 0;
+    var active = until * 1000 > Date.now() ? until : 0;
+    if (serverId === currentServerId) {
+        if (Array.isArray(currentServerMemberList)) {
+            for (var i = 0; i < currentServerMemberList.length; i++) {
+                if (currentServerMemberList[i] && currentServerMemberList[i].id === userId) {
+                    currentServerMemberList[i].timed_out_until = active || null;
+                    break;
+                }
+            }
+        }
+        document.querySelectorAll('.member-item[data-user-id="' + userId + '"]').forEach(function (el) {
+            var tag = el.querySelector('.member-timeout-tag');
+            if (active) {
+                if (!tag) {
+                    tag = document.createElement('div');
+                    tag.className = 'member-role member-timeout-tag';
+                    var nameWrap = el.querySelector('.member-name') && el.querySelector('.member-name').parentNode;
+                    if (nameWrap) nameWrap.appendChild(tag);
+                }
+                tag.textContent = 'Timed out';
+                tag.setAttribute('data-timeout-until', String(active));
+            } else if (tag) {
+                tag.remove();
+            }
+        });
+    }
+    if (user && userId === user.id) {
+        setMyTimeout(serverId, active);
+    }
+}
+
+// Timeout modal (Discord-style text mute).
+window.openTimeoutModal = function (member) {
+    if (!member) return;
+    var existing = document.getElementById('timeout-modal');
+    if (existing) existing.remove();
+    var modal = document.createElement('div');
+    modal.id = 'timeout-modal';
+    modal.className = 'timeout-modal';
+    var times = [1, 5, 10, 15, 30, 60, 1440, 10080];
+    var currentUntil = Number(member.timed_out_until) || 0;
+    var activeUntil = currentUntil * 1000 > Date.now() ? currentUntil : 0;
+    var btns = times.map(function (m) {
+        var label = (m < 60) ? (m + ' min') : (m < 1440) ? ((m / 60) + ' h') : ((m / 1440) + ' d');
+        return '<button type="button" class="timeout-opt" data-minutes="' + m + '">' + label + '</button>';
+    }).join('');
+    var statusHtml = activeUntil
+        ? '<div class="timeout-status">Currently timed out for <strong>' + escapeHtml(formatTimeoutRemaining(activeUntil * 1000 - Date.now())) + '</strong>.</div>'
+        : '';
+    modal.innerHTML =
+        '<div class="timeout-modal-card" role="dialog" aria-modal="true" aria-label="Timeout member">' +
+            '<div class="timeout-modal-head">' +
+                '<h3>Timeout ' + escapeHtml(member.username || '') + '</h3>' +
+                '<p class="timeout-modal-sub">They can read messages but cannot send them. The timeout stays if they rejoin.</p>' +
+            '</div>' +
+            statusHtml +
+            '<div class="timeout-presets">' + btns + '</div>' +
+            '<div class="timeout-custom-row">' +
+                '<input type="number" id="timeout-custom" class="timeout-custom-input" placeholder="Custom minutes" min="1" inputmode="numeric">' +
+                '<button type="button" id="timeout-custom-btn" class="timeout-btn timeout-btn-primary">Apply</button>' +
+            '</div>' +
+            '<div class="timeout-modal-foot">' +
+                '<button type="button" id="timeout-cancel" class="timeout-btn timeout-btn-ghost">Cancel</button>' +
+                '<button type="button" id="timeout-remove" class="timeout-btn timeout-btn-danger">Remove timeout</button>' +
+            '</div>' +
+        '</div>';
+    document.body.appendChild(modal);
+    function close() {
+        modal.remove();
+        document.removeEventListener('keydown', onKey);
+    }
+    function onKey(e) { if (e.key === 'Escape') close(); }
+    document.addEventListener('keydown', onKey);
+    modal.querySelector('#timeout-cancel').addEventListener('click', close);
+    modal.addEventListener('click', function (e) { if (e.target === modal) close(); });
+    async function apply(mins) {
+        if (!mins || mins < 1) return;
+        try {
+            var res = await authFetch('/api/servers/' + currentServerId + '/members/timeout', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ user_id: member.id, minutes: mins }),
+            });
+            if (!res.ok) {
+                var err = await res.json().catch(function () { return {}; });
+                flashToast(err.error || 'Failed to timeout member', 'error');
+                return;
+            }
+        } catch (_) {
+            flashToast('Failed to timeout member', 'error');
+            return;
+        }
+        close();
+        if (currentServerId) loadMembers(currentServerId);
+    }
+    modal.querySelectorAll('.timeout-opt').forEach(function (b) {
+        b.addEventListener('click', function () { apply(parseInt(b.dataset.minutes, 10)); });
+    });
+    modal.querySelector('#timeout-custom-btn').addEventListener('click', function () {
+        var v = parseInt(modal.querySelector('#timeout-custom').value, 10);
+        if (v > 0) apply(v);
+    });
+    modal.querySelector('#timeout-custom').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            var v = parseInt(modal.querySelector('#timeout-custom').value, 10);
+            if (v > 0) apply(v);
+        }
+    });
+    modal.querySelector('#timeout-remove').addEventListener('click', async function () {
+        try {
+            await authFetch('/api/servers/' + currentServerId + '/members/timeout/' + member.id, { method: 'DELETE' });
+        } catch (_) {}
+        close();
+        if (currentServerId) loadMembers(currentServerId);
+    });
+};
+
 // roles.js asks for this after a role save so circles/colours refresh live.
 window.refreshMemberRoleCircles = function () {
     if (currentServerId) loadMembers(currentServerId);
@@ -23580,9 +24118,9 @@ function updateMemberListItem(userId) {
         if (nameEl && cache.display_name) {
             nameEl.textContent = cache.display_name;
         }
-        if (nameEl && cache.username_color) {
-            nameEl.style.color = cache.username_color;
-            nameEl.style.textShadow = getDisplayNameTextShadow(cache.username_color, cache.username_border_color);
+        if (nameEl) {
+            nameEl.style.color = cache.username_color || '';
+            nameEl.style.textShadow = getDisplayNameTextShadow(cache.username_color || '#4fc3f7', cache.username_border_color);
         }
         var avatarEl = el.querySelector('.member-avatar');
         if (avatarEl && cache.profile_picture_file_id) {
@@ -23923,14 +24461,14 @@ async function createServer() {
         }
 
         // Save the channel key locally
-        E2ECrypto.saveServerKey(serverData.id, channelKey);
+        E2ECrypto.saveServerKey(serverData.id, channelKey, 1);
         // Immediate blob save — crash-resilient: server key + invite code just created.
         try { saveKeyBlobToServer(); } catch (_) {}
 
         const identity = E2ECrypto.getIdentityKeyPair();
         if (identity) {
             // Wrap channelKey for self using AUTHENTICATED envelopeEncrypt
-            const encrypted = E2ECrypto.envelopeEncrypt(channelKey, identity.publicKey, identity.privateKey, null, 'channel-key');
+            const encrypted = E2ECrypto.envelopeEncrypt(channelKey, identity.publicKey, identity.privateKey, null, 'server-key', E2ECrypto.serverKeyBinding(serverData.id, 1));
             const keyRes = await authFetch(`/api/servers/${serverData.id}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -23939,6 +24477,7 @@ async function createServer() {
                     encrypted_key: encrypted.ciphertext,
                     sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                     nonce: encrypted.nonce,
+                    version: 1,
                 }),
             });
             if (!keyRes.ok) {
@@ -24203,9 +24742,8 @@ async function transferOwnership() {
         return;
     }
     try {
-        var idRes = await authFetch('/api/identity/' + target.id);
-        if (!idRes.ok) { alert('Could not load the new owner\'s public key.'); return; }
-        var idData = await idRes.json();
+        var idData = await fetchVerifiedIdentity(target.id);
+        if (!idData) { alert('Could not verify the new owner\'s identity key.'); return; }
         if (!idData.identity_public_key) { alert('The new owner has no published identity key yet.'); return; }
         var identity = E2ECrypto.getIdentityKeyPair();
         if (!identity) { alert('Identity key unavailable on this device.'); return; }
@@ -24989,15 +25527,34 @@ async function acceptFriendRequest(requestId) {
             body: JSON.stringify({ request_id: requestId }),
         });
         if (res.ok) {
+            const accData = await res.json().catch(function() { return {}; });
             await loadFriendRequests();
             loadFriendRequestBadge();
             // Load DMs so the new conversation is available before key sync
             await loadDmConversations();
+            // The accepter is the conversation's key creator: create and upload
+            // the random DM key now if the reload above has not done it yet.
+            // fromUserId from the request list is HMAC'd, so resolve the raw
+            // partner id from the freshly loaded conversation instead.
+            var _acceptConv = (accData && accData.dm_channel_id)
+                ? dmConversations.find(function(c) { return c && c.dm_channel_id === accData.dm_channel_id; })
+                : null;
+            var _acceptOtherId = _acceptConv ? _acceptConv.other_user_id : null;
+            if (accData && accData.dm_channel_id && _acceptOtherId) {
+                await ensureDmKey(accData.dm_channel_id, _acceptOtherId, 5000);
+            }
             // Send our profile keys to the new friend's DM
             broadcastProfileKeySyncToAllDms();
             // Auto-select the new DM conversation
-            if (fromUserId && dmConversations) {
-                var newConv = dmConversations.find(function(c) { return c.other_user_id === fromUserId; });
+            if (dmConversations) {
+                var newConv = (accData && accData.dm_channel_id)
+                    ? dmConversations.find(function(c) { return c && c.dm_channel_id === accData.dm_channel_id; })
+                    : null;
+                if (!newConv && fromUserId) {
+                    // fromUserId is HMAC'd and will not match a raw id, but keep
+                    // as a last resort in case a future caller passes a raw id.
+                    newConv = dmConversations.find(function(c) { return c.other_user_id === fromUserId; });
+                }
                 if (newConv && newConv.dm_channel_id) {
                     viewMode = 'dms';
                     currentServerId = null;
@@ -25130,6 +25687,15 @@ function getDisplayNameTextShadow(hexColor, borderColor) {
     if (!safeColor) return '';
     // Multi-layer shadow for a soft airbrush-like glow
     return '0 0 4px ' + glowColor + ', 0 0 8px ' + glowColor + ', 0 0 16px ' + glowColor;
+}
+
+// Inline style attribute for a display name: text color only when the profile
+// sets one, and always a glow (auto-contrast when no border color is saved).
+function displayNameStyleAttr(hexColor, borderColor) {
+    var safeColor = sanitizeCssColor(hexColor);
+    var shadow = getDisplayNameTextShadow(safeColor || '#4fc3f7', borderColor || null);
+    var css = (safeColor ? 'color:' + safeColor + ';' : '') + (shadow ? 'text-shadow:' + shadow + ';' : '');
+    return css ? ' style="' + escapeAttr(css) + '"' : '';
 }
 
 // ===== Theme Color =====
@@ -25441,10 +26007,8 @@ function updateExistingMessageStyles(userId) {
     document.querySelectorAll(selector).forEach(function (msgEl) {
         var nameEl = msgEl.querySelector('.display-name');
         if (nameEl) {
-            if (color) {
-                nameEl.style.color = color;
-                nameEl.style.textShadow = getDisplayNameTextShadow(color, borderColor);
-            }
+            nameEl.style.color = color || '';
+            nameEl.style.textShadow = getDisplayNameTextShadow(color || '#4fc3f7', borderColor);
             if (displayName) {
                 nameEl.textContent = displayName;
             }
@@ -27621,8 +28185,7 @@ function _uploadFabDestHtml(dest) {
         avatarHtml = picUrl
             ? '<img class="upload-fab-avatar" src="' + escapeAttr(picUrl) + '" alt="">'
             : '<span class="upload-fab-avatar upload-fab-avatar-initial">' + escapeHtml(initial) + '</span>';
-        var col = sanitizeCssColor(dest.color);
-        var nameStyle = col ? ' style="color:' + escapeAttr(col) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(col, dest.borderColor || null)) + '"' : '';
+        var nameStyle = displayNameStyleAttr(dest.color, dest.borderColor || null);
         nameHtml = '<span class="upload-fab-name"' + nameStyle + '>' + escapeHtml(dest.displayName || 'Direct message') + '</span>';
         subHtml = '<span class="upload-fab-sub">Direct message</span>';
     } else {
@@ -27731,34 +28294,23 @@ function _renderUploadFab() {
         }
     }
     panel.innerHTML = sections.join('');
-    var panelCloseBtns = panel.querySelectorAll('[data-upload-fab-panel-close]');
-    for (var pc = 0; pc < panelCloseBtns.length; pc++) {
-        panelCloseBtns[pc].addEventListener('click', function(e) {
-            e.stopPropagation();
-            _uploadFabPanelOpen = false;
-            _renderUploadFab();
-        });
-    }
-    var cancelBtns = panel.querySelectorAll('[data-upload-batch-cancel]');
-    for (var c = 0; c < cancelBtns.length; c++) {
-        (function(btn) {
-            btn.addEventListener('click', function(e) {
-                e.stopPropagation();
-                var id = btn.getAttribute('data-upload-batch-cancel');
-                var target = null;
-                for (var j = 0; j < _uploadBatches.length; j++) {
-                    if (_uploadBatches[j].id === id) { target = _uploadBatches[j]; break; }
-                }
-                if (target && typeof target.cancel === 'function') target.cancel();
-                else cancelUpload(target || id);
-            });
-        })(cancelBtns[c]);
-    }
+    // Button handlers live on the persistent panel via delegation (see
+    // _initUploadFab) so re-rendering the panel on every progress tick cannot
+    // detach a click that is in flight.
 }
 
 function _initUploadFab() {
     var fab = document.getElementById('upload-fab');
     if (!fab) return;
+    var panel = document.getElementById('upload-fab-panel');
+    if (panel) {
+        panel.addEventListener('click', function (e) {
+            var pc = e.target && e.target.closest && e.target.closest('[data-upload-fab-panel-close]');
+            if (pc) { e.stopPropagation(); _uploadFabPanelOpen = false; _renderUploadFab(); return; }
+            var cb = e.target && e.target.closest && e.target.closest('[data-upload-batch-cancel]');
+            if (cb) { e.stopPropagation(); cancelUpload(cb.getAttribute('data-upload-batch-cancel')); }
+        });
+    }
     var closeBtn = document.getElementById('upload-fab-close');
     if (closeBtn) closeBtn.addEventListener('click', function(e) {
         e.stopPropagation();
@@ -30027,13 +30579,13 @@ async function startFileUpload() {
             const kp = E2ECrypto.getIdentityKeyPair();
             let otherPublicKey;
             try {
-                const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-                const data = await res.json();
+                const data = await fetchVerifiedIdentity(currentDmOtherUser.id);
+                if (!data) throw new Error('identity verification failed');
                 otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
             } catch (e) {
                 throw new Error('Failed to fetch recipient key');
             }
-            const encrypted = E2ECrypto.encryptDm(messagePayload, currentDmChannelId, kp.privateKey, otherPublicKey);
+            const encrypted = E2ECrypto.encryptDm(messagePayload, currentDmChannelId, kp.privateKey, otherPublicKey, E2ECrypto.messageAad('dm', currentDmChannelId, user.id));
             // Include file_id so the server can clean up the file record when the message is deleted
             var filePayload = { type: 'dm_send', dm_channel_id: currentDmChannelId, encrypted_content: encrypted.ciphertext, nonce: encrypted.nonce, message_nonce: encrypted.messageNonce || null };
             if (filePayloads.length === 1 && filePayloads[0].file_id) {
@@ -30066,7 +30618,7 @@ async function startFileUpload() {
             ws.send(JSON.stringify(filePayload));
         } else {
             var fileMsgKey = E2ECrypto.getServerKey(currentServerId);
-            const encrypted = fileMsgKey ? E2ECrypto.encryptMessage(messagePayload, fileMsgKey) : null;
+            const encrypted = fileMsgKey ? E2ECrypto.encryptMessage(messagePayload, fileMsgKey, E2ECrypto.messageAad('channel', currentChannelId, user.id)) : null;
             if (encrypted) {
                 // Include file_id so the server can clean up the file record when the message is deleted
                 var filePayload = { type: 'message_send', channel_id: currentChannelId, encrypted_content: encrypted.ciphertext, nonce: encrypted.nonce, message_nonce: encrypted.messageNonce || null };
@@ -30511,6 +31063,8 @@ function cacheMessageAttachmentKeys(parsed, msg, div) {
                 nonce: msg.nonce,
                 serverId: msg.server_id || currentServerId || null,
                 dmId: msg.dm_channel_id || currentDmChannelId || null,
+                channelId: msg.channel_id || currentChannelId || null,
+                senderId: msg.sender_user_id || msg.sender_id || null,
             };
         }
     } catch (_) {}
@@ -30529,11 +31083,11 @@ async function recoverAttachmentFileKey(fileId, scopeEl) {
     if (!ctx || !ctx.content || !ctx.nonce) return null;
     let plaintext = null;
     if (ctx.serverId) {
-        try { plaintext = tryDecryptWithAllKeys(ctx.serverId, ctx.content, ctx.nonce); } catch (_) {}
+        try { plaintext = tryDecryptMessageWithAllKeys(ctx.serverId, ctx.content, ctx.nonce, ctx.channelId, ctx.senderId); } catch (_) {}
     } else if (ctx.dmId) {
         try {
             const k = dmSearchKey(ctx.dmId);
-            if (k) plaintext = E2ECrypto.decryptMessage(ctx.content, ctx.nonce, k);
+            if (k && ctx.senderId) plaintext = E2ECrypto.decryptMessage(ctx.content, ctx.nonce, k, E2ECrypto.messageAad('dm', ctx.dmId, ctx.senderId));
         } catch (_) {}
     }
     if (!plaintext) return null;
@@ -32158,12 +32712,12 @@ async function sendPollMessage(payload) {
         if (!currentDmChannelId || !currentDmOtherUser) return false;
         var otherPublicKey;
         try {
-            const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-            const data = await res.json();
+            const data = await fetchVerifiedIdentity(currentDmOtherUser.id);
+            if (!data) return false;
             otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
         } catch (e) { return false; }
         var encrypted;
-        try { encrypted = E2ECrypto.encryptDm(JSON.stringify(payload), currentDmChannelId, kp.privateKey, otherPublicKey); }
+        try { encrypted = E2ECrypto.encryptDm(JSON.stringify(payload), currentDmChannelId, kp.privateKey, otherPublicKey, E2ECrypto.messageAad('dm', currentDmChannelId, user.id)); }
         catch (e) { return false; }
         var msgPayload = {
             type: 'dm_send',
@@ -32187,7 +32741,7 @@ async function sendPollMessage(payload) {
     var encKey = E2ECrypto.getServerKey(currentServerId);
     if (!encKey) return false;
     var enc2;
-    try { enc2 = E2ECrypto.encryptMessage(JSON.stringify(payload), encKey); }
+    try { enc2 = E2ECrypto.encryptMessage(JSON.stringify(payload), encKey, E2ECrypto.messageAad('channel', currentChannelId, user.id)); }
     catch (e) { return false; }
     var msgPayload2 = {
         type: 'message_send',
@@ -33302,11 +33856,11 @@ async function sendStickerMessage(sticker) {
             if (!kp) { hideStickerProgress(); setStickerSendingCooldown(false); return; }
             let otherPubKey;
             try {
-                const res = await authFetch('/api/identity/' + currentDmOtherUser.id);
-                const d = await res.json();
+                const d = await fetchVerifiedIdentity(currentDmOtherUser.id);
+                if (!d) { hideStickerProgress(); setStickerSendingCooldown(false); return; }
                 otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(d.identity_public_key));
             } catch (e) { hideStickerProgress(); setStickerSendingCooldown(false); return; }
-            const encrypted = E2ECrypto.encryptDm(filePayload, currentDmChannelId, kp.privateKey, otherPubKey);
+            const encrypted = E2ECrypto.encryptDm(filePayload, currentDmChannelId, kp.privateKey, otherPubKey, E2ECrypto.messageAad('dm', currentDmChannelId, user.id));
             var stickerPayload = { type: 'dm_send', dm_channel_id: currentDmChannelId, encrypted_content: encrypted.ciphertext, nonce: encrypted.nonce, message_nonce: encrypted.messageNonce || null };
             try {
                 if (myProfile && myProfile.profile_picture_file_id && myProfile.profile_picture_file_key) {
@@ -33340,7 +33894,7 @@ async function sendStickerMessage(sticker) {
         } else if (currentChannelId && currentServerId) {
             if (!E2ECrypto.getServerKey(currentServerId)) { hideStickerProgress(); setStickerSendingCooldown(false); return; }
             var stickerKey = E2ECrypto.getServerKey(currentServerId);
-            const encrypted = stickerKey ? E2ECrypto.encryptMessage(filePayload, stickerKey) : null;
+            const encrypted = stickerKey ? E2ECrypto.encryptMessage(filePayload, stickerKey, E2ECrypto.messageAad('channel', currentChannelId, user.id)) : null;
             if (encrypted) {
                 var stickerPayload = {
                     type: 'message_send',
@@ -33975,9 +34529,9 @@ async function loadDmForwardList() {
             var fwdPicUrl = fwdPicFileId ? getProfilePicUrl(fwdPicFileId, c.other_user_id) : null;
             var fwdPicCacheKey = (c.other_user_id && fwdPicFileId) ? (c.other_user_id + ':' + fwdPicFileId) : '';
             var avatarHtml = fwdPicUrl ? '<img src="' + fwdPicUrl + '" alt=""  class="u-43655c2c">' : '<div ' + (fwdPicCacheKey ? ' data-profile-pic-load="' + escapeAttr(fwdPicCacheKey) + '"' : '') + ' class="u-2ae370e7">' + initial + '</div>';
-            var fwdColor = (_fwdCache && _fwdCache.username_color) || null;
+            var fwdColor = sanitizeCssColor(_fwdCache && _fwdCache.username_color);
             var fwdBorderColor = (_fwdCache && _fwdCache.username_border_color) || null;
-            var fwdNameStyle = fwdColor ? 'font-size:14px;color:' + fwdColor + ';text-shadow:' + getDisplayNameTextShadow(fwdColor, fwdBorderColor) : 'font-size:14px;color:var(--text-primary)';
+            var fwdNameStyle = 'font-size:14px;' + (fwdColor ? 'color:' + fwdColor + ';' : 'color:var(--text-primary);') + 'text-shadow:' + getDisplayNameTextShadow(fwdColor || '#4fc3f7', fwdBorderColor);
             var usernameHtml = (c.other_username && fwdDisplayName !== c.other_username) ? '<span class="u-dfc3cbc1" >@' + escapeHtml(c.other_username) + '</span>' : '';
             html += '<div class="dm-forward-item u-e8e6b296" data-user-id="' + c.other_user_id + '" data-username="' + escapeAttr(c.other_username) + '" data-dm-channel-id="' + escapeAttr(c.dm_channel_id || '') + '" data-search-term="' + escapeAttr((fwdDisplayName + ' ' + (c.other_username || '')).toLowerCase()) + '" >' +
                 avatarHtml +
@@ -34058,8 +34612,8 @@ async function executeDmForward(targetUserId, targetUsername, dmChannelId) {
     // Fetch the target user's identity key for E2E encryption
     let otherPublicKey;
     try {
-        const res = await authFetch('/api/identity/' + targetUserId);
-        const data = await res.json();
+        const data = await fetchVerifiedIdentity(targetUserId);
+        if (!data) return;
         otherPublicKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
     } catch (e) {
         console.error('DM forward: failed to fetch recipient key:', e);
@@ -34108,7 +34662,7 @@ async function executeDmForward(targetUserId, targetUsername, dmChannelId) {
         let previewEncrypted = null;
         if (previewText || previewEmojiRefs.length > 0) {
             const previewPlaintext = JSON.stringify({ type: 'text', text: previewText || '', emojis: previewEmojiRefs });
-            previewEncrypted = E2ECrypto.encryptDm(previewPlaintext, dmChannelId, kp.privateKey, otherPublicKey);
+            previewEncrypted = E2ECrypto.encryptDm(previewPlaintext, dmChannelId, kp.privateKey, otherPublicKey, E2ECrypto.messageAad('dm', dmChannelId, user.id));
         }
 
         // Build the forward payload
@@ -34145,7 +34699,7 @@ async function executeDmForward(targetUserId, targetUsername, dmChannelId) {
 
         // Encrypt the entire forward payload with DM E2E encryption and send as a regular dm_send
         const plaintext = JSON.stringify(forwardPayload);
-        const encrypted = E2ECrypto.encryptDm(plaintext, dmChannelId, kp.privateKey, otherPublicKey);
+        const encrypted = E2ECrypto.encryptDm(plaintext, dmChannelId, kp.privateKey, otherPublicKey, E2ECrypto.messageAad('dm', dmChannelId, user.id));
 
         ws.send(JSON.stringify({
             type: 'dm_send',
@@ -34642,9 +35196,11 @@ function updateSidebarFooter() {
     var initial = displayName.charAt(0).toUpperCase();
     
     usernameEl.textContent = displayName;
-    // Apply username color to sidebar display name
+    // Apply username color (and glow, when the profile sets one) to the
+    // sidebar display name — same treatment as chat and member-list names.
     var userColor = (myProfile && myProfile.username_color) || '#4fc3f7';
     usernameEl.style.color = userColor;
+    usernameEl.style.textShadow = getDisplayNameTextShadow(userColor, (myProfile && myProfile.username_border_color) || null);
     if (subEl) {
         subEl.textContent = '@' + user.username;
         subEl.style.color = '', subEl.classList.remove('u-5872de20', 'u-a86fac23', 'u-72a78706', 'u-3cbcede7', 'u-0857ace5', 'u-a1b79af8', 'u-497726e8', 'u-c7853c39', 'u-68b8dbec', 'u-1d85e1b4', 'u-729d2fa4', 'u-8b490eb6', 'u-5a452988'); // keep subtitle default muted color
@@ -34696,9 +35252,8 @@ async function uploadConversationProfiles(identity, profileDataJson, authoritati
                 otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(conv.other_public_key));
             }
             if (!otherPubKey) {
-                var idRes = await authFetch('/api/identity/' + conv.other_user_id);
-                if (idRes.ok) {
-                    var idData = await idRes.json();
+                var idData = await fetchVerifiedIdentity(conv.other_user_id);
+                if (idData && idData.identity_public_key) {
                     otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(idData.identity_public_key));
                 }
             }
@@ -35133,25 +35688,22 @@ async function publishIdentityPqKeyIfNeeded() {
         var identity = E2ECrypto.getIdentityKeyPair();
         if (!identity || !identity.privateKey || !user || !user.id) return;
         await E2ECrypto.pqReady();
-        var myPqB64 = E2ECrypto.getIdentityPqPublicKeyB64(identity.privateKey);
-        var res = await authFetch('/api/identity/' + user.id);
-        if (res.ok) {
-            var data = await res.json();
-            if (data.identity_pq_public_key === myPqB64) return;
-        }
-        // Audit A6 — sign the publication with the account's login key so the
+        var myPqB64 = E2ECrypto.getIdentityPqPublicKeyB64();
+        var xB64 = E2ECrypto.arrayBufferToBase64(identity.publicKey);
+        // Sign the publication with the account's hybrid login key so the
         // server can tell a legitimate re-publish from a stolen-token swap.
-        // Best effort: without the cached auth key/password the body is sent
-        // unsigned, which the server still accepts for unverified accounts.
         var publishBody = { identity_pq_public_key: myPqB64 };
         try {
             var authKeyB64 = localStorage.getItem('e2e_auth_key');
             var sessionPw = (typeof loadDecryptedPassword === 'function') ? loadDecryptedPassword() : null;
-            if (authKeyB64 && sessionPw) {
-                var hashKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(authKeyB64));
-                publishBody.pq_key_signature = E2ECrypto.signPqKeyPossession(hashKeyBytes, sessionPw, user.id, myPqB64);
-            }
-        } catch (_) {}
+            if (!authKeyB64 || !sessionPw) return;
+            var hashKeyBytes = new Uint8Array(E2ECrypto.base64ToArrayBuffer(authKeyB64));
+            publishBody.pq_key_signature = E2ECrypto.signPqKeyPossession(hashKeyBytes, sessionPw, user.id, myPqB64);
+            publishBody.pq_key_pq_signature = E2ECrypto.signPqKeyPossessionPq(hashKeyBytes, sessionPw, user.id, myPqB64);
+            publishBody.identity_signature = E2ECrypto.signIdentityBundle(
+                hashKeyBytes, sessionPw, user.username, xB64, myPqB64
+            );
+        } catch (_) { return; }
         await authFetch('/api/identity/pq-key', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -35163,37 +35715,12 @@ async function publishIdentityPqKeyIfNeeded() {
 function decryptEncryptedNotificationPayload(encryptedPayload) {
     if (!encryptedPayload || typeof encryptedPayload !== 'string') return null;
     var parts = encryptedPayload.split(':');
-    // v2 (hybrid, first element is the 'v2' tag) or the legacy v1 shape
-    // (3+ parts, each long base64).
-    var isV2 = parts[0] === 'v2';
-    if (!isV2 && (parts.length < 3 || parts[0].length < 40 || parts[1].length < 30 || parts[2].length < 20)) return null;
+    if (parts[0] !== 'v2' || parts.length < 5) return null;
     var identity = E2ECrypto.getIdentityKeyPair();
     if (!identity || !identity.privateKey) return null;
-    if (isV2) {
-        // The PQ secret is derived from the same identity private key; when
-        // the vendored library is not loaded yet the notification is skipped
-        // (the offline replay happens again on the next connect).
-        var pqSecret = null;
-        try { pqSecret = E2ECrypto.getIdentityPqSecretKey(identity.privateKey); } catch (_) { return null; }
-        return E2ECrypto.decryptEscrowPayload(encryptedPayload, identity, pqSecret);
-    }
-    try {
-        var epkB64 = parts[0];
-        var nonceB64 = parts[1];
-        var ctB64 = parts.slice(2).join(':');
-        var epk = new Uint8Array(E2ECrypto.base64ToArrayBuffer(epkB64));
-        // ECDH: shared = identity_private * ephemeral_public
-        var shared = E2ECrypto.x25519SharedSecret(identity.privateKey, epk);
-        // Derive XChaCha20 key: SHA-256(shared_secret)
-        var keyBytes = sodium.crypto_hash_sha256(shared);
-        // Decrypt with XChaCha20-Poly1305
-        var decrypted = E2ECrypto.aeadDecrypt(ctB64, keyBytes, nonceB64);
-        if (!decrypted) return null;
-        return new TextDecoder().decode(decrypted);
-    } catch (e) {
-        console.warn('Failed to decrypt notification:', e);
-        return null;
-    }
+    var pqSecret = null;
+    try { pqSecret = E2ECrypto.getIdentityPqSecretKey(); } catch (_) { return null; }
+    return E2ECrypto.decryptEscrowPayload(encryptedPayload, identity, pqSecret);
 }
 
 function openProfileCrop(file) {
@@ -36109,13 +36636,16 @@ function sasFromFingerprints(fpA, fpB) {
     return { emoji: emoji, digits: digits };
 }
 
-async function computeDeviceSas(peerPubB64) {
-    if (!peerPubB64 || !E2ECrypto || typeof sodium === 'undefined') return null;
+async function computeDeviceSas(peerPubB64, peerPqB64) {
+    if (!peerPubB64 || !peerPqB64 || !E2ECrypto || typeof sodium === 'undefined') return null;
     var kp = E2ECrypto.getIdentityKeyPair(user && user.id);
     if (!kp || !kp.publicKey) return null;
-    var mineBytes = kp.publicKey instanceof Uint8Array ? kp.publicKey : new Uint8Array(kp.publicKey);
-    var mine = E2ECrypto.computeFingerprint(mineBytes);
-    var theirs = E2ECrypto.computeFingerprint(new Uint8Array(E2ECrypto.base64ToArrayBuffer(peerPubB64)));
+    var myPq = null;
+    try { myPq = E2ECrypto.getIdentityPqPublicKeyB64(); } catch (_) { return null; }
+    var mine = E2ECrypto.computeIdentityFingerprint(
+        E2ECrypto.arrayBufferToBase64(kp.publicKey), myPq
+    );
+    var theirs = E2ECrypto.computeIdentityFingerprint(peerPubB64, peerPqB64);
     var sas = sasFromFingerprints(mine, theirs);
     sas.mine = mine;
     sas.theirs = theirs;
@@ -36144,10 +36674,9 @@ async function openDeviceVerify(userId, displayName) {
     if (digitsEl) digitsEl.textContent = '';
     setDisplay(modal, 'flex');
     try {
-        var res = await authFetch('/api/identity/' + encodeURIComponent(userId));
-        if (!res || !res.ok) throw new Error('identity unavailable');
-        var data = await res.json();
-        var sas = await computeDeviceSas(data && data.identity_public_key);
+        var data = await fetchVerifiedIdentity(userId);
+        if (!data) throw new Error('identity unavailable or invalid');
+        var sas = await computeDeviceSas(data.identity_public_key, data.identity_pq_public_key);
         if (!sas) throw new Error('no identity key');
         _verifyTarget = { userId: userId, name: displayName || '', fingerprint: sas.theirs };
         if (emojiEl) emojiEl.textContent = sas.emoji.join(' ');
@@ -36277,11 +36806,8 @@ async function openProfileModal(userId) {
                                 otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(dmConv.other_public_key));
                             } else {
                                 try {
-                                    var _idRes = await fetch('/api/identity/' + encodeURIComponent(userId), {
-                                        headers: { 'Authorization': 'Bearer ' + token() },
-                                    });
-                                    if (_idRes.ok) {
-                                        var _idData = await _idRes.json();
+                                    var _idData = await fetchVerifiedIdentity(userId);
+                                    if (_idData && _idData.identity_public_key) {
                                         otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(_idData.identity_public_key));
                                     }
                                 } catch (_) {}

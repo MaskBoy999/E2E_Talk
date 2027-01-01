@@ -76,18 +76,19 @@ test('blob survives multi-device write-back: register A â†’ login B (re-saves) â
     // Generate + save + upload the server key (mirrors chat.js createServer).
     const keySetup = await pageA.evaluate(async ({ serverId, token }: { serverId: string; token: string }) => {
         const serverKey = E2ECrypto.generateSymmetricKey();
-        E2ECrypto.saveServerKey(serverId, serverKey);
+        E2ECrypto.saveServerKey(serverId, serverKey, 1);
         const identity = E2ECrypto.getIdentityKeyPair();
         const user = JSON.parse(localStorage.getItem('user') || '{}');
-        const encrypted = E2ECrypto.envelopeEncryptRaw(serverKey, identity.publicKey);
+        const encrypted = E2ECrypto.envelopeEncrypt(serverKey, identity.publicKey, identity.privateKey, null, 'server-key', E2ECrypto.serverKeyBinding(serverId, 1));
         const res = await fetch(`/api/servers/${serverId}/keys`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
             body: JSON.stringify({
                 user_id: user.id,
                 encrypted_key: encrypted.ciphertext,
-                sender_public_key: encrypted.ephemeralPublicKey,
+                sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                 nonce: encrypted.nonce,
+                version: 1,
             }),
         });
         return { ok: res.ok };

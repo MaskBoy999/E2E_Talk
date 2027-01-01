@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// The rustls crypto provider used for the probe. `reqwest`'s `rustls-tls`
-/// feature enables `ring`, so this never adds a second provider to the build.
+/// The rustls crypto provider used for the probe. aws-lc-rs provides the
+/// hybrid X25519MLKEM768 key exchange, which ring does not implement.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

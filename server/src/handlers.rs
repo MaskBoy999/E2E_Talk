@@ -874,6 +874,9 @@ pub struct RegisterRequest {
     /// can publish later via POST /api/identity/pq-key.
     #[serde(default)]
     pub identity_pq_public_key: Option<String>,
+    /// Hybrid login-key signature over the identity bundle.
+    #[serde(default)]
+    pub identity_signature: Option<String>,
     /// Deterministic lookup token for the client's friend code (the plaintext
     /// code never travels). 64 hex chars.
     #[serde(default)]
@@ -1119,6 +1122,23 @@ pub async fn register(
             )
                 .into_response();
         }
+        let canonical_x = base64::engine::general_purpose::STANDARD.encode(k);
+        let canonical_pq = base64::engine::general_purpose::STANDARD
+            .encode(identity_pq_bytes.as_ref().unwrap());
+        let Some(sig) = req.identity_signature.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "identity_signature is required with identity keys"})),
+            )
+                .into_response();
+        };
+        if !crate::verify_identity_bundle(&login_public_key, &req.username, &canonical_x, &canonical_pq, sig) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid identity bundle signature"})),
+            )
+                .into_response();
+        }
     }
 
     // The client sends only the friend-code token. Storing the token is the
@@ -1155,10 +1175,11 @@ pub async fn register(
         }
     };
 
-    // Register initial device with the identity key
+    // Store the verified identity bundle signature with the account.
     if identity_key_bytes.is_some() {
-        // Identity key was provided during registration
-        // (device registration not needed in streamlined flow)
+        if let Some(sig) = req.identity_signature.as_deref() {
+            let _ = state.db.set_identity_signature(&user.id, sig);
+        }
     }
 
     // Store escrowed identity key if provided
@@ -3777,6 +3798,94 @@ pub async fn unban_member(
     }
 }
 
+#[derive(Deserialize)]
+pub struct TimeoutMemberRequest {
+    pub user_id: String,
+    pub minutes: i64,
+}
+
+pub async fn timeout_member(
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TimeoutMemberRequest>,
+) -> impl IntoResponse {
+    let caller_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+
+    if let Some(denied) = perm_denied(&state, &server_id, &caller_id, crate::db::PERM_MUTE_MEMBERS, None) {
+        return denied;
+    }
+
+    if req.user_id == caller_id {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Cannot timeout yourself"}))).into_response();
+    }
+    if state.db.is_server_owner(&req.user_id, &server_id).unwrap_or(false) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "The server owner cannot be timed out"}))).into_response();
+    }
+    let actor_pos = state.db.member_role_position(&server_id, &caller_id).unwrap_or(0);
+    let target_pos = state.db.member_role_position(&server_id, &req.user_id).unwrap_or(0);
+    if actor_pos <= target_pos {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Cannot timeout a member at or above your own role"}))).into_response();
+    }
+    let minutes = req.minutes.clamp(1, 40320); // up to 28 days
+    match state.db.timeout_member(&server_id, &req.user_id, minutes) {
+        Ok(until) => {
+            let ev = serde_json::json!({
+                "type": "member_timed_out",
+                "server_id": server_id,
+                "user_id": req.user_id,
+                "timed_out_until": until,
+            });
+            match state.db.get_server_members(&server_id) {
+                Ok(members) => {
+                    let _ = state.ws_manager.broadcast_to_users(&members, &ev.to_string()).await;
+                }
+                Err(_) => {
+                    let _ = state.ws_manager.broadcast_to_users(&[req.user_id.clone()], &ev.to_string()).await;
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "timed_out_until": until}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn remove_timeout(
+    Path((server_id, user_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let caller_id = match extract_user(&headers, &state) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(denied) = perm_denied(&state, &server_id, &caller_id, crate::db::PERM_MUTE_MEMBERS, None) {
+        return denied;
+    }
+    let actor_pos = state.db.member_role_position(&server_id, &caller_id).unwrap_or(0);
+    let target_pos = state.db.member_role_position(&server_id, &user_id).unwrap_or(0);
+    if actor_pos <= target_pos {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Cannot remove a timeout from a member at or above your own role"}))).into_response();
+    }
+    match state.db.clear_timeout(&server_id, &user_id) {
+        Ok(()) => {
+            let ev = serde_json::json!({
+                "type": "member_timeout_removed",
+                "server_id": server_id,
+                "user_id": user_id,
+            });
+            if let Ok(members) = state.db.get_server_members(&server_id) {
+                let _ = state.ws_manager.broadcast_to_users(&members, &ev.to_string()).await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
 pub async fn list_server_bans(
     Path(server_id): Path<String>,
     headers: HeaderMap,
@@ -3923,6 +4032,7 @@ pub async fn list_server_members(
                     .map(|e| base64::engine::general_purpose::STANDARD.encode(e)),
                 "role_color": m.role_color,
                 "role_position": m.role_position,
+                "timed_out_until": m.timed_out_until,
             })
         })
         .collect();
@@ -4103,7 +4213,7 @@ pub async fn create_server_role(
     }
     let actor_position = state.db.member_role_position(&server_id, &user_id).unwrap_or(0);
     let is_owner = state.db.is_server_owner(&user_id, &server_id).unwrap_or(false);
-    let position = req.position.unwrap_or(0);
+    let position = req.position.unwrap_or(1);
     // Owner is never restricted; non-owners can only create roles below themselves.
     if !is_owner {
         if actor_position <= position as i64 {
@@ -5162,22 +5272,27 @@ pub async fn get_identity_key(
             .into_response();
     }
 
-    // Published ML-KEM-768 identity key, when the account has one (null
-    // otherwise; senders then stay on v1 envelopes for that recipient).
+    // Published ML-KEM-768 identity key, when the account has one.
     let pq_key = state
         .db
         .get_identity_pq_public_key(&user_id)
         .ok()
         .flatten()
         .map(|k| base64::engine::general_purpose::STANDARD.encode(&k));
+    let username = state.db.get_username_by_id(&user_id).ok().flatten();
+    let login_public_key = state.db.get_login_public_key_by_id(&user_id).ok().flatten();
+    let identity_signature = state.db.get_identity_signature(&user_id).ok().flatten();
 
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "user_id": user_id,
+            "username": username,
             "identity_public_key": all_keys[0],
             "identity_public_keys": all_keys,
             "identity_pq_public_key": pq_key,
+            "login_public_key": login_public_key,
+            "identity_signature": identity_signature,
         })),
     )
         .into_response()
@@ -5196,6 +5311,11 @@ pub struct PublishPqKeyRequest {
     /// can no longer be replaced without a signature.
     #[serde(default)]
     pub pq_key_signature: Option<String>,
+    #[serde(default)]
+    pub pq_key_pq_signature: Option<String>,
+    /// Hybrid login-key signature over the full identity bundle (X25519 + new PQ).
+    #[serde(default)]
+    pub identity_signature: Option<String>,
 }
 
 pub async fn publish_identity_pq_key(
@@ -5228,52 +5348,84 @@ pub async fn publish_identity_pq_key(
     }
 
     let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&key);
-    let mut verified = false;
-    match req.pq_key_signature.as_deref() {
-        Some(sig) if !sig.trim().is_empty() => {
-            let login_key = match state.db.get_login_public_key_by_id(&user_id) {
-                Ok(Some(k)) if !k.trim().is_empty() => k,
-                _ => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": "account has no login key; cannot verify PQ key possession"
-                        })),
-                    )
-                        .into_response()
-                }
-            };
-            if !crate::verify_pq_key_possession(&login_key, &user_id, &canonical_b64, sig) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({"error": "invalid PQ key possession signature"})),
-                )
-                    .into_response();
-            }
-            verified = true;
-        }
-        _ => {
-            // Unsigned replacement of a key that was proven once is exactly the
-            // substitution this check exists to stop.
-            if let Ok((Some(existing), true)) = state.db.get_identity_pq_key_state(&user_id) {
-                if existing != key {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "error": "a signed possession proof is required to replace a verified PQ key"
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-    match state.db.set_identity_pq_public_key(&user_id, &key, verified) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"ok": true, "verified": verified})),
+    let Some(ed_sig) = req.pq_key_signature.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "a hybrid PQ key possession proof is required"})),
         )
-            .into_response(),
+            .into_response();
+    };
+    let Some(pq_sig) = req.pq_key_pq_signature.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "the ML-DSA-65 possession signature is required"})),
+        )
+            .into_response();
+    };
+    let login_key = match state.db.get_login_public_key_by_id(&user_id) {
+        Ok(Some(k)) if !k.trim().is_empty() => k,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "account has no login key; cannot verify PQ key possession"
+                })),
+            )
+                .into_response()
+        }
+    };
+    if !crate::verify_pq_key_possession(&login_key, &user_id, &canonical_b64, ed_sig, pq_sig) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "invalid PQ key possession signature"})),
+        )
+            .into_response();
+    }
+    let Some(identity_sig) = req.identity_signature.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "identity_signature is required to publish the PQ identity key"})),
+        )
+            .into_response();
+    };
+    let username = match state.db.get_username_by_id(&user_id) {
+        Ok(Some(u)) => u,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "account username unavailable"})),
+            )
+                .into_response()
+        }
+    };
+    let x25519 = match state.db.get_identity_public_key(&user_id) {
+        Ok(k) => k,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "account has no X25519 identity key"})),
+            )
+                .into_response()
+        }
+    };
+    let canonical_x = base64::engine::general_purpose::STANDARD.encode(&x25519);
+    if !crate::verify_identity_bundle(&login_key, &username, &canonical_x, &canonical_b64, identity_sig) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "invalid identity bundle signature"})),
+        )
+            .into_response();
+    }
+    let verified = true;
+    match state.db.set_identity_pq_public_key(&user_id, &key, verified) {
+        Ok(()) => {
+            let _ = state.db.set_identity_signature(&user_id, identity_sig);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "verified": verified})),
+            )
+                .into_response()
+        }
         Err(e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e})))
                 .into_response()
@@ -5291,6 +5443,7 @@ pub struct UploadServerKeyRequest {
     pub encrypted_key: String,
     pub sender_public_key: String,
     pub nonce: String,
+    pub version: i32,
 }
 
 pub async fn upload_server_key(
@@ -5339,8 +5492,11 @@ pub async fn upload_server_key(
         Ok(b) => b,
         Err(_) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Invalid nonce"}))).into_response(),
     };
+    if req.version < 1 || req.version > 1_000_000_000 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Invalid key version"}))).into_response();
+    }
 
-    match state.db.save_server_key(&server_id, &req.user_id, &encrypted_key, &sender_pub, &nonce) {
+    match state.db.save_server_key(&server_id, &req.user_id, &encrypted_key, &sender_pub, &nonce, req.version) {
         Ok(()) => {
             // The requirement is met: stop replaying key_needed for this member.
             let _ = state.db.clear_pending_key_events(&server_id, &req.user_id);
@@ -5442,6 +5598,7 @@ pub struct RotatedKeyEntry {
     pub encrypted_key: String,
     pub sender_public_key: String,
     pub nonce: String,
+    pub version: i32,
 }
 
 pub async fn rotate_server_keys(
@@ -5477,7 +5634,10 @@ pub async fn rotate_server_keys(
             Ok(b) => b,
             Err(_) => continue,
         };
-        let _ = state.db.save_server_key(&server_id, &entry.user_id, &encrypted_key, &sender_pub, &nonce);
+        if entry.version < 1 || entry.version > 1_000_000_000 {
+            continue;
+        }
+        let _ = state.db.save_server_key(&server_id, &entry.user_id, &encrypted_key, &sender_pub, &nonce, entry.version);
     }
 
     // Broadcast key rotation to all server members
@@ -10047,14 +10207,29 @@ pub async fn accept_friend_request(
 
     match state.db.accept_friend_request(&req.request_id, &user_id) {
         Ok((from_id, _to_id)) => {
-            // Auto-create a DM channel between the two new friends
-            let _ = state.db.find_or_create_dm_channel(&from_id, &user_id);
+            // Auto-create a DM channel between the two new friends. The user who
+            // accepts is the conversation's key creator.
+            let dm_channel_id = match state.db.find_dm_channel(&from_id, &user_id) {
+                Ok(Some(id)) => {
+                    // The accepter is the conversation's key creator. Repair any
+                    // channel created before this rule (or reused across a
+                    // re-friend) so a creator is always present.
+                    let _ = state.db.set_dm_channel_creator(&id, &user_id);
+                    Some(id)
+                }
+                Ok(None) => state
+                    .db
+                    .create_dm_channel_with_creator(&from_id, &user_id, &user_id)
+                    .ok(),
+                Err(_) => None,
+            };
 
             // Notify both users that they are now friends.
             let notify = serde_json::json!({
                 "type": "friend_request_accepted",
                 "by_user_id": state.client_hmac_hex(&user_id),
                 "from_user_id": state.client_hmac_hex(&from_id),
+                "dm_channel_id": dm_channel_id,
             });
             let _ = state
                 .ws_manager
@@ -10064,7 +10239,7 @@ pub async fn accept_friend_request(
             if !state.ws_manager.is_user_connected(&from_id).await {
                 let _ = state.db.save_pending_notification(&from_id, "friend_request_accepted", &notify.to_string(), state.config.client_key.as_bytes());
             }
-            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "dm_channel_id": dm_channel_id}))).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -10250,8 +10425,11 @@ pub async fn get_or_create_dm(
     }
 
     let dm_channel_id = match state.db.find_dm_channel(&user_id, &friend_user_id) {
-        Ok(Some(id)) => id,
-        Ok(None) => match state.db.create_dm_channel(&user_id, &friend_user_id) {
+        Ok(Some(id)) => {
+            let _ = state.db.set_dm_channel_creator_if_null(&id, &user_id);
+            id
+        }
+        Ok(None) => match state.db.create_dm_channel_with_creator(&user_id, &friend_user_id, &user_id) {
             Ok(id) => id,
             Err(e) => {
                 return (
@@ -10300,6 +10478,7 @@ pub async fn list_dm_conversations(
                         "encrypted_content": base64::engine::general_purpose::STANDARD.encode(&m.encrypted_content),
                         "nonce": base64::engine::general_purpose::STANDARD.encode(&m.nonce),
                         "timestamp": m.timestamp,
+                        "sender_user_id": m.sender_id,
                     }),
                     None => serde_json::Value::Null,
                 };
@@ -10311,10 +10490,12 @@ pub async fn list_dm_conversations(
                     Some(uid) => state.db.get_user_by_id(uid).map(|u| u.username).unwrap_or_default(),
                     None => String::new(),
                 };
+                let creator_id = state.db.get_dm_channel_creator(&dm_id).unwrap_or(None);
                 result.push(serde_json::json!({
                     "dm_channel_id": dm_id,
                     "other_user_id": other_id,
                     "other_username": other_username,
+                    "creator_id": creator_id,
                     // other_display_name removed — now in encrypted profile data
                     "other_public_key": identity_pub,
                     "last_message": last_json,
@@ -10486,6 +10667,7 @@ pub struct UploadDmKeyRequest {
     pub encrypted_key: String,
     pub sender_public_key: String,
     pub nonce: String,
+    pub version: i32,
 }
 
 pub async fn upload_dm_key(
@@ -10513,6 +10695,20 @@ pub async fn upload_dm_key(
         )
             .into_response();
     }
+    // Only the conversation creator (the friend-request accepter, who is
+    // online when the DM is created) may upload DM keys. The other member
+    // fetches their wrapped copy and waits if it has not landed yet.
+    let creator = state.db.get_dm_channel_creator(&dm_channel_id).unwrap_or(None);
+    if creator.as_deref() != Some(caller_id.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only the conversation creator may upload DM keys"})),
+        )
+            .into_response();
+    }
+    if req.version < 1 || req.version > 1_000_000_000 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Invalid key version"}))).into_response();
+    }
 
     let encrypted_key = match base64::engine::general_purpose::STANDARD.decode(&req.encrypted_key) {
         Ok(b) => b,
@@ -10527,9 +10723,26 @@ pub async fn upload_dm_key(
         Err(_) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Invalid nonce"}))).into_response(),
     };
 
-    match state.db.save_dm_key(&dm_channel_id, &req.user_id, &encrypted_key, &sender_pub, &nonce) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+    match state.db.save_dm_key(&dm_channel_id, &req.user_id, &encrypted_key, &sender_pub, &nonce, req.version) {
+        Ok(()) => {
+            // Tell the recipient (the other member) that their wrapped key is
+            // ready, so their open client fetches and decrypts it right away.
+            if req.user_id != caller_id {
+                let available = serde_json::json!({
+                    "type": "dm_key_available",
+                    "dm_channel_id": dm_channel_id,
+                });
+                let _ = state
+                    .ws_manager
+                    .broadcast_to_users(&[req.user_id.clone()], &available.to_string())
+                    .await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+        }
+        Err(e) => {
+            let code = if e.contains("conflict") { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
+            (code, Json(serde_json::json!({"error": e}))).into_response()
+        }
     }
 }
 
@@ -10553,11 +10766,12 @@ pub async fn get_dm_keys(
         Ok(keys) => {
             let result: Vec<serde_json::Value> = keys
                 .iter()
-                .map(|(ek, spk, nonce)| {
+                .map(|(ek, spk, nonce, ver)| {
                     serde_json::json!({
                         "encrypted_key": base64::engine::general_purpose::STANDARD.encode(ek),
                         "sender_public_key": base64::engine::general_purpose::STANDARD.encode(spk),
                         "nonce": base64::engine::general_purpose::STANDARD.encode(nonce),
+                        "version": ver,
                     })
                 })
                 .collect();
@@ -12364,20 +12578,30 @@ mod security_hardening_tests {
         use ed25519_dalek::{Signer, SigningKey};
 
         let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let login_key =
-            base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        let ed_pub = base64::engine::general_purpose::STANDARD
+            .encode(sk.verifying_key().to_bytes());
         let pq = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 1184]);
         let msg = crate::pq_key_possession_message("user-1", &pq);
         let sig = base64::engine::general_purpose::STANDARD
             .encode(sk.sign(msg.as_bytes()).to_bytes());
-
-        assert!(crate::verify_pq_key_possession(&login_key, "user-1", &pq, &sig));
-        // Same proof, claimed for another account: refused.
-        assert!(!crate::verify_pq_key_possession(&login_key, "user-2", &pq, &sig));
-        // Same proof, claimed for another key: refused.
-        let other = base64::engine::general_purpose::STANDARD.encode(vec![8u8; 1184]);
-        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &other, &sig));
-        // Garbage signature is a refusal, never a panic or an error.
-        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &pq, "not-base64"));
+        // Hybrid login key with the fixture ML-DSA public half.
+        let kat = pq_kat_json();
+        let d = &kat["ml_dsa_65"];
+        let pq_pub = base64::engine::general_purpose::STANDARD
+            .encode(pq_kat_hex(d["public_key_hex"].as_str().unwrap()));
+        let login_key = serde_json::json!({
+            "v": 2,
+            "ed25519": ed_pub,
+            "ml_dsa_65": pq_pub,
+        })
+        .to_string();
+        // Ed25519-only or fake ML-DSA proof is refused.
+        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &pq, &sig, ""));
+        let fake_pq = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 3309]);
+        assert!(!crate::verify_pq_key_possession(&login_key, "user-1", &pq, &sig, &fake_pq));
+        // A bare Ed25519 login key is refused outright.
+        let bare = base64::engine::general_purpose::STANDARD
+            .encode(sk.verifying_key().to_bytes());
+        assert!(!crate::verify_pq_key_possession(&bare, "user-1", &pq, &sig, &fake_pq));
     }
 }

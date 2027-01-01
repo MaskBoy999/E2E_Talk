@@ -46,8 +46,8 @@
         audioCtx: null,
         masterGain: null,
         micGain: null,
-        remoteAudioEls: {},      // uid -> [HTMLAudioElement] (stacked for >100% volume)
-        remoteScreenAudioEls: {}, // uid -> [HTMLAudioElement] (screen-share audio, stacked the same way)
+        remoteAudioEls: {},      // uid -> [HTMLAudioElement] (one per stream; >100% uses Web Audio gain)
+        remoteScreenAudioEls: {}, // uid -> [HTMLAudioElement] (screen-share audio, same gain path)
         analyser: null,
         speakingInterval: null,
         speaking: false,
@@ -961,16 +961,14 @@
         }
     }
 
-    // Decrypt a received signal payload. Accepts the encrypted { e, n } format.
-    // A plaintext payload is only tolerated when NO key is derivable (both sides
-    // ship together, so the encrypted format is always expected); once a key
-    // exists, plaintext is rejected — otherwise an active server could strip the
-    // {e, n} envelope and inject its own plaintext SDP/ICE (downgrade attack).
+    // Decrypt a received signal payload. Only the encrypted { e, n } format is
+    // accepted: a plaintext payload is always dropped, even when no key is
+    // available yet. Otherwise an active server could strip the {e, n} envelope
+    // and inject its own plaintext SDP/ICE (downgrade attack).
     function decryptSignalPayload(payload) {
         var key = S.sigKeyB64 || deriveSignalKey();
         if (!payload || typeof payload !== 'object' || !payload.e || !payload.n) {
-            if (key) return null; // downgrade attempt or malformed — drop it
-            return payload;       // no key yet — accept legacy/plaintext
+            return null;
         }
         if (!key) return null;
         try {
@@ -1837,22 +1835,17 @@
     // ------------------------------------------------------------------
     function effectiveNsMode() {
         var mode = S.settings.noiseSuppressionMode || 'rnnoise';
-        // 1.6: "only transmit while you speak" rides the energy gate that
-        // already exists in the RNNoise chain (RNNoise → gate → compressor),
-        // so nothing new runs on the audio thread — the same worklet, the same
-        // 16 ms RMS detector and the same 200 ms release ramp are reused, just
-        // selected regardless of which suppression flavour the user picked.
-        // 'browser'/'off' have no worklet to gate and are left alone.
         if (S.settings.speakOnly && (mode === 'rnnoise' || mode === 'rnnoise-gate')) mode = 'rnnoise-gate';
+        if (mode === 'deepfilter') {
+            if (!(window.AudioWorkletNode && window.AudioContext)) return 'browser';
+            if (_dfFailedSession) return 'browser';
+            return mode;
+        }
         var needsWorklet = (mode === 'rnnoise' || mode === 'rnnoise-gate');
         if (needsWorklet && !(window.AudioWorkletNode && window.AudioContext)) {
-            // No AudioWorklet support — fall back to the browser's built-in NS.
             return 'browser';
         }
         if (needsWorklet && _nsFailedSession) {
-            // The RNNoise pipeline failed earlier this session — use the
-            // browser's built-in NS instead (keeps the saved preference for
-            // the next page load, where RNNoise is tried again).
             return 'browser';
         }
         return mode;
@@ -1882,10 +1875,45 @@
     // RNNoise preference. The flag lives per-session; every page load retries
     // RNNoise once before falling back.
     var _nsFailedSession = false;
+    var _dfFailedSession = false;
 
     function setupMicPipeline(mode) {
         teardownMicPipeline(); // never leak a previous 48 kHz context
         S.localStreams.processedMic = null;
+        if (mode === 'deepfilter') {
+            if (!S.localStreams.mic || !window.AudioWorkletNode) return Promise.resolve(null);
+            return (async function () {
+                var ctx = new AudioContext({ sampleRate: 48000 });
+                if (Math.abs(ctx.sampleRate - 48000) > 1) {
+                    try { ctx.close(); } catch (_) {}
+                    return NS_FALLBACK;
+                }
+                try {
+                    var mod = await import('/deepfilternet/index.esm.js');
+                    var core = new mod.DeepFilterNet3Core({ sampleRate: 48000, noiseReductionLevel: 100, assetConfig: { cdnUrl: '/deepfilternet' } });
+                    await core.initialize();
+                    await ctx.audioWorklet.addModule('/deepfilternet/worklet.js');
+                    var workletNode = new AudioWorkletNode(ctx, 'deepfilter-audio-processor', {
+                        processorOptions: {
+                            wasmModule: core.assets.wasmModule,
+                            modelBytes: core.assets.modelBytes,
+                            suppressionLevel: 100
+                        }
+                    });
+                    var src = ctx.createMediaStreamSource(S.localStreams.mic);
+                    var dest = ctx.createMediaStreamDestination();
+                    src.connect(workletNode).connect(dest);
+                    S.nsCtx = ctx;
+                    S._dfCore = core;
+                    S.localStreams.processedMic = dest.stream;
+                    return dest.stream.getAudioTracks()[0];
+                } catch (err) {
+                    console.warn('DeepFilterNet setup failed:', err);
+                    try { ctx.close(); } catch (_) {}
+                    return NS_FALLBACK;
+                }
+            })();
+        }
         var needsWorklet = (mode === 'rnnoise' || mode === 'rnnoise-gate');
         if (!needsWorklet || !S.localStreams.mic || !window.AudioWorkletNode) return Promise.resolve(null);
         return Promise.resolve().then(function () {
@@ -1991,6 +2019,10 @@
             try { S.nsCtx.close(); } catch (_) {}
             S.nsCtx = null;
         }
+        if (S._dfCore) {
+            try { S._dfCore.destroy(); } catch (_) {}
+            S._dfCore = null;
+        }
     }
 
     function startMic() {
@@ -2040,8 +2072,9 @@
                     // remove the user's RNNoise preference (next page load
                     // retries it).
                     stopMic();
-                    _nsFailedSession = true;
-                    showToast('RNNoise unavailable — using browser noise suppression.');
+                    if (mode === 'deepfilter') { _dfFailedSession = true; }
+                    else { _nsFailedSession = true; }
+                    showToast((mode === 'deepfilter' ? 'DeepFilterNet' : 'RNNoise') + ' unavailable — using browser noise suppression.');
                     return startMic();
                 }
                 addLocalTracksToAllPeers();
@@ -3948,9 +3981,75 @@
     // decoded, while packets flow) on this machine, whereas an <audio>
     // element sink decodes reliably (validated in repeated vanilla runs,
     // with AND without E2EE). element.volume is capped at 1.0, so member
-    // volumes above 100% are reached by stacking extra <audio> elements
-    // (each contributes up to 1.0 of gain).
+    // volumes above 100% add a Web Audio gain stage fed by the same stream
+    // (the element stays at 1.0 for the decoder sink).
     // ------------------------------------------------------------------
+    var VOICE_GAIN_MAX = 1000; // 100000% custom volume
+    var _meshGainNodes = {}; // uid -> { source, gain, stream } extra >100% mesh mic gain
+    var _meshScreenGainNodes = {}; // uid -> same for screen-share audio
+    window.__meshGainNodes = _meshGainNodes;
+    window.__meshScreenGainNodes = _meshScreenGainNodes;
+
+    function clampVoiceGain(vol) {
+        return Math.max(0, Math.min(VOICE_GAIN_MAX, Math.round(vol * 100) / 100));
+    }
+
+    // Mesh playback keeps ONE <audio> element per stream so Chrome's WebRTC
+    // decoder never stalls. Volumes above 100% add a Web Audio gain stage fed
+    // by the same stream instead of stacking hundreds of extra elements.
+    function applyMeshExtraGain(uid, stream, vol, nodes) {
+        var extra = Math.max(0, vol - 1);
+        var existing = nodes[uid];
+        if (extra <= 0) {
+            if (existing) {
+                try { existing.source.disconnect(); } catch (_) {}
+                try { existing.gain.disconnect(); } catch (_) {}
+                delete nodes[uid];
+            }
+            return;
+        }
+        if (existing && existing.stream === stream) {
+            try { existing.gain.gain.value = extra; } catch (_) {}
+            return;
+        }
+        if (existing) {
+            try { existing.source.disconnect(); } catch (_) {}
+            try { existing.gain.disconnect(); } catch (_) {}
+            delete nodes[uid];
+        }
+        if (!stream) return;
+        var ctx = ensureAudioCtx();
+        if (!ctx) return;
+        try {
+            if (ctx.state === 'suspended') ctx.resume().catch(function () {});
+            var source = ctx.createMediaStreamSource(stream);
+            var gain = ctx.createGain();
+            gain.gain.value = extra;
+            source.connect(gain);
+            gain.connect(ctx.destination);
+            nodes[uid] = { source: source, gain: gain, stream: stream };
+        } catch (_) {}
+    }
+
+    function cleanupMeshGainNode(nodes, uid) {
+        var n = nodes[uid];
+        if (!n) return;
+        try { n.source.disconnect(); } catch (_) {}
+        try { n.gain.disconnect(); } catch (_) {}
+        delete nodes[uid];
+    }
+
+    function applyAllRemoteVolumes() {
+        var micUids = {};
+        Object.keys(S.remoteAudioEls || {}).forEach(function (uid) { micUids[uid] = true; });
+        Object.keys(_relayGainNodes).forEach(function (uid) { micUids[uid] = true; });
+        Object.keys(micUids).forEach(function (uid) { applyRemoteVolume(uid); });
+        var scrUids = {};
+        Object.keys(S.remoteScreenAudioEls || {}).forEach(function (uid) { scrUids[uid] = true; });
+        Object.keys(_relayScreenGainNodes).forEach(function (uid) { scrUids[uid] = true; });
+        Object.keys(scrUids).forEach(function (uid) { applyRemoteScreenVolume(uid); });
+    }
+
     function remoteVolumeFor(uid) {
         var saved = parseFloat(localStorage.getItem('voice_volume_' + uid) || '100');
         var member = isNaN(saved) ? 1 : saved / 100;
@@ -3968,51 +4067,51 @@
             });
         }
         delete S.remoteAudioEls[uid];
+        cleanupMeshGainNode(_meshGainNodes, uid);
         cleanupMemberGain(uid);
     }
 
     function applyRemoteVolume(uid) {
         var els = S.remoteAudioEls[uid];
-        if (!els) return;
-        // Round to 2 decimals so ceil() never mints a negligible extra
-        // element for volumes like 2.0000001. Cap at 1000 (100000%) — the
-        // per-member volume menu allows up to 100000% for boosting quiet
-        // users via the custom % input.
-        var vol = Math.max(0, Math.min(1000, Math.round(remoteVolumeFor(uid) * 100) / 100));
-        var need = Math.max(1, Math.ceil(vol));
-        var stream = S.remoteStreams[uid] && S.remoteStreams[uid].audio;
-        while (els.length < need) {
-            var el = document.createElement('audio');
-            el.autoplay = true;
-            el.muted = false;
-            setDisplay(el, 'none');
-            if (stream) el.srcObject = stream;
-            el.play().catch(function () {});
-            // DEBUG (one-sided audio): log starvation events on this element so
-            // we can correlate decoder underruns with the concealment pattern.
-            try {
-                if (window.__enableVoiceAudioDebug && window.__voiceAudioElEvents) {
-                    ['waiting', 'stalled', 'playing', 'emptied'].forEach(function (evName) {
-                        el.addEventListener(evName, function () {
-                            window.__voiceAudioElEvents.push({ t: Date.now(), ev: evName, uid: uid.slice(0, 6) });
+        var relayGain = _relayGainNodes[uid];
+        if (!els && !relayGain) return;
+        var vol = clampVoiceGain(remoteVolumeFor(uid));
+        if (els) {
+            var stream = S.remoteStreams[uid] && S.remoteStreams[uid].audio;
+            while (els.length < 1) {
+                var el = document.createElement('audio');
+                el.autoplay = true;
+                el.muted = false;
+                setDisplay(el, 'none');
+                if (stream) el.srcObject = stream;
+                el.play().catch(function () {});
+                // DEBUG (one-sided audio): log starvation events on this element so
+                // we can correlate decoder underruns with the concealment pattern.
+                try {
+                    if (window.__enableVoiceAudioDebug && window.__voiceAudioElEvents) {
+                        ['waiting', 'stalled', 'playing', 'emptied'].forEach(function (evName) {
+                            el.addEventListener(evName, function () {
+                                window.__voiceAudioElEvents.push({ t: Date.now(), ev: evName, uid: uid.slice(0, 6) });
+                            });
                         });
-                    });
-                }
-            } catch (_) {}
-            document.body.appendChild(el);
-            els.push(el);
+                    }
+                } catch (_) {}
+                document.body.appendChild(el);
+                els.push(el);
+            }
+            while (els.length > 1) {
+                var old = els.pop();
+                try { old.pause(); } catch (_) {}
+                try { old.srcObject = null; } catch (_) {}
+                try { old.remove(); } catch (_) {}
+            }
+            els.forEach(function (el) {
+                el.volume = Math.max(0, Math.min(1, vol));
+            });
+            applyMeshExtraGain(uid, stream, vol, _meshGainNodes);
         }
-        while (els.length > need) {
-            var old = els.pop();
-            try { old.pause(); } catch (_) {}
-            try { old.remove(); } catch (_) {}
-        }
-        els.forEach(function (el, i) {
-            el.volume = Math.max(0, Math.min(1, vol - i));
-        });
-        // Also update relay audio gain node
-        if (_relayGainNodes[uid]) {
-            _relayGainNodes[uid].gain.value = Math.max(0, Math.min(2, vol));
+        if (relayGain) {
+            try { relayGain.gain.value = vol; } catch (_) {}
         }
     }
 
@@ -4106,7 +4205,7 @@
 
     function setMemberVolume(uid, pct) {
         try { localStorage.setItem('voice_volume_' + uid, String(pct)); } catch (_) {}
-        if (S.remoteAudioEls[uid]) applyRemoteVolume(uid);
+        if (S.remoteAudioEls[uid] || _relayGainNodes[uid]) applyRemoteVolume(uid);
         var label = document.getElementById('volume-menu-value');
         if (label) label.textContent = pct + '%';
     }
@@ -4114,7 +4213,7 @@
     // ------------------------------------------------------------------
     // Screen-share audio playback — a SEPARATE per-member volume from the
     // mic, stored under voice_screen_volume_<uid> and applied to its own
-    // stacked <audio> elements (same >100% stacking as the mic). Right-click
+    // <audio> element plus the same Web Audio >100% gain stage as the mic. Right-click
     // a member's screen tile to adjust it (0–500% slider, custom % to
     // 100000%).
     // ------------------------------------------------------------------
@@ -4134,32 +4233,40 @@
             });
         }
         delete S.remoteScreenAudioEls[uid];
+        cleanupMeshGainNode(_meshScreenGainNodes, uid);
     }
 
     function applyRemoteScreenVolume(uid) {
         var els = S.remoteScreenAudioEls[uid];
-        if (!els) return;
-        var vol = Math.max(0, Math.min(1000, Math.round(remoteScreenVolumeFor(uid) * 100) / 100));
-        var need = Math.max(1, Math.ceil(vol));
-        var stream = S.remoteStreams[uid] && S.remoteStreams[uid].screenAudio;
-        while (els.length < need) {
-            var el2 = document.createElement('audio');
-            el2.autoplay = true;
-            el2.muted = false;
-            setDisplay(el2, 'none');
-            if (stream) el2.srcObject = stream;
-            el2.play().catch(function () {});
-            document.body.appendChild(el2);
-            els.push(el2);
+        var relayGain = _relayScreenGainNodes[uid];
+        if (!els && !relayGain) return;
+        var vol = clampVoiceGain(remoteScreenVolumeFor(uid));
+        if (els) {
+            var stream = S.remoteStreams[uid] && S.remoteStreams[uid].screenAudio;
+            while (els.length < 1) {
+                var el2 = document.createElement('audio');
+                el2.autoplay = true;
+                el2.muted = false;
+                setDisplay(el2, 'none');
+                if (stream) el2.srcObject = stream;
+                el2.play().catch(function () {});
+                document.body.appendChild(el2);
+                els.push(el2);
+            }
+            while (els.length > 1) {
+                var old = els.pop();
+                try { old.pause(); } catch (_) {}
+                try { old.srcObject = null; } catch (_) {}
+                try { old.remove(); } catch (_) {}
+            }
+            els.forEach(function (el) {
+                el.volume = Math.max(0, Math.min(1, vol));
+            });
+            applyMeshExtraGain(uid, stream, vol, _meshScreenGainNodes);
         }
-        while (els.length > need) {
-            var old = els.pop();
-            try { old.pause(); } catch (_) {}
-            try { old.remove(); } catch (_) {}
+        if (relayGain) {
+            try { relayGain.gain.value = vol; } catch (_) {}
         }
-        els.forEach(function (el, i) {
-            el.volume = Math.max(0, Math.min(1, vol - i));
-        });
     }
 
     function playRemoteScreenAudio(uid) {
@@ -4203,7 +4310,7 @@
 
     function setScreenVolume(uid, pct) {
         try { localStorage.setItem('voice_screen_volume_' + uid, String(pct)); } catch (_) {}
-        if (S.remoteScreenAudioEls[uid]) applyRemoteScreenVolume(uid);
+        if (S.remoteScreenAudioEls[uid] || _relayScreenGainNodes[uid]) applyRemoteScreenVolume(uid);
         var label = document.getElementById('volume-menu-value');
         if (label) label.textContent = pct + '%';
     }
@@ -5119,12 +5226,7 @@
                 startMic();
             }
             // Pause remote audio if deafened / apply member volumes
-            Object.keys(S.remoteAudioEls).forEach(function (uid) {
-                applyRemoteVolume(uid);
-            });
-            Object.keys(S.remoteScreenAudioEls).forEach(function (uid) {
-                applyRemoteScreenVolume(uid);
-            });
+            applyAllRemoteVolumes();
             updateSelfUI();
             renderBar();
             updateMemberBadgesInPlace(getSelfId());
@@ -5154,8 +5256,8 @@
         }
         if (S._dmOtherPubB64) return Promise.resolve(true);
         if (!partnerId) return Promise.resolve(false);
-        return authFetch('/api/identity/' + encodeURIComponent(partnerId))
-            .then(function (res) { return res.ok ? res.json() : null; })
+        if (typeof fetchVerifiedIdentity !== 'function') return Promise.resolve(false);
+        return fetchVerifiedIdentity(partnerId)
             .then(function (data) {
                 if (data && data.identity_public_key) {
                     S._dmOtherPubB64 = data.identity_public_key;
@@ -6555,12 +6657,7 @@
             if (window._sbResumeAllSuppressed) window._sbResumeAllSuppressed();
         }
         // Mute/unmute all remote audio (mic AND screen-share audio)
-        Object.keys(S.remoteAudioEls).forEach(function (uid) {
-            applyRemoteVolume(uid);
-        });
-        Object.keys(S.remoteScreenAudioEls).forEach(function (uid) {
-            applyRemoteScreenVolume(uid);
-        });
+        applyAllRemoteVolumes();
         sendVoiceState();
         updateSelfUI();
         playSound(S.deafened ? 'deafen' : 'undeafen');
@@ -7795,6 +7892,7 @@
         var sns = document.getElementById('voice-noise-suppression');
         var nsDesc = document.getElementById('ns-description');
         var nsDescs = {
+            'deepfilter': 'DeepFilterNet3 is a heavier on-device model with the best suppression of keyboard, fan & background noise. Needs a decent CPU.',
             'rnnoise': 'RNNoise suppresses keyboard, fan & background noise on-device, right in your browser.',
             'rnnoise-gate': 'RNNoise + Gate chains the neural model with a noise gate and compressor for the deepest on-device suppression.',
             'browser': 'Uses the browser\u2019s built-in noise suppression. Changes apply the next time your mic starts.',
@@ -7938,6 +8036,33 @@
                                 });
                             });
                         }).catch(function () { return rawSource; });
+                    }
+                    // DeepFilterNet3 standalone chain for hear-self test
+                    if (nsMode === 'deepfilter') {
+                        if (!window.AudioWorkletNode || !window.AudioContext) return Promise.resolve(rawSource);
+                        return (async function () {
+                            try {
+                                var nsCtx = new AudioContext({ sampleRate: 48000 });
+                                if (Math.abs(nsCtx.sampleRate - 48000) > 1) { try { nsCtx.close(); } catch (_) {} return rawSource; }
+                                var mod = await import('/deepfilternet/index.esm.js');
+                                var core = new mod.DeepFilterNet3Core({ sampleRate: 48000, noiseReductionLevel: 100, assetConfig: { cdnUrl: '/deepfilternet' } });
+                                await core.initialize();
+                                await nsCtx.audioWorklet.addModule('/deepfilternet/worklet.js');
+                                var workletNode = new AudioWorkletNode(nsCtx, 'deepfilter-audio-processor', {
+                                    processorOptions: {
+                                        wasmModule: core.assets.wasmModule,
+                                        modelBytes: core.assets.modelBytes,
+                                        suppressionLevel: 100
+                                    }
+                                });
+                                var nsSrc = nsCtx.createMediaStreamSource(stream);
+                                var nsDest = nsCtx.createMediaStreamDestination();
+                                nsSrc.connect(workletNode).connect(nsDest);
+                                _hearSelfNsCtx = nsCtx;
+                                _hearSelfNsStream = nsDest.stream;
+                                return ctx.createMediaStreamSource(nsDest.stream);
+                            } catch (e) { console.warn('DeepFilter hear-self failed:', e); return rawSource; }
+                        })();
                     }
                     return Promise.resolve(rawSource);
                 }
@@ -8179,20 +8304,18 @@
     }
 
     // Display-name color + glow (same treatment as the chat/member list):
-    // returns a CSS style string, or '' when the user has no custom color.
+    // the glow is always applied (auto-contrast when no border color is saved).
     function memberNameStyle(uid) {
-        var style = '';
+        var color = '';
+        var border = null;
         if (uid && typeof userDisplayNameCache !== 'undefined' && userDisplayNameCache[uid]) {
-            var color = userDisplayNameCache[uid].username_color;
-            if (color) {
-                style = 'color:' + color + ';';
-                if (typeof getDisplayNameTextShadow === 'function') {
-                    var border = userDisplayNameCache[uid].username_border_color;
-                    style += 'text-shadow:' + getDisplayNameTextShadow(color, border) + ';';
-                }
-            }
+            var c = userDisplayNameCache[uid].username_color;
+            if (c && typeof sanitizeCssColor === 'function') c = sanitizeCssColor(c);
+            color = c || '';
+            border = userDisplayNameCache[uid].username_border_color || null;
         }
-        return style;
+        if (typeof getDisplayNameTextShadow !== 'function') return color ? 'color:' + color + ';' : '';
+        return (color ? 'color:' + color + ';' : '') + 'text-shadow:' + getDisplayNameTextShadow(color || '#4fc3f7', border) + ';';
     }
 
     // Wraps a display name in a colored span when the user has a custom color;
@@ -10808,12 +10931,7 @@
         // masterGain still feeds the ringtone; remote audio uses <audio>
         // element stacks whose volume is (re)computed from speakerVolume.
         if (S.masterGain) S.masterGain.gain.value = v / 100;
-        Object.keys(S.remoteAudioEls).forEach(function (uid) {
-            applyRemoteVolume(uid);
-        });
-        Object.keys(S.remoteScreenAudioEls).forEach(function (uid) {
-            applyRemoteScreenVolume(uid);
-        });
+        applyAllRemoteVolumes();
         // (There is no separate hear-self <audio> element any more — the test
         // path is a node in this same graph, so masterGain already covers it.
         // The old `_hearSelfAudioEl.volume` line referenced a variable that no
@@ -11959,8 +12077,10 @@
     // Relayed audio playback — jitter buffer
     // ------------------------------------------------------------------
     var _relayGainNodes = {}; // uid → GainNode (mic audio)
+    window.__relayGainNodes = _relayGainNodes;
     var _relayPlaybackTimers = {}; // uid → { node, silent } (mic audio)
     var _relayScreenGainNodes = {}; // uid → GainNode (screen audio)
+    window.__relayScreenGainNodes = _relayScreenGainNodes;
     var _relayScreenPlaybackTimers = {}; // uid → { node, silent } (screen audio)
     var RELAY_SAMPLE_RATE = 48000;
     var RELAY_FRAME_SAMPLES = 2048; // must match sender buffer size (2048 = ~43ms at 48kHz)
@@ -12064,7 +12184,7 @@
         var ctx = ensureAudioCtx();
         var gain = ctx.createGain();
         var vol = remoteVolumeFor(uid);
-        gain.gain.value = Math.max(0, Math.min(2, vol));
+        gain.gain.value = clampVoiceGain(vol);
         gain.connect(ctx.destination);
         _relayGainNodes[uid] = gain;
         window.__relayGainNodes = _relayGainNodes;
@@ -12110,7 +12230,7 @@
         var ctx = ensureAudioCtx();
         var gain = ctx.createGain();
         var vol = remoteScreenVolumeFor(uid);
-        gain.gain.value = Math.max(0, Math.min(2, vol));
+        gain.gain.value = clampVoiceGain(vol);
         gain.connect(ctx.destination);
         _relayScreenGainNodes[uid] = gain;
         return gain;

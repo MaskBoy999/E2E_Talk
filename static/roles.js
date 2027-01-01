@@ -534,9 +534,9 @@
                 // Drive the auto-scroll loop.
                 _roleAutoScroll.y = y;
                 // Hit-test: hide ghost, check what's under the finger, show ghost.
-                if (st.ghost) st.ghost.style.display = 'none';
+                if (st.ghost) setDisplay(st.ghost, 'none');
                 var under = document.elementFromPoint(x, y);
-                if (st.ghost) st.ghost.style.display = '';
+                if (st.ghost) setDisplay(st.ghost, '');
                 var gap = under && under.closest ? under.closest('.role-drop-gap') : null;
                 var group = under && under.closest ? under.closest('.role-tier-group[data-managed="1"]') : null;
                 _clearRoleDropMarkers();
@@ -571,7 +571,7 @@
             var btn = document.getElementById('create-role-btn');
             if (btn) {
                 var canCreate = (has(bit('CREATE_ROLES')) || has(bit('MANAGE_ROLES'))) && state.myPosition > 0;
-                btn.style.display = canCreate ? '' : 'none';
+                setDisplay(btn, canCreate ? '' : 'none');
             }
             return;
         }
@@ -747,7 +747,7 @@
         var btn = document.getElementById('create-role-btn');
         if (btn) {
             var canCreate = (has(bit('CREATE_ROLES')) || has(bit('MANAGE_ROLES'))) && state.myPosition > 0;
-            btn.style.display = canCreate ? '' : 'none';
+            setDisplay(btn, canCreate ? '' : 'none');
             btn.title = canCreate ? '' : 'You need Create Roles (or Manage Roles) and a role ranked high enough';
         }
     }
@@ -763,8 +763,8 @@
         var editor = document.getElementById('role-editor');
         if (!editor) return;
         var role = roleById(state.selectedRoleId);
-        if (!role) { editor.style.display = 'none'; return; }
-        editor.style.display = '';
+        if (!role) { setDisplay(editor, 'none'); return; }
+        setDisplay(editor, '');
         var editable = canManage(role) && (has(bit('EDIT_ROLES')) || has(bit('MANAGE_ROLES')));
 
         var nameInput = document.getElementById('role-name-input');
@@ -801,12 +801,12 @@
         }
         var del = document.getElementById('delete-role-btn');
         if (del) {
-            del.style.display = (editable && !role.is_everyone) ? '' : 'none';
+            setDisplay(del, (editable && !role.is_everyone) ? '' : 'none');
         }
         var save = document.getElementById('save-role-btn');
-        if (save) save.style.display = editable ? '' : 'none';
+        if (save) setDisplay(save, editable ? '' : 'none');
         var cancel = document.getElementById('cancel-role-btn');
-        if (cancel) cancel.style.display = '';
+        if (cancel) setDisplay(cancel, '');
 
         renderOverwriteEditor(role, editable);
     }
@@ -878,8 +878,8 @@
         }
         var saveOw = document.getElementById('save-role-overwrite-btn');
         var cancelOw = document.getElementById('cancel-role-overwrite-btn');
-        if (saveOw) saveOw.style.display = (editable && target) ? '' : 'none';
-        if (cancelOw) cancelOw.style.display = (editable && target) ? '' : 'none';
+        if (saveOw) setDisplay(saveOw, (editable && target) ? '' : 'none');
+        if (cancelOw) setDisplay(cancelOw, (editable && target) ? '' : 'none');
     }
 
     function readRolePerms() {
@@ -1162,23 +1162,68 @@
      * the owner, for yourself, and for members ranked at or above you.
      */
     function memberContextMenuItems(member) {
-        if (!has(bit('MANAGE_ROLES')) || !member) return [];
+        if (!member) return [];
         if (member.role === 'owner') return [];
         if (user && member.id === user.id) return [];
-        if (!(state.myPosition > (member.role_position || 0))) return [];
-        var items = [{ label: '\u2014 Role \u2014', disabled: true }];
-        var roles = assignableRoles();
-        if (roles.length === 0) return [];
-        items.push({
-            label: 'No role (@everyone)',
-            action: function () { assignRole(member.id, null).then(function (ok) { if (ok) loadMembers(currentServerId); }); }
-        });
-        roles.forEach(function (r) {
+        var items = [];
+        var higherRank = state.isOwner || state.myPosition > (member.role_position || 0);
+        var canRole = has(bit('MANAGE_ROLES')) && higherRank;
+        var canMute = has(bit('MUTE_MEMBERS')) && higherRank;
+        var canKick = has(bit('KICK_MEMBERS')) && higherRank;
+        var canBan = has(bit('BAN_MEMBERS')) && higherRank;
+        if (canKick || canBan) {
+            items.push({ label: '\u2014 Moderation \u2014', disabled: true });
+            if (canKick) {
+                items.push({
+                    label: 'Kick',
+                    icon: 'close',
+                    danger: true,
+                    action: function () { if (typeof kickMember === 'function') kickMember(member.id, member.username); }
+                });
+            }
+            if (canBan) {
+                items.push({
+                    label: 'Ban',
+                    icon: 'warning',
+                    danger: true,
+                    action: function () { if (typeof banMember === 'function') banMember(member.id, member.username); }
+                });
+            }
+        }
+        if (canRole) {
+            items.push({ label: '\u2014 Role \u2014', disabled: true });
+            var roles = assignableRoles();
+            if (roles.length > 0) {
+                items.push({
+                    label: 'No role (@everyone)',
+                    action: function () { assignRole(member.id, null).then(function (ok) { if (ok) loadMembers(currentServerId); }); }
+                });
+                roles.forEach(function (r) {
+                    items.push({
+                        label: (member.role_id === r.id ? '\u2713 ' : '') + decryptRoleName(r),
+                        action: function () { assignRole(member.id, r.id).then(function (ok) { if (ok) loadMembers(currentServerId); }); }
+                    });
+                });
+            }
+        }
+        if (canMute) {
+            items.push({ label: '\u2014 Timeout \u2014', disabled: true });
             items.push({
-                label: (state.myRoleId === r.id ? '\u2713 ' : '') + decryptRoleName(r),
-                action: function () { assignRole(member.id, r.id).then(function (ok) { if (ok) loadMembers(currentServerId); }); }
+                label: 'Timeout...',
+                action: function () { if (window.openTimeoutModal) window.openTimeoutModal(member); }
             });
-        });
+            if (member.timed_out_until && member.timed_out_until * 1000 > Date.now()) {
+                items.push({
+                    label: 'Remove timeout',
+                    action: function () {
+                        if (window.authFetch && currentServerId) {
+                            authFetch('/api/servers/' + currentServerId + '/members/timeout/' + member.id, { method: 'DELETE' })
+                                .then(function () { if (typeof loadMembers === 'function') loadMembers(currentServerId); });
+                        }
+                    }
+                });
+            }
+        }
         return items;
     }
 
@@ -1246,9 +1291,9 @@
 
         roleSelect.addEventListener('change', renderPermBoxes);
         renderPermBoxes();
-        modal.style.display = 'flex';
+        setDisplay(modal, 'flex');
 
-        function closeModal() { modal.style.display = 'none'; }
+        function closeModal() { setDisplay(modal, 'none'); }
         document.getElementById('channel-perm-modal-close').onclick = closeModal;
         document.getElementById('channel-perm-cancel').onclick = closeModal;
         // Close on Escape key
@@ -1272,7 +1317,7 @@
             var data = await res.json().catch(function () { return {}; });
             if (!res.ok) { alert(data.error || 'Failed to save permissions'); return; }
             await load(state.serverId);
-            modal.style.display = 'none';
+            setDisplay(modal, 'none');
         };
     }
 
@@ -1288,6 +1333,7 @@
         bit: bit,
         roleById: roleById,
         roleCircleHtml: roleCircleHtml,
+        decryptRoleName: decryptRoleName,
         renderRoleList: renderRoleList,
         renderEditor: renderEditor,
         renderOverwriteEditor: renderOverwriteEditor,

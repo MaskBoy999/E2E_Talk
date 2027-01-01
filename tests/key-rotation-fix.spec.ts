@@ -68,16 +68,16 @@ test.describe('Key rotation and notification sound sender_public_key fix', () =>
         const server = await srvRes.json();
         expect(server.id).toBeTruthy();
 
-        // Upload initial key for owner (using old envelopeEncryptRaw with ephemeral key)
+        // Upload initial key for owner (hybrid envelope bound to server + version)
         await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {
             const serverKey = E2ECrypto.generateSymmetricKey();
-            E2ECrypto.saveServerKey(serverId, serverKey);
+            E2ECrypto.saveServerKey(serverId, serverKey, 1);
             const identity = E2ECrypto.getIdentityKeyPair();
-            const encrypted = E2ECrypto.envelopeEncryptRaw(serverKey, identity.publicKey);
+            const encrypted = E2ECrypto.envelopeEncrypt(serverKey, identity.publicKey, identity.privateKey, null, 'server-key', E2ECrypto.serverKeyBinding(serverId, 1));
             await fetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
-                body: JSON.stringify({ user_id: userId, encrypted_key: encrypted.ciphertext, sender_public_key: encrypted.ephemeralPublicKey, nonce: encrypted.nonce }),
+                body: JSON.stringify({ user_id: userId, encrypted_key: encrypted.ciphertext, sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey), nonce: encrypted.nonce, version: 1 }),
             });
         }, { serverId: server.id, userId: body.user.id });
 
@@ -162,10 +162,12 @@ test.describe('Key rotation and notification sound sender_public_key fix', () =>
                             entry.encrypted_key,
                             identity.privateKey,
                             new Uint8Array(E2ECrypto.base64ToArrayBuffer(entry.sender_public_key)),
-                            entry.nonce
+                            entry.nonce,
+                            null,
+                            E2ECrypto.serverKeyBinding(serverId, entry.version)
                         );
                         if (serverKey && serverKey.length > 0) {
-                            E2ECrypto.saveServerKey(serverId, serverKey);
+                            E2ECrypto.saveServerKey(serverId, serverKey, entry.version);
                             return true;
                         }
                     } catch (e) {
@@ -281,16 +283,16 @@ test.describe('Key rotation and notification sound sender_public_key fix', () =>
         const server = await srvRes.json();
         expect(server.id).toBeTruthy();
 
-        // Upload initial key for owner (using old envelopeEncryptRaw with ephemeral key)
+        // Upload initial key for owner (hybrid envelope bound to server + version)
         await page.evaluate(async ({ serverId, userId }: { serverId: string; userId: string }) => {
             const serverKey = E2ECrypto.generateSymmetricKey();
-            E2ECrypto.saveServerKey(serverId, serverKey);
+            E2ECrypto.saveServerKey(serverId, serverKey, 1);
             const identity = E2ECrypto.getIdentityKeyPair();
-            const encrypted = E2ECrypto.envelopeEncryptRaw(serverKey, identity.publicKey);
+            const encrypted = E2ECrypto.envelopeEncrypt(serverKey, identity.publicKey, identity.privateKey, null, 'server-key', E2ECrypto.serverKeyBinding(serverId, 1));
             await fetch(`/api/servers/${serverId}/keys`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
-                body: JSON.stringify({ user_id: userId, encrypted_key: encrypted.ciphertext, sender_public_key: encrypted.ephemeralPublicKey, nonce: encrypted.nonce }),
+                body: JSON.stringify({ user_id: userId, encrypted_key: encrypted.ciphertext, sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey), nonce: encrypted.nonce, version: 1 }),
             });
         }, { serverId: server.id, userId: body.user.id });
 
@@ -337,10 +339,12 @@ test.describe('Key rotation and notification sound sender_public_key fix', () =>
                             entry.encrypted_key,
                             identity.privateKey,
                             new Uint8Array(E2ECrypto.base64ToArrayBuffer(entry.sender_public_key)),
-                            entry.nonce
+                            entry.nonce,
+                            null,
+                            E2ECrypto.serverKeyBinding(serverId, entry.version)
                         );
                         if (serverKey && serverKey.length > 0) {
-                            E2ECrypto.saveServerKey(serverId, serverKey);
+                            E2ECrypto.saveServerKey(serverId, serverKey, entry.version);
                             return 'success';
                         }
                     } catch (e) {

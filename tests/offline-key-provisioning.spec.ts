@@ -39,17 +39,18 @@ async function createServerWithKey(page: any, token: string, ownerId: string, in
 
     await page.evaluate(async ({ serverId, userId }) => {
         const serverKey = E2ECrypto.generateSymmetricKey();
-        E2ECrypto.saveServerKey(serverId, serverKey);
+        E2ECrypto.saveServerKey(serverId, serverKey, 1);
         const identity = E2ECrypto.getIdentityKeyPair();
-        const encrypted = E2ECrypto.envelopeEncryptRaw(serverKey, identity.publicKey);
+        const encrypted = E2ECrypto.envelopeEncrypt(serverKey, identity.publicKey, identity.privateKey, null, 'server-key', E2ECrypto.serverKeyBinding(serverId, 1));
         await fetch(`/api/servers/${serverId}/keys`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('token') },
             body: JSON.stringify({
                 user_id: userId,
                 encrypted_key: encrypted.ciphertext,
-                sender_public_key: encrypted.ephemeralPublicKey,
+                sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                 nonce: encrypted.nonce,
+                version: 1,
             }),
         });
     }, { serverId: server.id, userId: ownerId });
@@ -60,16 +61,21 @@ async function createServerWithKey(page: any, token: string, ownerId: string, in
 async function uploadServerKeyForUser(page: any, serverId: string, targetUserId: string, targetPubKeyB64: string) {
     await page.evaluate(async ({ serverId, userId, pubKey }) => {
         const serverKey = E2ECrypto.getServerKey(serverId);
+        const version = E2ECrypto.getServerKeyVersion(serverId) || 1;
         const recipientPub = new Uint8Array(E2ECrypto.base64ToArrayBuffer(pubKey));
-        const encrypted = E2ECrypto.envelopeEncryptRaw(serverKey, recipientPub);
+        const recipientData = await fetchVerifiedIdentity(userId);
+        if (!recipientData) throw new Error('identity verification failed');
+        const identity = E2ECrypto.getIdentityKeyPair();
+        const encrypted = E2ECrypto.envelopeEncrypt(serverKey, recipientPub, identity.privateKey, E2ECrypto.pqPublicKeyFromB64(recipientData.identity_pq_public_key), 'server-key', E2ECrypto.serverKeyBinding(serverId, version));
         await fetch(`/api/servers/${serverId}/keys`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + localStorage.getItem('token') },
             body: JSON.stringify({
                 user_id: userId,
                 encrypted_key: encrypted.ciphertext,
-                sender_public_key: encrypted.ephemeralPublicKey,
+                sender_public_key: E2ECrypto.arrayBufferToBase64(identity.publicKey),
                 nonce: encrypted.nonce,
+                version,
             }),
         });
     }, { serverId, userId: targetUserId, pubKey: targetPubKeyB64 });
@@ -171,6 +177,7 @@ test.describe('Offline Key Provisioning Scenarios', () => {
         await page3.click('#send-btn');
         await page3.waitForTimeout(2000);
 
+        await expect(page3.locator('.message .text').filter({ hasText: 'After offline kick' }).first()).toBeVisible({ timeout: 15000 });
         const ownerMsgs2 = await page3.locator('.message .text').allTextContents();
         expect(ownerMsgs2.some(t => t.includes('After offline kick'))).toBeTruthy();
 
@@ -272,7 +279,7 @@ test.describe('Offline Key Provisioning Scenarios', () => {
 
         await page2.fill('#message-input', 'Joined via offline invite');
         await page2.click('#send-btn');
-        await page2.waitForTimeout(2000);
+        await expect(page2.locator('.message .text').filter({ hasText: 'Joined via offline invite' }).first()).toBeVisible({ timeout: 15000 });
 
         const newMemberMsgs = await page2.locator('.message .text').allTextContents();
         expect(newMemberMsgs.some(t => t.includes('Joined via offline invite'))).toBeTruthy();
@@ -281,6 +288,7 @@ test.describe('Offline Key Provisioning Scenarios', () => {
         await loadChatAndSelectChannel(page3);
         await page3.waitForTimeout(2000);
 
+        await expect(page3.locator('.message .text').filter({ hasText: 'Joined via offline invite' }).first()).toBeVisible({ timeout: 15000 });
         const ownerMsgs = await page3.locator('.message .text').allTextContents();
         expect(ownerMsgs.some(t => t.includes('Joined via offline invite'))).toBeTruthy();
 

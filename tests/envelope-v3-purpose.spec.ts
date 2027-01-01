@@ -24,15 +24,15 @@ test.describe('security hardening', () => {
 
             const alice = E.generateIdentityKeyPair();
             const bob = E.generateIdentityKeyPair();
-            const bobPqB64 = E.getIdentityPqPublicKeyB64(bob.privateKey);
-            const bobPq = E.pqPublicKeyFromB64(bobPqB64);
+            const bobPqKp = E.generatePqIdentityKeyPair();
+            const bobPq = bobPqKp.publicKey;
 
             const wrap = (purpose: string) =>
                 E.envelopeEncrypt('secret', bob.publicKey, alice.privateKey, bobPq, purpose);
 
             const serverKey = wrap('server-key');
             const decoded = new TextDecoder().decode(
-                E.envelopeDecrypt(serverKey.ciphertext, bob.privateKey, alice.publicKey, serverKey.nonce)
+                E.envelopeDecrypt(serverKey.ciphertext, bob.privateKey, alice.publicKey, serverKey.nonce, bobPqKp.secretKey)
             );
 
             // Version marker says v3, and the plaintext survives.
@@ -48,7 +48,8 @@ test.describe('security hardening', () => {
                     E.arrayBufferToBase64(tampered.buffer),
                     bob.privateKey,
                     alice.publicKey,
-                    serverKey.nonce
+                    serverKey.nonce,
+                    bobPqKp.secretKey
                 );
             } catch (_) {
                 tamperFailed = true;
@@ -73,13 +74,9 @@ test.describe('security hardening', () => {
         expect(out.distinct).toBe(true);
     });
 
-    // Backward compatibility for RECORDED history. The 'v2 round-trips' test in
-    // pq-envelopes.spec.ts calls envelopeEncrypt, which now writes v3, so it no
-    // longer exercises the v2 decoder at all. Every key wrapped before the v3
-    // rollout is a v2 envelope; if isPqEnvelope/envelopeDecryptV2 regress, users
-    // silently lose old messages and server keys. This builds a real v2 envelope
-    // with the legacy encoder and opens it the way history is opened.
-    test('v2 envelopes still decrypt through envelopeDecrypt', async ({ page }) => {
+    // The app is pre-release and keeps ONE envelope format. Older v2 bytes are
+    // refused instead of being kept readable through a second decode path.
+    test('older v2 envelopes are refused', async ({ page }) => {
         await page.goto(BASE + '/login.html');
 
         const out = await page.evaluate(async () => {
@@ -88,35 +85,26 @@ test.describe('security hardening', () => {
 
             const alice = E.generateIdentityKeyPair();
             const bob = E.generateIdentityKeyPair();
-            const bobPq = E.pqPublicKeyFromB64(E.getIdentityPqPublicKeyB64(bob.privateKey));
+            const bobPqKp = E.generatePqIdentityKeyPair();
 
-            const v2 = E.envelopeEncryptV2('recorded-history', bob.publicKey, alice.privateKey, bobPq);
-            const packed = new Uint8Array(E.base64ToArrayBuffer(v2.ciphertext));
-
-            // Decrypt exactly like the app does: no version hint, detection is
-            // in the bytes.
-            const decoded = new TextDecoder().decode(
-                E.envelopeDecrypt(v2.ciphertext, bob.privateKey, alice.publicKey, v2.nonce)
-            );
-
-            // Wrong recipient must still fail (the tag, not a version check).
-            let wrongKeyFailed = false;
+            const v2 = E.envelopeEncryptV2('old-history', bob.publicKey, alice.privateKey, bobPqKp.publicKey);
+            const packed = new Uint8Array(E.base64ArrayBuffer ? E.base64ArrayBuffer(v2.ciphertext) : E.base64ToArrayBuffer(v2.ciphertext));
+            let refused = false;
+            let message = '';
             try {
-                E.envelopeDecrypt(v2.ciphertext, alice.privateKey, alice.publicKey, v2.nonce);
-            } catch (_) {
-                wrongKeyFailed = true;
-            }
+                E.envelopeDecrypt(v2.ciphertext, bob.privateKey, alice.publicKey, v2.nonce, bobPqKp.secretKey);
+            } catch (e) { refused = true; message = String(e && e.message || e); }
 
             return {
                 magic: String.fromCharCode(...packed.slice(0, 8)),
-                decoded,
-                wrongKeyFailed,
+                refused,
+                message,
             };
         });
 
         expect(out.magic).toBe('E2EPQv2|');
-        expect(out.decoded).toBe('recorded-history');
-        expect(out.wrongKeyFailed).toBe(true);
+        expect(out.refused).toBe(true);
+        expect(out.message).toContain('hybrid v3 required');
     });
 
     test('A6: a signed publish is verified and an unsigned swap is refused', async ({ page }) => {
@@ -139,32 +127,41 @@ test.describe('security hardening', () => {
             const pw = (typeof (window as any).loadDecryptedPassword === 'function')
                 ? (window as any).loadDecryptedPassword()
                 : null;
-            const identity = E.getIdentityKeyPair();
-            const myPq = E.getIdentityPqPublicKeyB64(identity.privateKey);
+            const myPq = E.getIdentityPqPublicKeyB64();
 
             const hashKey = new Uint8Array(E.base64ToArrayBuffer(authKeyB64));
             const sig = E.signPqKeyPossession(hashKey, pw, me.id, myPq);
+            const pqSig = E.signPqKeyPossessionPq(hashKey, pw, me.id, myPq);
+            const identity = E.getIdentityKeyPair();
+            const idSig = E.signIdentityBundle(
+                hashKey, pw, me.username, E.arrayBufferToBase64(identity.publicKey), myPq
+            );
             const first = await (await (window as any).authFetch('/api/identity/pq-key', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ identity_pq_public_key: myPq, pq_key_signature: sig }),
+                body: JSON.stringify({ identity_pq_public_key: myPq, pq_key_signature: sig, pq_key_pq_signature: pqSig, identity_signature: idSig }),
             })).json();
 
-            // A second, valid ML-KEM-768 key from another identity. Swapping to it
-            // without a signature must be refused now that the first was verified.
-            const other = E.generateIdentityKeyPair();
-            const otherPq = E.getIdentityPqPublicKeyB64(other.privateKey);
+            // A second ML-KEM-768 key from another identity. Swapping to it
+            // without signatures must be refused.
+            const otherPq = E.arrayBufferToBase64(E.generatePqIdentityKeyPair().publicKey);
             const swap = await (window as any).authFetch('/api/identity/pq-key', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ identity_pq_public_key: otherPq }),
             });
+            const edOnly = await (window as any).authFetch('/api/identity/pq-key', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ identity_pq_public_key: otherPq, pq_key_signature: sig }),
+            });
 
-            return { first, swapStatus: swap.status };
+            return { first, swapStatus: swap.status, edOnlyStatus: edOnly.status };
         });
         expect(out.first.ok).toBe(true);
         expect(out.first.verified).toBe(true);
-        expect(out.swapStatus).toBe(409);
+        expect(out.swapStatus).toBe(403);
+        expect(out.edOnlyStatus).toBe(403);
     });
 
     test('A6: possession proof is deterministic and bound to the account', async ({ page }) => {
@@ -175,24 +172,43 @@ test.describe('security hardening', () => {
             await E.pqReady();
             const hashKey = new Uint8Array(32).fill(5);
             const password = 'password123';
-            const pq = E.getIdentityPqPublicKeyB64(E.generateIdentityKeyPair().privateKey);
+            const pq = E.arrayBufferToBase64(E.generatePqIdentityKeyPair().publicKey);
 
             const msg = E.pqKeyPossessionMessage('user-1', pq);
             const sig = E.signPqKeyPossession(hashKey, password, 'user-1', pq);
             const sigAgain = E.signPqKeyPossession(hashKey, password, 'user-1', pq);
+            const pqSig = E.signPqKeyPossessionPq(hashKey, password, 'user-1', pq);
+            const PQ = (window as any).NoblePQ;
+            const loginPq = E.deriveLoginPqKeypair(hashKey, password);
+            const pqVerified = PQ.ml_dsa65.verify(
+                new Uint8Array(E.base64ToArrayBuffer(pqSig)),
+                new TextEncoder().encode(msg),
+                loginPq.publicKey,
+            );
+            const pqOtherAccount = PQ.ml_dsa65.verify(
+                new Uint8Array(E.base64ToArrayBuffer(pqSig)),
+                new TextEncoder().encode(E.pqKeyPossessionMessage('user-2', pq)),
+                loginPq.publicKey,
+            );
 
             // The login keypair is deterministic, so every device signs the same
             // bytes — which is why the server can verify without storing anything.
             return {
                 msg,
                 sameSignature: sig === sigAgain,
+                pqVerified,
+                pqOtherAccount,
                 prefixOk: msg.indexOf('e2e-pq-key-v1|user-1|') === 0,
                 sigLen: E.base64ToArrayBuffer(sig).byteLength,
+                pqSigLen: E.base64ToArrayBuffer(pqSig).byteLength,
             };
         });
 
         expect(out.prefixOk).toBe(true);
         expect(out.sameSignature).toBe(true);
+        expect(out.pqVerified).toBe(true);
+        expect(out.pqOtherAccount).toBe(false);
         expect(out.sigLen).toBe(64);
+        expect(out.pqSigLen).toBe(3309);
     });
 });

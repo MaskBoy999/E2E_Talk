@@ -268,6 +268,10 @@
                     <button class="recording-bar-cancel" id="recording-bar-cancel">Cancel</button>
                 </div>
             </div>
+            <div class="timeout-banner u-cb458930" id="timeout-banner">
+                <span class="timeout-banner-icon"><svg class="ui-icon" width="16" height="16"><use href="#icon-clock"/></svg></span>
+                <span class="timeout-banner-text" id="timeout-banner-text">You are timed out. You cannot send messages.</span>
+            </div>
             <div class="chat-input">
                 <div class="attach-wrap">
                     <button class="attach-btn" id="attach-btn" title="Attach file">+</button>
@@ -1249,6 +1253,7 @@
                 <div class="settings-group">
                     <h4>Noise Suppression</h4>
                     <select id="voice-noise-suppression" class="settings-slider u-3a670404" >
+                        <option value="deepfilter">DeepFilterNet3 (best, heavy)</option>
                         <option value="rnnoise">RNNoise (neural)</option>
                         <option value="rnnoise-gate">RNNoise + Gate (Krisp-like)</option>
                         <option value="browser">Browser built-in</option>

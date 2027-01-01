@@ -198,8 +198,9 @@ var E2ECrypto = (() => {
     }
 
     // ---- Envelope Encryption (Static ECDH — Authenticated) ----
+    // Classical ephemeral envelope helpers, used only by test fixtures to seed
+    // server keys. Production key wrapping always uses envelopeEncrypt (hybrid v3).
     function envelopeEncryptRaw(plaintextBytes, recipientPublicKey) {
-        // OLD ephemeral version — kept for backward compat with server_keys
         const eph = x25519GenerateKeyPair();
         const shared = x25519SharedSecret(eph.privateKey, recipientPublicKey);
         _secureZero(eph.privateKey);
@@ -214,7 +215,6 @@ var E2ECrypto = (() => {
         };
     }
     function envelopeDecryptRaw(ciphertextB64, nonceB64, ephemeralPublicKeyB64, recipientPrivateKey) {
-        // OLD ephemeral version
         const ct = new Uint8Array(base64ToArrayBuffer(ciphertextB64));
         const n = new Uint8Array(base64ToArrayBuffer(nonceB64));
         const ephPub = new Uint8Array(base64ToArrayBuffer(ephemeralPublicKeyB64));
@@ -228,23 +228,10 @@ var E2ECrypto = (() => {
         return pt;
     }
 
-    // NEW: Authenticated envelope (static ECDH)
-    function envelopeEncrypt(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose) {
-        // Envelope v2 (hybrid X25519 + ML-KEM-768) when the caller knows the
-        // recipient's PQ public key — or when we are encrypting to ourselves
-        // (recipient == sender): the PQ identity is derived deterministically
-        // from the identity private key, so self-wrapped keys (notification
-        // sound, ringtone, own server/channel key, soundboard clips) upgrade
-        // without touching their call sites.
-        //
-        // FAIL CLOSED. v1 is only for a recipient that has published no ML-KEM
-        // key at all (a legacy account, whose traffic is already v1 by their
-        // choice to exist). If a PQ key *was* supplied, or the recipient is us,
-        // this function never writes a v1 envelope: when the vendored library
-        // has not loaded it throws instead. The previous shape gated on
-        // pqAvailable() and silently produced v1 — a slow or failed import() was
-        // indistinguishable from a legacy peer, so a page that never loaded the
-        // library encrypted everything classically with no signal at all.
+    // Authenticated hybrid envelope. There is no classical-only fallback: a
+    // sender must have the recipient's ML-KEM identity key, and the receiver
+    // accepts only the current hybrid format.
+    function envelopeEncrypt(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose, binding) {
         var selfWrap = false;
         try {
             var ownPub = x25519DerivePublicKey(senderPrivateKey);
@@ -252,52 +239,26 @@ var E2ECrypto = (() => {
         } catch (_) {}
         if (!recipientPqPublicKey && selfWrap) {
             if (!pqAvailable()) throw pqNotReadyError();
-            recipientPqPublicKey = getIdentityPqKeyPair(senderPrivateKey).publicKey;
+            recipientPqPublicKey = getIdentityPqKeyPair().publicKey;
         }
-        if (recipientPqPublicKey) {
-            if (!pqAvailable()) throw pqNotReadyError();
-            return envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose);
+        if (!recipientPqPublicKey) {
+            var required = new Error('Recipient has no ML-KEM identity key; refusing a classical-only envelope');
+            required.code = 'PQ_REQUIRED';
+            throw required;
         }
-        // Legacy recipient: the only account shape that legitimately reaches the
-        // v1 path below. Such conversations are marked in the UI by pqPeerState().
-        const shared = x25519SharedSecret(senderPrivateKey, recipientPublicKey);
-        const key = hkdf(shared, shared, 'e2e-envelope-v1', 32);
-        _secureZero(shared);
-        const pt = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : new Uint8Array(plaintext);
-        const enc = _aeadEncryptRaw(pt, key, null, null);
-        _secureZero(key);
-        return { ciphertext: arrayBufferToBase64(enc.ciphertext), nonce: arrayBufferToBase64(enc.nonce) };
+        if (!pqAvailable()) throw pqNotReadyError();
+        return envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose, binding);
     }
 
-    function envelopeDecrypt(ciphertextB64, recipientPrivateKey, senderPublicKey, nonceB64, recipientPqSecretKey) {
-        // v2 detection is in the bytes, not in a header a proxy could strip:
-        // the packed ciphertext starts with the PQ magic. Everything else is
-        // the v1 path below, so recorded v1 envelopes keep decrypting.
+    function envelopeDecrypt(ciphertextB64, recipientPrivateKey, senderPublicKey, nonceB64, recipientPqSecretKey, binding) {
         var packed = new Uint8Array(base64ToArrayBuffer(ciphertextB64));
-        if (isPqEnvelopeV3(packed)) {
-            if (!recipientPqSecretKey) {
-                recipientPqSecretKey = getIdentityPqSecretKey(recipientPrivateKey);
-            }
-            return envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey);
+        if (!isPqEnvelopeV3(packed)) {
+            throw new Error('Unsupported envelope format: hybrid v3 required');
         }
-        if (isPqEnvelope(packed)) {
-            // The recipient PQ secret is derived from the same identity private
-            // key the caller already passes, so no decrypt call site needs to
-            // know the envelope was hybrid (getIdentityPqSecretKey throws when
-            // the vendored library is not loaded; callers already handle that).
-            if (!recipientPqSecretKey) {
-                recipientPqSecretKey = getIdentityPqSecretKey(recipientPrivateKey);
-            }
-            return envelopeDecryptV2(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey);
+        if (!recipientPqSecretKey) {
+            recipientPqSecretKey = getIdentityPqSecretKey();
         }
-        const ct = new Uint8Array(base64ToArrayBuffer(ciphertextB64));
-        const n = new Uint8Array(base64ToArrayBuffer(nonceB64));
-        const shared = x25519SharedSecret(recipientPrivateKey, senderPublicKey);
-        const key = hkdf(shared, shared, 'e2e-envelope-v1', 32);
-        _secureZero(shared);
-        const pt = _aeadDecryptRaw(ct, key, null, n);
-        _secureZero(key);
-        return pt;
+        return envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey, binding);
     }
 
     // ================= Post-quantum hybrid layer (FIPS 203 ML-KEM-768) =================
@@ -308,17 +269,18 @@ var E2ECrypto = (() => {
     // page CSP applies and no third-party origin ever sees a key operation. The
     // import is kicked off at load time and re-tried on use.
     var PQ_IDENTITY_LABEL = 'e2e:pq-identity-seed:v1';
-    // v2 is decode-only in production (envelopeEncrypt writes v3), but the
-    // encoder is kept intact and exported for the backward-compatibility test:
-    // every key wrapped before the v3 rollout is a v2 envelope and must keep
-    // opening. Removing this is what would silently break recorded history.
+    // Envelope v2 is refused by envelopeDecrypt; only hybrid v3 is accepted.
+    // The v2 magic and encoder remain only so the regression suite can build a
+    // real v2 envelope and prove that it is rejected.
     var PQ_ENVELOPE_MAGIC = new Uint8Array([0x45, 0x32, 0x45, 0x50, 0x51, 0x76, 0x32, 0x7c]); // "E2EPQv2|"
     // v3 (audit A4) adds a purpose label *inside* the header, so the key that
     // wraps a server key cannot open the same bytes replayed as, say, a file key
     // or a DM key. Embedding the label means no decrypt call site has to know
-    // what it is opening: the envelope tells it. v2 envelopes keep decoding.
+    // what it is opening: the envelope tells it. Only v3 is accepted; v2
+    // envelopes are refused.
     var PQ_ENVELOPE_MAGIC_V3 = new Uint8Array([0x45, 0x32, 0x45, 0x50, 0x51, 0x76, 0x33, 0x7c]); // "E2EPQv3|"
     var PQ_ENVELOPE_PURPOSE_BYTES = 16;
+    var PQ_ENVELOPE_BINDING_BYTES = 32;
 
     function hasMagic(packed, magic) {
         if (!packed || packed.length < magic.length) return false;
@@ -375,34 +337,57 @@ var E2ECrypto = (() => {
     }
     try { pqReady().catch(function () {}); } catch (_) {}
 
-    // Deterministic ML-KEM identity keypair. The 64-byte seed is regenerated
-    // from the account's X25519 identity private key on every device, so all
-    // devices of one account derive the same PQ identity (nothing new to sync)
-    // and senders only need the public half published by /api/identity/{id}.
-    function pqIdentitySeed(identityPrivateKey) {
-        var priv = new Uint8Array(identityPrivateKey);
-        return hkdf(priv, priv, PQ_IDENTITY_LABEL, 64);
-    }
-    function getIdentityPqKeyPair(identityPrivateKey) {
+    // ML-KEM identity keypair. Generated once with independent randomness at
+    // registration and carried in the password-encrypted key blob to the
+    // account's other devices. It must NOT be derived from the X25519 private
+    // key: a quantum computer that recovers X25519 would then recover the PQ
+    // secret too and open every recorded hybrid envelope.
+    function generatePqIdentityKeyPair() {
         if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
-        var priv = new Uint8Array(identityPrivateKey);
-        var cacheKey = arrayBufferToBase64(priv);
-        if (_pqIdentityCacheKey === cacheKey && _pqIdentityCache) return _pqIdentityCache;
-        var seed = pqIdentitySeed(priv);
-        var kp = window.NoblePQ.ml_kem768.keygen(seed);
-        _secureZero(seed);
-        _pqIdentityCacheKey = cacheKey;
-        _pqIdentityCache = {
+        var kp = window.NoblePQ.ml_kem768.keygen();
+        return {
             publicKey: new Uint8Array(kp.publicKey),
             secretKey: new Uint8Array(kp.secretKey)
         };
+    }
+    function pqIdentityStorageKeys(accountId) {
+        var suffix = identityStorageSuffix(accountId);
+        if (!suffix) return null;
+        return {
+            priv: 'e2e_identity_pq_private_' + suffix,
+            pub: 'e2e_identity_pq_public_' + suffix
+        };
+    }
+    function saveIdentityPqKeyPair(kp, accountId) {
+        var keys = pqIdentityStorageKeys(accountId);
+        if (!keys) throw new Error('Cannot save PQ identity key without account id');
+        if (!kp || !kp.publicKey || !kp.secretKey) throw new Error('Invalid PQ identity keypair');
+        localStorage.setItem(keys.priv, arrayBufferToBase64(kp.secretKey));
+        localStorage.setItem(keys.pub, arrayBufferToBase64(kp.publicKey));
+        _pqIdentityCacheKey = null;
+        _pqIdentityCache = null;
+    }
+    function getIdentityPqKeyPair(accountId) {
+        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
+        var keys = pqIdentityStorageKeys(accountId);
+        if (!keys) throw new Error('No account selected for PQ identity key');
+        var pubB64 = localStorage.getItem(keys.pub);
+        var privB64 = localStorage.getItem(keys.priv);
+        if (!pubB64 || !privB64) throw new Error('PQ identity key is not available on this device');
+        var cacheKey = pubB64;
+        if (_pqIdentityCacheKey === cacheKey && _pqIdentityCache) return _pqIdentityCache;
+        _pqIdentityCacheKey = cacheKey;
+        _pqIdentityCache = {
+            publicKey: new Uint8Array(base64ToArrayBuffer(pubB64)),
+            secretKey: new Uint8Array(base64ToArrayBuffer(privB64))
+        };
         return _pqIdentityCache;
     }
-    function getIdentityPqPublicKeyB64(identityPrivateKey) {
-        return arrayBufferToBase64(getIdentityPqKeyPair(identityPrivateKey).publicKey);
+    function getIdentityPqPublicKeyB64(accountId) {
+        return arrayBufferToBase64(getIdentityPqKeyPair(accountId).publicKey);
     }
-    function getIdentityPqSecretKey(identityPrivateKey) {
-        return getIdentityPqKeyPair(identityPrivateKey).secretKey;
+    function getIdentityPqSecretKey(accountId) {
+        return getIdentityPqKeyPair(accountId).secretKey;
     }
 
     function isPqEnvelope(packed) {
@@ -411,7 +396,7 @@ var E2ECrypto = (() => {
     }
 
     function isPqEnvelopeV3(packed) {
-        if (!packed || packed.length < PQ_ENVELOPE_MAGIC_V3.length + PQ_ENVELOPE_PURPOSE_BYTES + PQ_MLKEM768_CT_BYTES + 24 + 16) return false;
+        if (!packed || packed.length < PQ_ENVELOPE_MAGIC_V3.length + PQ_ENVELOPE_PURPOSE_BYTES + PQ_ENVELOPE_BINDING_BYTES + PQ_MLKEM768_CT_BYTES + 24 + 16) return false;
         return hasMagic(packed, PQ_ENVELOPE_MAGIC_V3);
     }
 
@@ -432,13 +417,39 @@ var E2ECrypto = (() => {
         return key;
     }
 
-    function _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPub, purpose) {
+    function _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPub, purpose, bindingHash) {
         var ikm = concatBuffers(dh, ss, kemCt, senderPub, recipientPub);
-        var label = 'e2e-envelope-v3|' + purpose;
+        var bhex = '';
+        for (var i = 0; i < bindingHash.length; i++) bhex += ('0' + bindingHash[i].toString(16)).slice(-2);
+        var label = 'e2e-envelope-v3|' + purpose + '|' + bhex;
         var salt = new TextEncoder().encode(label);
         var key = hkdf(ikm, salt, label, 32);
         _secureZero(ikm);
         return key;
+    }
+
+    // Optional context binding (e.g. server id + key version). It is hashed
+    // into a 32-byte header and mixed into the KDF, so an envelope cannot be
+    // replayed under a different server or key version.
+    function _envelopeBindingHash(binding) {
+        var out = new Uint8Array(PQ_ENVELOPE_BINDING_BYTES);
+        if (binding) {
+            var digest = sodium.crypto_hash_sha256(new TextEncoder().encode(String(binding)));
+            out.set(digest.subarray(0, PQ_ENVELOPE_BINDING_BYTES), 0);
+        }
+        return out;
+    }
+    function serverKeyBinding(serverId, version) {
+        if (!serverId || !Number.isInteger(version) || version < 1) {
+            throw new Error('serverKeyBinding requires a server id and positive key version');
+        }
+        return 'server-key|' + serverId + '|' + version;
+    }
+    function dmKeyBinding(dmChannelId, version) {
+        if (!dmChannelId || !Number.isInteger(version) || version < 1) {
+            throw new Error('dmKeyBinding requires a DM channel id and positive key version');
+        }
+        return 'dm-key|' + dmChannelId + '|' + version;
     }
 
     function _purposeHeaderBytes(purpose) {
@@ -448,8 +459,8 @@ var E2ECrypto = (() => {
         return out;
     }
 
-    // v2 wire format (all inside the existing ciphertext field, so no schema
-    // changes anywhere and old storage shapes keep working):
+    // v2 wire format. This encoder is test-only: it builds v2 envelopes so the
+    // regression suite can prove envelopeDecrypt refuses them.
     //   magic(8) || ML-KEM-768 ciphertext(1088) || nonce(24) || AEAD ciphertext
     function envelopeEncryptV2(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey) {
         if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
@@ -479,23 +490,24 @@ var E2ECrypto = (() => {
     // The purpose is inside the authenticated key derivation, not merely parsed:
     // an envelope replayed into another field derives a different key and fails
     // the AEAD tag.
-    function envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose) {
+    function envelopeEncryptV3(plaintext, recipientPublicKey, senderPrivateKey, recipientPqPublicKey, purpose, binding) {
         if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
         var normalized = normalizeEnvelopePurpose(purpose);
+        var bindingHash = _envelopeBindingHash(binding);
         var senderPub = x25519DerivePublicKey(senderPrivateKey);
         var dh = x25519SharedSecret(senderPrivateKey, recipientPublicKey);
         var enc = window.NoblePQ.ml_kem768.encapsulate(recipientPqPublicKey);
         var kemCt = new Uint8Array(enc.cipherText);
         var ss = new Uint8Array(enc.sharedSecret);
         if (kemCt.length !== PQ_MLKEM768_CT_BYTES) throw new Error('Unexpected ML-KEM ciphertext size');
-        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPublicKey, normalized);
+        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPub, recipientPublicKey, normalized, bindingHash);
         _secureZero(dh);
         _secureZero(ss);
         var pt = typeof plaintext === 'string' ? new TextEncoder().encode(plaintext) : new Uint8Array(plaintext);
         var nonce = randomBytes(24);
         var aead = _aeadEncryptRaw(pt, key, null, nonce);
         _secureZero(key);
-        var packed = concatBuffers(PQ_ENVELOPE_MAGIC_V3, _purposeHeaderBytes(normalized), kemCt, nonce, aead.ciphertext);
+        var packed = concatBuffers(PQ_ENVELOPE_MAGIC_V3, _purposeHeaderBytes(normalized), bindingHash, kemCt, nonce, aead.ciphertext);
         return {
             ciphertext: arrayBufferToBase64(packed),
             nonce: arrayBufferToBase64(nonce),
@@ -504,12 +516,20 @@ var E2ECrypto = (() => {
         };
     }
 
-    function envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey) {
+    function envelopeDecryptV3(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey, binding) {
         if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
         var off = PQ_ENVELOPE_MAGIC_V3.length;
         var purposeBytes = packed.slice(off, off + PQ_ENVELOPE_PURPOSE_BYTES);
         off += PQ_ENVELOPE_PURPOSE_BYTES;
         var purpose = new TextDecoder().decode(purposeBytes).replace(/\u0000+$/, '');
+        var bindingHash = packed.slice(off, off + PQ_ENVELOPE_BINDING_BYTES);
+        off += PQ_ENVELOPE_BINDING_BYTES;
+        var expectedBinding = _envelopeBindingHash(binding);
+        var bindingOk = true;
+        for (var bi = 0; bi < PQ_ENVELOPE_BINDING_BYTES; bi++) {
+            if (bindingHash[bi] !== expectedBinding[bi]) { bindingOk = false; break; }
+        }
+        if (!bindingOk) throw new Error('Envelope binding mismatch');
         var kemCt = packed.slice(off, off + PQ_MLKEM768_CT_BYTES);
         off += PQ_MLKEM768_CT_BYTES;
         var nonce = packed.slice(off, off + 24);
@@ -518,26 +538,7 @@ var E2ECrypto = (() => {
         var dh = x25519SharedSecret(recipientPrivateKey, senderPublicKey);
         var ss = new Uint8Array(window.NoblePQ.ml_kem768.decapsulate(kemCt, recipientPqSecretKey));
         var recipientPub = x25519DerivePublicKey(recipientPrivateKey);
-        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPublicKey, recipientPub, purpose);
-        _secureZero(dh);
-        _secureZero(ss);
-        var pt = _aeadDecryptRaw(ct, key, null, nonce);
-        _secureZero(key);
-        return pt;
-    }
-
-    function envelopeDecryptV2(packed, recipientPrivateKey, senderPublicKey, recipientPqSecretKey) {
-        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
-        var off = PQ_ENVELOPE_MAGIC.length;
-        var kemCt = packed.slice(off, off + PQ_MLKEM768_CT_BYTES);
-        off += PQ_MLKEM768_CT_BYTES;
-        var nonce = packed.slice(off, off + 24);
-        off += 24;
-        var ct = packed.slice(off);
-        var dh = x25519SharedSecret(recipientPrivateKey, senderPublicKey);
-        var ss = new Uint8Array(window.NoblePQ.ml_kem768.decapsulate(kemCt, recipientPqSecretKey));
-        var recipientPub = x25519DerivePublicKey(recipientPrivateKey);
-        var key = _pqEnvelopeKey(dh, ss, kemCt, senderPublicKey, recipientPub);
+        var key = _pqEnvelopeKeyV3(dh, ss, kemCt, senderPublicKey, recipientPub, purpose, bindingHash);
         _secureZero(dh);
         _secureZero(ss);
         var pt = _aeadDecryptRaw(ct, key, null, nonce);
@@ -546,15 +547,15 @@ var E2ECrypto = (() => {
     }
 
     // Defensive wrappers for call sites. These never throw: a peer with no
-    // published PQ key is reported as such (and gets v1, the only envelope it
-    // can open), while a *present* key is returned even before the library
+    // published PQ key is reported as such (there is no classical-only
+    // fallback), while a *present* key is returned even before the library
     // loads, so envelopeEncrypt can refuse the downgrade instead of guessing.
     var PQ_MLKEM768_PUB_BYTES = 1184;
     function pqPublicKeyFromB64(b64) {
         // Deliberately not gated on pqAvailable(): whether a recipient is
         // PQ-capable is a property of their account, not of this tab's load
-        // progress. Gating it here is what made a still-loading library look
-        // exactly like a legacy peer and let envelopeEncrypt fall back to v1.
+        // progress. Gating it here would make a still-loading library look
+        // exactly like a peer with no PQ key.
         if (!b64) return null;
         try {
             var bytes = new Uint8Array(base64ToArrayBuffer(b64));
@@ -562,9 +563,8 @@ var E2ECrypto = (() => {
         } catch (_) { return null; }
     }
 
-    // Thrown instead of writing a v1 envelope for a recipient that has a PQ key.
-    // Callers surface it as "try again" rather than sending something recorded
-    // traffic could decrypt later.
+    // Thrown when the PQ layer is not ready. Callers surface it as "try again"
+    // rather than sending a classical-only envelope.
     function pqNotReadyError() {
         var err = new Error('Post-quantum layer not ready — refusing to send a classical-only envelope');
         err.code = 'PQ_NOT_READY';
@@ -572,62 +572,49 @@ var E2ECrypto = (() => {
     }
 
     // How a peer's published key reads from here: 'hybrid' when the account has
-    // an ML-KEM-768 key, 'legacy' when it has none (v1 envelopes are the only
-    // option, and everything recorded to it stays quantum-decryptable).
+    // an ML-KEM-768 key, 'legacy' when it has none. envelopeEncrypt refuses to
+    // create an envelope for a peer without a PQ key.
     function pqPeerState(pqPublicKeyB64) {
         return pqPublicKeyFromB64(pqPublicKeyB64) ? 'hybrid' : 'legacy';
     }
-    function identityPqPublicKeyOrNull(identityKeyPair) {
-        if (!identityKeyPair || !identityKeyPair.privateKey || !pqAvailable()) return null;
-        try { return getIdentityPqPublicKeyB64(identityKeyPair.privateKey); } catch (_) { return null; }
+    function identityPqPublicKeyOrNull() {
+        if (!pqAvailable()) return null;
+        try { return getIdentityPqPublicKeyB64(); } catch (_) { return null; }
     }
-    function identityPqSecretKeyOrNull(identityKeyPair) {
-        if (!identityKeyPair || !identityKeyPair.privateKey || !pqAvailable()) return null;
-        try { return getIdentityPqSecretKey(identityKeyPair.privateKey); } catch (_) { return null; }
+    function identityPqSecretKeyOrNull() {
+        if (!pqAvailable()) return null;
+        try { return getIdentityPqSecretKey(); } catch (_) { return null; }
     }
 
     // ---- Offline notification escrow (server → identity key) ----
-    // v1: epk_b64:nonce_b64:ciphertext_b64          key = SHA-256(dh)
     // v2: v2:epk_b64:kem_ct_b64:nonce_b64:ct_b64    key = SHA-256(label || dh
     //      || ss || kem_ct || epk || recipient_pub) — hybrid X25519 + ML-KEM.
-    // The v2 expression is byte-for-byte the one Rust computes in
-    // db.rs::encrypt_notification_payload; a mixed-and-matched KEM ciphertext
-    // fails the AEAD tag.
+    // Only v2 is accepted. The expression is byte-for-byte the one Rust
+    // computes in db.rs::encrypt_notification_payload; a mixed-and-matched KEM
+    // ciphertext fails the AEAD tag.
     function decryptEscrowPayload(encryptedPayload, identityKeyPair, identityPqSecretKey) {
         if (!encryptedPayload || typeof encryptedPayload !== 'string') return null;
         if (!identityKeyPair || !identityKeyPair.privateKey || !identityKeyPair.publicKey) return null;
         var parts = encryptedPayload.split(':');
         try {
-            if (parts[0] === 'v2') {
-                if (parts.length < 5 || !identityPqSecretKey || !pqAvailable()) return null;
-                var epk = new Uint8Array(base64ToArrayBuffer(parts[1]));
-                var kemCt = new Uint8Array(base64ToArrayBuffer(parts[2]));
-                var nonceB64 = parts[3];
-                var ctB64 = parts.slice(4).join(':');
-                var dh = x25519SharedSecret(identityKeyPair.privateKey, epk);
-                var ss = new Uint8Array(window.NoblePQ.ml_kem768.decapsulate(kemCt, identityPqSecretKey));
-                var ikm = concatBuffers(
-                    new TextEncoder().encode('e2e-escrow-v2|'), dh, ss, kemCt, epk,
-                    new Uint8Array(identityKeyPair.publicKey)
-                );
-                var key = sha256(ikm);
-                _secureZero(dh);
-                _secureZero(ss);
-                _secureZero(ikm);
-                var raw = aeadDecrypt(ctB64, key, nonceB64);
-                _secureZero(key);
-                return raw ? new TextDecoder().decode(raw) : null;
-            }
-            if (parts.length < 3) return null;
-            var epk1 = new Uint8Array(base64ToArrayBuffer(parts[0]));
-            var nonce1 = parts[1];
-            var ct1 = parts.slice(2).join(':');
-            var shared = x25519SharedSecret(identityKeyPair.privateKey, epk1);
-            var key1 = sha256(shared);
-            _secureZero(shared);
-            var raw1 = aeadDecrypt(ct1, key1, nonce1);
-            _secureZero(key1);
-            return raw1 ? new TextDecoder().decode(raw1) : null;
+            if (parts[0] !== 'v2' || parts.length < 5 || !identityPqSecretKey || !pqAvailable()) return null;
+            var epk = new Uint8Array(base64ToArrayBuffer(parts[1]));
+            var kemCt = new Uint8Array(base64ToArrayBuffer(parts[2]));
+            var nonceB64 = parts[3];
+            var ctB64 = parts.slice(4).join(':');
+            var dh = x25519SharedSecret(identityKeyPair.privateKey, epk);
+            var ss = new Uint8Array(window.NoblePQ.ml_kem768.decapsulate(kemCt, identityPqSecretKey));
+            var ikm = concatBuffers(
+                new TextEncoder().encode('e2e-escrow-v2|'), dh, ss, kemCt, epk,
+                new Uint8Array(identityKeyPair.publicKey)
+            );
+            var key = sha256(ikm);
+            _secureZero(dh);
+            _secureZero(ss);
+            _secureZero(ikm);
+            var raw = aeadDecrypt(ctB64, key, nonceB64);
+            _secureZero(key);
+            return raw ? new TextDecoder().decode(raw) : null;
         } catch (e) {
             return null;
         }
@@ -920,6 +907,17 @@ var E2ECrypto = (() => {
         return arrayBufferToBase64(sig);
     }
 
+    function signPqKeyPossessionPq(hashKeyBytes, password, userId, pqPublicKeyB64) {
+        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
+        var kp = deriveLoginPqKeypair(hashKeyBytes, password);
+        var sig = window.NoblePQ.ml_dsa65.sign(
+            new TextEncoder().encode(pqKeyPossessionMessage(userId, pqPublicKeyB64)),
+            kp.secretKey
+        );
+        _secureZero(kp.secretKey);
+        return arrayBufferToBase64(sig);
+    }
+
     function signLoginChallengePq(hashKeyBytes, password, username, nonce) {
         if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
         var kp = deriveLoginPqKeypair(hashKeyBytes, password);
@@ -992,6 +990,80 @@ var E2ECrypto = (() => {
         // Nothing to prove: the body is just the username, and the server
         // refuses it. The raw password never leaves the client.
         return body;
+    }
+
+    // ---- Signed identity bundle ----
+    // Both identity halves (X25519 and ML-KEM-768) are signed by the account's
+    // hybrid login key over a message bound to the username. Peers verify this
+    // before trusting either key, so a server or MITM cannot mix one account's
+    // X25519 key with another account's PQ key, or inject unsigned keys.
+    function identityBundleMessage(username, x25519B64, pqB64) {
+        return 'e2e-identity-v1|' + String(username || '') + '|' + String(x25519B64 || '') + '|' + String(pqB64 || '');
+    }
+    function signIdentityBundle(hashKeyBytes, password, username, x25519B64, pqB64) {
+        if (!pqAvailable()) throw new Error('Post-quantum library not loaded yet');
+        var message = identityBundleMessage(username, x25519B64, pqB64);
+        var msgBytes = new TextEncoder().encode(message);
+        var edKp = deriveLoginKeypair(hashKeyBytes, password);
+        var edSig = sodium.crypto_sign_detached(msgBytes, edKp.privateKey);
+        _secureZero(edKp.privateKey);
+        var pqKp = deriveLoginPqKeypair(hashKeyBytes, password);
+        var pqSig = window.NoblePQ.ml_dsa65.sign(msgBytes, pqKp.secretKey);
+        _secureZero(pqKp.secretKey);
+        return JSON.stringify({
+            v: 1,
+            ed25519: arrayBufferToBase64(edSig),
+            ml_dsa_65: arrayBufferToBase64(pqSig)
+        });
+    }
+    async function verifyIdentityBundle(data) {
+        try {
+            if (!data || !data.identity_public_key || !data.identity_pq_public_key) return false;
+            if (!data.identity_signature || !data.login_public_key || !data.username) return false;
+            var xBytes = new Uint8Array(base64ToArrayBuffer(data.identity_public_key));
+            var pqBytes = new Uint8Array(base64ToArrayBuffer(data.identity_pq_public_key));
+            if (xBytes.length !== 32 || pqBytes.length !== PQ_MLKEM768_PUB_BYTES) return false;
+            var login = typeof data.login_public_key === 'string' ? JSON.parse(data.login_public_key) : data.login_public_key;
+            if (!login || !login.ed25519 || !login.ml_dsa_65) return false;
+            var sig = typeof data.identity_signature === 'string' ? JSON.parse(data.identity_signature) : data.identity_signature;
+            if (!sig || !sig.ed25519 || !sig.ml_dsa_65) return false;
+            await pqReady();
+            var msgBytes = new TextEncoder().encode(identityBundleMessage(
+                data.username, data.identity_public_key, data.identity_pq_public_key
+            ));
+            var edOk = false;
+            try {
+                edOk = sodium.crypto_sign_verify_detached(
+                    new Uint8Array(base64ToArrayBuffer(sig.ed25519)),
+                    msgBytes,
+                    new Uint8Array(base64ToArrayBuffer(login.ed25519))
+                );
+            } catch (_) { edOk = false; }
+            if (!edOk) return false;
+            var pqOk = false;
+            try {
+                pqOk = window.NoblePQ.ml_dsa65.verify(
+                    new Uint8Array(base64ToArrayBuffer(sig.ml_dsa_65)),
+                    msgBytes,
+                    new Uint8Array(base64ToArrayBuffer(login.ml_dsa_65))
+                );
+            } catch (_) { pqOk = false; }
+            return !!pqOk;
+        } catch (_) { return false; }
+    }
+    function computeIdentityFingerprint(x25519B64, pqB64) {
+        var x = new Uint8Array(base64ToArrayBuffer(x25519B64));
+        var pq = new Uint8Array(base64ToArrayBuffer(pqB64));
+        var out = new Uint8Array(19 + x.length + pq.length);
+        out.set(new TextEncoder().encode('e2e-identity-fp-v1|'), 0);
+        out.set(x, 19);
+        out.set(pq, 19 + x.length);
+        var hash = sodium.crypto_hash_sha256(out);
+        var hex = '';
+        for (var i = 0; i < 32; i++) {
+            hex += ('0' + hash[i].toString(16)).slice(-2);
+        }
+        return hex.match(/.{1,4}/g).join('-');
     }
 
     // ---- E2E search blind-index tokens ----
@@ -1097,35 +1169,102 @@ var E2ECrypto = (() => {
         return padded.slice(2, 2 + origLen);
     }
 
-    // ---- Simplified Channel Encryption (with message padding) ----
-    function encryptMessage(plaintext, channelKey) {
-        var padded = padPlaintext(plaintext);
-        return aeadEncrypt(padded, channelKey);
+    // AAD for chat message ciphertexts: binds the conversation, the claimed
+    // sender and the conversation type. Replaying a ciphertext in another
+    // channel/DM, or relabelling its sender, fails the AEAD tag.
+    function messageAad(kind, conversationId, senderId) {
+        if (!kind || !conversationId || !senderId) {
+            throw new Error('message AAD requires a kind, a conversation id and a sender id');
+        }
+        return new TextEncoder().encode('E2Emsgv1|' + kind + '|' + conversationId + '|' + senderId);
     }
-    function decryptMessage(ciphertextB64, nonceB64, channelKey) {
-        var raw = aeadDecrypt(ciphertextB64, channelKey, nonceB64);
+
+    // ---- Simplified Channel Encryption (with message padding) ----
+    function encryptMessage(plaintext, channelKey, aad) {
+        var padded = padPlaintext(plaintext);
+        return aeadEncrypt(padded, channelKey, aad || null);
+    }
+    function decryptMessage(ciphertextB64, nonceB64, channelKey, aad) {
+        var raw = aeadDecrypt(ciphertextB64, channelKey, nonceB64, aad || null);
         if (!raw) return null;
         var unpadded = unpadPlaintext(new Uint8Array(raw));
         return new TextDecoder().decode(unpadded);
     }
 
-    // ---- Simplified DM Encryption (ECDH + HKDF per-channel, with message padding) ----
-    function getDmKey(dmChannelId, myPrivateKey, otherPublicKey) {
-        const shared = x25519SharedSecret(myPrivateKey, otherPublicKey);
-        const key = hkdf(shared, shared, 'dm-channel:' + dmChannelId, 32);
-        _secureZero(shared);
-        return key;
+    // ---- DM Encryption (stored random per-conversation key, hybrid-wrapped) ----
+    // The DM key is a random 32-byte key created once by the conversation's
+    // creator and uploaded wrapped in hybrid envelopes to both members (see
+    // /api/dm/:id/keys). Each device stores its own copy here. The extra
+    // arguments in getDmKey/encryptDm/decryptDm are kept for call-site
+    // compatibility but the key is read from storage, not derived from X25519.
+    function getDmKey(dmChannelId) {
+        const raw = localStorage.getItem('e2e_dm_' + dmChannelId);
+        if (!raw) return null;
+        return new Uint8Array(base64ToArrayBuffer(raw));
     }
-    function encryptDm(plaintext, dmChannelId, myPrivateKey, otherPublicKey) {
-        const dmKey = getDmKey(dmChannelId, myPrivateKey, otherPublicKey);
+    function getDmKeyVersion(dmChannelId) {
+        const raw = parseInt(localStorage.getItem('e2e_dm_version_' + dmChannelId) || '0', 10);
+        return Number.isFinite(raw) && raw > 0 ? raw : 0;
+    }
+    function saveDmKey(dmChannelId, key, version) {
+        const newB64 = arrayBufferToBase64(key);
+        const oldKey = localStorage.getItem('e2e_dm_' + dmChannelId);
+        const oldVer = getDmKeyVersion(dmChannelId);
+        let v = version;
+        if (v === undefined || v === null) v = oldVer + 1;
+        if (!Number.isInteger(v) || v < 1) throw new Error('Invalid DM key version');
+        if (oldKey) {
+            // Rollback protection: never let an older version replace the key
+            // we already hold, and never accept two different keys at the same
+            // version.
+            if (oldVer && v < oldVer) return false;
+            if (oldVer && v === oldVer) {
+                if (oldKey === newB64) return true;
+                throw new Error('DM key version conflict');
+            }
+            const history = JSON.parse(localStorage.getItem('e2e_dm_history_' + dmChannelId) || '[]');
+            const historyVersions = JSON.parse(localStorage.getItem('e2e_dm_history_versions_' + dmChannelId) || '[]');
+            history.push(oldKey);
+            historyVersions.push(oldVer);
+            localStorage.setItem('e2e_dm_history_' + dmChannelId, JSON.stringify(history));
+            localStorage.setItem('e2e_dm_history_versions_' + dmChannelId, JSON.stringify(historyVersions));
+        }
+        localStorage.setItem('e2e_dm_' + dmChannelId, newB64);
+        localStorage.setItem('e2e_dm_version_' + dmChannelId, String(v));
+        return true;
+    }
+    function getAllDmKeys(dmChannelId) {
+        const keys = [];
+        const current = getDmKey(dmChannelId);
+        if (current) keys.push(current);
+        const history = JSON.parse(localStorage.getItem('e2e_dm_history_' + dmChannelId) || '[]');
+        for (let i = 0; i < history.length; i++) keys.push(new Uint8Array(base64ToArrayBuffer(history[i])));
+        return keys;
+    }
+    function getAllDmKeyVersions(dmChannelId) {
+        const versions = [getDmKeyVersion(dmChannelId)];
+        const historyVersions = JSON.parse(localStorage.getItem('e2e_dm_history_versions_' + dmChannelId) || '[]');
+        for (let i = 0; i < historyVersions.length; i++) versions.push(Number(historyVersions[i]) || 0);
+        return versions;
+    }
+    function removeDmKey(dmChannelId) {
+        localStorage.removeItem('e2e_dm_' + dmChannelId);
+        localStorage.removeItem('e2e_dm_history_' + dmChannelId);
+        localStorage.removeItem('e2e_dm_version_' + dmChannelId);
+        localStorage.removeItem('e2e_dm_history_versions_' + dmChannelId);
+    }
+    function encryptDm(plaintext, dmChannelId, _myPrivateKey, _otherPublicKey, aad) {
+        const dmKey = getDmKey(dmChannelId);
+        if (!dmKey) throw new Error('DM key is not available');
         var padded = padPlaintext(plaintext);
-        var result = aeadEncrypt(padded, dmKey);
+        var result = aeadEncrypt(padded, dmKey, aad || null);
         _secureZero(dmKey);
         return result;
     }
-    function decryptDm(ciphertextB64, nonceB64, dmChannelId, myPrivateKey, otherPublicKey) {
-        const dmKey = getDmKey(dmChannelId, myPrivateKey, otherPublicKey);
-        var raw = aeadDecrypt(ciphertextB64, dmKey, nonceB64);
+    function decryptDm(ciphertextB64, nonceB64, dmChannelId, _myPrivateKey, _otherPublicKey, messageNonce, aad) {
+        const dmKey = getDmKey(dmChannelId);
+        if (!dmKey) return null;
+        var raw = aeadDecrypt(ciphertextB64, dmKey, nonceB64, aad || null);
         _secureZero(dmKey);
         if (!raw) return null;
         var unpadded = unpadPlaintext(new Uint8Array(raw));
@@ -1232,14 +1371,36 @@ var E2ECrypto = (() => {
         if (!key) return null;
         return new Uint8Array(base64ToArrayBuffer(key));
     }
-    function saveServerKey(serverId, key) {
+    function getServerKeyVersion(serverId) {
+        const raw = parseInt(localStorage.getItem('e2e_server_version_' + serverId) || '0', 10);
+        return Number.isFinite(raw) && raw > 0 ? raw : 0;
+    }
+    function saveServerKey(serverId, key, version) {
+        const newB64 = arrayBufferToBase64(key);
         const oldKey = localStorage.getItem('e2e_server_' + serverId);
+        const oldVer = getServerKeyVersion(serverId);
+        let v = version;
+        if (v === undefined || v === null) v = oldVer + 1;
+        if (!Number.isInteger(v) || v < 1) throw new Error('Invalid server key version');
         if (oldKey) {
+            // Rollback protection: never let an older version replace the key
+            // we already hold, and never accept two different keys at the same
+            // version.
+            if (oldVer && v < oldVer) return false;
+            if (oldVer && v === oldVer) {
+                if (oldKey === newB64) return true;
+                throw new Error('Server key version conflict');
+            }
             const history = JSON.parse(localStorage.getItem('e2e_server_history_' + serverId) || '[]');
+            const historyVersions = JSON.parse(localStorage.getItem('e2e_server_history_versions_' + serverId) || '[]');
             history.push(oldKey);
+            historyVersions.push(oldVer);
             localStorage.setItem('e2e_server_history_' + serverId, JSON.stringify(history));
+            localStorage.setItem('e2e_server_history_versions_' + serverId, JSON.stringify(historyVersions));
         }
-        localStorage.setItem('e2e_server_' + serverId, arrayBufferToBase64(key));
+        localStorage.setItem('e2e_server_' + serverId, newB64);
+        localStorage.setItem('e2e_server_version_' + serverId, String(v));
+        return true;
     }
     function getAllServerKeys(serverId) {
         const keys = [];
@@ -1249,9 +1410,17 @@ var E2ECrypto = (() => {
         for (let i = 0; i < history.length; i++) keys.push(new Uint8Array(base64ToArrayBuffer(history[i])));
         return keys;
     }
+    function getAllServerKeyVersions(serverId) {
+        const versions = [getServerKeyVersion(serverId)];
+        const historyVersions = JSON.parse(localStorage.getItem('e2e_server_history_versions_' + serverId) || '[]');
+        for (let i = 0; i < historyVersions.length; i++) versions.push(Number(historyVersions[i]) || 0);
+        return versions;
+    }
     function removeServerKey(serverId) {
         localStorage.removeItem('e2e_server_' + serverId);
         localStorage.removeItem('e2e_server_history_' + serverId);
+        localStorage.removeItem('e2e_server_version_' + serverId);
+        localStorage.removeItem('e2e_server_history_versions_' + serverId);
     }
     function decryptWithAnyServerKey(ciphertextB64, nonceB64, serverId) {
         const keys = getAllServerKeys(serverId);
@@ -1352,7 +1521,10 @@ var E2ECrypto = (() => {
     // (they are no longer local state at all), and empty values are no longer
     // written into the bundle. The format follows the app instead of reserving
     // slots for keys the app does not produce.
-    const BUNDLE_VERSION = 5;
+    // v6: independent ML-KEM identity key (private + public) so the PQ secret
+    // survives multi-device login, pairing and backup restore instead of being
+    // derived from the X25519 key.
+    const BUNDLE_VERSION = 6;
 
     // All encryption/identity key types that must be recoverable. Kept as a
     // single source of truth so every key kind added in the future is simply
@@ -1360,6 +1532,8 @@ var E2ECrypto = (() => {
     const BUNDLE_KEY_TYPES = [
         'e2e_identity_private_',
         'e2e_identity_public_',
+        'e2e_identity_pq_private_',
+        'e2e_identity_pq_public_',
         'e2e_server_',
         'e2e_server_history_',
         'e2e_file_key_',
@@ -1652,21 +1826,31 @@ var E2ECrypto = (() => {
         randomCode: randomCode,
         aeadEncrypt: aeadEncrypt,
         aeadDecrypt: aeadDecrypt,
+        messageAad: messageAad,
         envelopeEncrypt: envelopeEncrypt,
         envelopeDecrypt: envelopeDecrypt,
+        serverKeyBinding: serverKeyBinding,
+        dmKeyBinding: dmKeyBinding,
         // Exposed for the envelope-purpose regression test (pure function).
         normalizeEnvelopePurpose: normalizeEnvelopePurpose,
-        // Legacy encoder, exposed ONLY so the compatibility suite can build a
-        // real v2 envelope and prove recorded history still decrypts through
-        // envelopeDecrypt. Production always calls envelopeEncrypt (v3).
+        // Test-only encoder, exposed ONLY so the regression suite can build a
+        // real v2 envelope and prove envelopeDecrypt refuses it. Production
+        // always calls envelopeEncrypt (v3).
         envelopeEncryptV2: envelopeEncryptV2,
-        // Post-quantum layer (envelope v2 + deterministic PQ identity)
+        // Post-quantum layer (envelope v3 + deterministic PQ identity)
         pqReady: pqReady,
         pqAvailable: pqAvailable,
+        generatePqIdentityKeyPair: generatePqIdentityKeyPair,
+        saveIdentityPqKeyPair: saveIdentityPqKeyPair,
         getIdentityPqKeyPair: getIdentityPqKeyPair,
         pqPublicKeyFromB64: pqPublicKeyFromB64,
         signPqKeyPossession: signPqKeyPossession,
+        signPqKeyPossessionPq: signPqKeyPossessionPq,
         pqKeyPossessionMessage: pqKeyPossessionMessage,
+        identityBundleMessage: identityBundleMessage,
+        signIdentityBundle: signIdentityBundle,
+        verifyIdentityBundle: verifyIdentityBundle,
+        computeIdentityFingerprint: computeIdentityFingerprint,
         pqPeerState: pqPeerState,
         identityPqPublicKeyOrNull: identityPqPublicKeyOrNull,
         identityPqSecretKeyOrNull: identityPqSecretKeyOrNull,
@@ -1725,6 +1909,12 @@ var E2ECrypto = (() => {
         encryptMessage: encryptMessage,
         decryptMessage: decryptMessage,
         getDmKey: getDmKey,
+        getDmKeyVersion: getDmKeyVersion,
+        getAllDmKeys: getAllDmKeys,
+        getAllDmKeyVersions: getAllDmKeyVersions,
+        saveDmKey: saveDmKey,
+        removeDmKey: removeDmKey,
+        dmKeyBinding: dmKeyBinding,
         encryptDm: encryptDm,
         decryptDm: decryptDm,
 
@@ -1734,7 +1924,9 @@ var E2ECrypto = (() => {
 
         // Server key storage
         getServerKey: getServerKey,
+        getServerKeyVersion: getServerKeyVersion,
         getAllServerKeys: getAllServerKeys,
+        getAllServerKeyVersions: getAllServerKeyVersions,
         saveServerKey: saveServerKey,
         removeServerKey: removeServerKey,
         decryptWithAnyServerKey: decryptWithAnyServerKey,

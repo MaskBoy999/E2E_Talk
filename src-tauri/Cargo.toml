@@ -29,9 +29,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 # TOFU certificate pinning (src/cert_probe.rs). rustls must be the SAME 0.23.x
-# reqwest uses, so `use_preconfigured_tls` recognises the config; `ring` is the
-# provider reqwest's rustls-tls feature already enables.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# reqwest uses, so `use_preconfigured_tls` recognises the config. aws-lc-rs is
+# used instead of ring because ring does not implement the hybrid
+# X25519MLKEM768 key exchange.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
 sha2 = "0.10"
 url = "2"
 base64 = "0.22"

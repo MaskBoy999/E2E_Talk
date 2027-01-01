@@ -42,6 +42,14 @@ await page.click('#register-form button[type="submit"]');
             data: { request_id: incoming[0].id },
         });
         expect(acc.ok()).toBeTruthy();
+        // The accepter is the conversation creator and uploads the DM key.
+        const accData = await acc.json();
+        if (accData && accData.dm_channel_id) {
+            await page2.evaluate(async ({ dmId, otherId }: any) => {
+                if (typeof loadDmConversations === 'function') await loadDmConversations();
+                if (typeof ensureDmKey === 'function') await ensureDmKey(dmId, otherId, 5000);
+            }, { dmId: accData.dm_channel_id, otherId: incoming[0].from_user_id });
+        }
     }
 
     async function createDmViaApi(page: any, page2: any, token1: string, user2: string): Promise<{dmChannelId: string, userId2: string}> {
@@ -161,7 +169,7 @@ await page.click('#register-form button[type="submit"]');
                 const data = await res.json();
                 if (!data.identity_public_key) return 'NO_OTHER_PUB_KEY';
                 const otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
-                const encrypted = E2ECrypto.encryptDm(msg, dmChannelId, kp.privateKey, otherPubKey);
+                const encrypted = E2ECrypto.encryptDm(msg, dmChannelId, kp.privateKey, otherPubKey, E2ECrypto.messageAad('dm', dmChannelId, JSON.parse(localStorage.getItem('user') || '{}').id));
                 ws.send(JSON.stringify({
                     type: 'dm_send',
                     dm_channel_id: dmChannelId,
@@ -250,7 +258,7 @@ await page.click('#register-form button[type="submit"]');
             });
             const data = await res.json();
             const otherPubKey = new Uint8Array(E2ECrypto.base64ToArrayBuffer(data.identity_public_key));
-            const encrypted = E2ECrypto.encryptDm(msg, dmChannelId, kp.privateKey, otherPubKey);
+            const encrypted = E2ECrypto.encryptDm(msg, dmChannelId, kp.privateKey, otherPubKey, E2ECrypto.messageAad('dm', dmChannelId, JSON.parse(localStorage.getItem('user') || '{}').id));
             ws.send(JSON.stringify({
                 type: 'dm_send',
                 dm_channel_id: dmChannelId,

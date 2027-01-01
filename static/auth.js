@@ -203,6 +203,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (oldUser && oldUser.id) {
             localStorage.removeItem('e2e_identity_private_' + oldUser.id);
             localStorage.removeItem('e2e_identity_public_' + oldUser.id);
+            localStorage.removeItem('e2e_identity_pq_private_' + oldUser.id);
+            localStorage.removeItem('e2e_identity_pq_public_' + oldUser.id);
         }
         // Clear theme colors so a new user doesn't inherit the previous account's theme
         localStorage.removeItem('theme_color');
@@ -623,17 +625,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const keypair = E2ECrypto.x25519GenerateKeyPair();
             const publicKeyB64 = E2ECrypto.arrayBufferToBase64(keypair.publicKey);
 
-            // PQ identity public key (ML-KEM-768, FIPS 203) derived from the
-            // identity private key. Published at registration so the server can
-            // hybrid-encrypt offline notifications and peers can address v2
-            // envelopes to this account. Best-effort: if the vendored library
-            // fails to load the account registers without it and the client
-            // publishes on the next app load.
-            let identityPqPublicKey = null;
-            try {
-                await E2ECrypto.pqReady();
-                identityPqPublicKey = E2ECrypto.getIdentityPqPublicKeyB64(keypair.privateKey);
-            } catch (_) {}
+            // PQ identity key (ML-KEM-768, FIPS 203) generated with its own
+            // randomness — never derived from the X25519 private key. It is
+            // saved below and carried in the password-encrypted key blob so all
+            // devices of this account get the same PQ identity.
+            await E2ECrypto.pqReady();
+            const pqIdentity = E2ECrypto.generatePqIdentityKeyPair();
+            const identityPqPublicKey = E2ECrypto.arrayBufferToBase64(pqIdentity.publicKey);
+            const identitySignature = E2ECrypto.signIdentityBundle(
+                hashKey, password, username, publicKeyB64, identityPqPublicKey
+            );
 
             // Encrypt identity private key for escrow (using Argon2id encryptWithPassword)
             const privB64 = E2ECrypto.arrayBufferToBase64(keypair.privateKey);
@@ -662,6 +663,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         hash_key_nonce: encryptedHashKey.nonce,
                         identity_public_key: publicKeyB64,
                         identity_pq_public_key: identityPqPublicKey,
+                        identity_signature: identitySignature,
                         // Only the deterministic token travels; the plaintext code
                         // stays on this device (plus its password-encrypted copy).
                         friend_code_token: E2ECrypto.codeToken(friendCode),
@@ -721,6 +723,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Persist ALL e2e_* keys AFTER rekey so secure-storage encrypts them
             // with the password-derived key, making them decryptable on index.html.
             E2ECrypto.saveIdentityKeyPair(keypair, data.user.id);
+            E2ECrypto.saveIdentityPqKeyPair(pqIdentity, data.user.id);
             if (_authKeyB64) localStorage.setItem('e2e_auth_key', _authKeyB64);
             if (hmacKey) {
                 localStorage.setItem('e2e_hmac_key', hmacKey);

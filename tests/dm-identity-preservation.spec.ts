@@ -38,6 +38,13 @@ async function becomeFriends(page1: any, page2: any, token1: string, token2: str
         data: { request_id: incoming[0].id },
     });
     expect(acc.ok()).toBeTruthy();
+    const accData = await acc.json();
+    if (accData && accData.dm_channel_id) {
+        await page2.evaluate(async ({ dmId, otherId }: any) => {
+            if (typeof loadDmConversations === 'function') await loadDmConversations();
+            if (typeof ensureDmKey === 'function') await ensureDmKey(dmId, otherId, 5000);
+        }, { dmId: accData.dm_channel_id, otherId: incoming[0].from_user_id });
+    }
 }
 
 test.describe('DM Identity Preservation After Reload', () => {

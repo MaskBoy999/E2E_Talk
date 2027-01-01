@@ -31,6 +31,42 @@ for %%f in (admin-bk-*.db admin-panel-*.db admin-probe-*.db admin-wipe-*.db f-te
 )
 
 if not exist "%CARGO_TARGET_DIR%\release\e2e-chat.exe" (
+    set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+
+    rem Install the Rust toolchain if it is missing (user-local, no admin needed).
+    where cargo >nul 2>&1
+    if errorlevel 1 (
+        echo Installing Rust toolchain...
+        set "RUSTUP_INIT=%TEMP%\rustup-init.exe"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile '%RUSTUP_INIT%'"
+        if errorlevel 1 (
+            echo Could not download rustup-init.exe
+            pause
+            exit /b 1
+        )
+        "%RUSTUP_INIT%" -y --profile minimal --default-toolchain stable
+        if errorlevel 1 (
+            echo Rust toolchain install failed
+            pause
+            exit /b 1
+        )
+        set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+    )
+
+    rem Rust on Windows needs a C linker from the Visual Studio Build Tools.
+    set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+    if not exist "%VSWHERE%" (
+        echo Installing Visual Studio Build Tools...
+        where winget >nul 2>&1
+        if not errorlevel 1 (
+            winget install --id Microsoft.VisualStudio.2022.BuildTools --silent --accept-package-agreements --accept-source-agreements --override "--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+        ) else (
+            set "VS_INSTALLER=%TEMP%\vs_BuildTools.exe"
+            curl -L -o "%VS_INSTALLER%" https://aka.ms/vs/17/release/vs_BuildTools.exe
+            "%VS_INSTALLER%" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+        )
+    )
+
     echo Building server (release)...
     cargo build --release
     if errorlevel 1 (

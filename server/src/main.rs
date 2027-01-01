@@ -529,6 +529,51 @@ pub fn pq_key_possession_message(user_id: &str, pq_public_key_b64: &str) -> Stri
     format!("e2e-pq-key-v1|{}|{}", user_id, pq_public_key_b64)
 }
 
+/// Canonical message signed by the account's hybrid login key over BOTH
+/// identity halves. Bound to the account username so a signed bundle from one
+/// account cannot be replayed as another account's keys.
+pub fn identity_bundle_message(username: &str, x25519_b64: &str, pq_b64: &str) -> String {
+    format!("e2e-identity-v1|{}|{}|{}", username, x25519_b64, pq_b64)
+}
+
+/// Verify the hybrid login-key signature over an identity bundle. Both halves
+/// are mandatory: an Ed25519-only signature is not accepted.
+pub fn verify_identity_bundle(
+    login_public_key: &str,
+    username: &str,
+    x25519_b64: &str,
+    pq_b64: &str,
+    signature_json: &str,
+) -> bool {
+    use base64::Engine as _;
+    let Some(key_set) = decode_login_key_set(login_public_key) else {
+        return false;
+    };
+    let Ok(sig) = serde_json::from_str::<serde_json::Value>(signature_json.trim()) else {
+        return false;
+    };
+    let Some(ed_b64) = sig.get("ed25519").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(pq_b64_sig) = sig.get("ml_dsa_65").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&key_set.ed25519) else {
+        return false;
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(ed_b64.trim()) else {
+        return false;
+    };
+    let Ok(ed_sig) = ed25519_dalek::Signature::from_slice(&sig_bytes) else {
+        return false;
+    };
+    let message = identity_bundle_message(username, x25519_b64, pq_b64);
+    if vk.verify_strict(message.as_bytes(), &ed_sig).is_err() {
+        return false;
+    }
+    verify_ml_dsa_65(&key_set.ml_dsa_65, message.as_bytes(), pq_b64_sig.trim())
+}
+
 /// Verify a published PQ key's possession proof against the account's login
 /// (Ed25519) key. Returns `false` on any malformed input — never an error — so
 /// the handler can treat it as a plain refusal.
@@ -537,6 +582,7 @@ pub fn verify_pq_key_possession(
     user_id: &str,
     pq_public_key_b64: &str,
     signature_b64: &str,
+    pq_signature_b64: &str,
 ) -> bool {
     use base64::Engine as _;
     let Some(key_set) = decode_login_key_set(login_public_key) else {
@@ -553,7 +599,12 @@ pub fn verify_pq_key_possession(
         return false;
     };
     let message = pq_key_possession_message(user_id, pq_public_key_b64);
-    vk.verify_strict(message.as_bytes(), &sig).is_ok()
+    if vk.verify_strict(message.as_bytes(), &sig).is_err() {
+        return false;
+    }
+    // The PQ half is mandatory: an Ed25519-only proof falls apart against an
+    // active attacker with a quantum computer.
+    verify_ml_dsa_65(&key_set.ml_dsa_65, message.as_bytes(), pq_signature_b64.trim())
 }
 
 /// Runtime-tunable limits, editable live from the admin panel (the
@@ -1751,6 +1802,8 @@ async fn main() {
         .route("/api/servers/{server_id}/members/kick", post(handlers::kick_member))
         .route("/api/servers/{server_id}/members/ban", post(handlers::ban_member))
         .route("/api/servers/{server_id}/members/unban/{user_id}", post(handlers::unban_member))
+        .route("/api/servers/{server_id}/members/timeout", post(handlers::timeout_member))
+        .route("/api/servers/{server_id}/members/timeout/{user_id}", delete(handlers::remove_timeout))
         .route("/api/servers/{server_id}/bans", get(handlers::list_server_bans))
         .route("/api/servers/{server_id}/leave", post(handlers::leave_server))
         .route("/api/servers/{server_id}/invite", get(handlers::get_invite).post(handlers::regenerate_invite))
@@ -2226,12 +2279,12 @@ mod static_path_tests {
         let identity_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let identity_pub = PublicKey::from(&identity_secret);
 
-        // v1 stays available when no PQ key is published.
-        let v1 = crate::db::Database::encrypt_notification_payload(
+        // No PQ key means no notification escrow: there is no classical-only
+        // fallback.
+        assert!(crate::db::Database::encrypt_notification_payload(
             "old", identity_pub.as_bytes(), None,
         )
-        .expect("v1 escrow encrypt");
-        assert_eq!(v1.split(':').count(), 3, "no PQ key → 3-part v1 shape");
+        .is_err());
 
         // v2: encrypt to the fixture ML-KEM key and decrypt with the exact
         // client algorithm (DH + decapsulate + KDF + XChaCha20-Poly1305).

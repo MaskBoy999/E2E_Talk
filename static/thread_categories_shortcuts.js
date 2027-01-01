@@ -396,10 +396,11 @@
                 var msg = messages[i];
 
                 var plaintext = null;
+                var threadAad = E2ECrypto.messageAad('channel', msg.channel_id || channelId, msg.sender_user_id || msg.sender_id);
 
                 if (serverKey) {
 
-                    plaintext = E2ECrypto.decryptMessage(msg.encrypted_content, msg.nonce, serverKey);
+                    plaintext = E2ECrypto.decryptMessage(msg.encrypted_content, msg.nonce, serverKey, threadAad);
 
                 }
 
@@ -407,7 +408,7 @@
 
                     for (var k = 0; k < allKeys.length; k++) {
 
-                        plaintext = E2ECrypto.decryptMessage(msg.encrypted_content, msg.nonce, allKeys[k]);
+                        plaintext = E2ECrypto.decryptMessage(msg.encrypted_content, msg.nonce, allKeys[k], threadAad);
 
                         if (plaintext) break;
 
@@ -432,7 +433,7 @@
                 msgDiv.innerHTML = avatarHtml +
                     '<div class="thread-msg-body">' +
                         '<div class="thread-msg-head">' +
-                            '<span class="display-name"' + (info.color ? ' style="color:' + escapeAttr(info.color) + ';text-shadow:' + escapeAttr(getDisplayNameTextShadow(info.color, info.borderColor)) + '"' : '') + '>' + escapeHtml(info.name) + '</span>' +
+                            '<span class="display-name"' + displayNameStyleAttr(info.color, info.borderColor) + '>' + escapeHtml(info.name) + '</span>' +
                             '<span class="thread-msg-time">' + threadTime(msg.timestamp) + '</span>' +
                         '</div>' +
                         '<div class="thread-msg-content">' +
@@ -491,6 +492,15 @@
             return alert('You do not have permission to reply in this thread');
         }
 
+        if (typeof getMyTimeoutUntil === 'function') {
+            var _threadTimeoutUntil = getMyTimeoutUntil(currentServerId);
+            if (_threadTimeoutUntil) {
+                if (typeof updateTimeoutBanner === 'function') updateTimeoutBanner();
+                if (typeof flashToast === 'function') flashToast('You are timed out. You cannot send messages for ' + formatTimeoutRemaining(_threadTimeoutUntil * 1000 - Date.now()) + '.', 'error');
+                return;
+            }
+        }
+
         var text = input.value.trim();
 
         input.value = '';
@@ -503,7 +513,7 @@
 
 
 
-        var encrypted = E2ECrypto.encryptMessage(text, serverKey);
+        var encrypted = E2ECrypto.encryptMessage(text, serverKey, E2ECrypto.messageAad('channel', _threadChannelId, user.id));
 
         var searchTokens = generateSearchTokens(text, currentServerId);
 
